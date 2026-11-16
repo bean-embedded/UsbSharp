@@ -1,2 +1,4 @@
 /reference
 /src/UsbSharp/.vs
+/src/UsbSharp/UsbSharp/obj
+/src/UsbSharp/UsbSharp/bin
