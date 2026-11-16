@@ -32,4 +32,12 @@ namespace UsbSharp.Interop
         public byte Interval;
     }
 
+    [StructLayout(LayoutKind.Sequential,Pack =1)]
+    internal struct UsbInterfaceDescriptor 
+    {
+        public byte Length, DescriptorType, InterfaceNumber, AlternateSetting;
+        public byte NumEndpoints, InterfaceClass, InterfaceSubClass, InterfaceProtocol, InterfaceString;
+    
+    }
+
 }
