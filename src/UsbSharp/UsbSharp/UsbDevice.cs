@@ -9,7 +9,7 @@
     /// <summary>拥有文件句柄和初始 WinUSB 接口句柄的设备会话。</summary>
     public sealed class UsbDevice : IDisposable
     {
-        // 只替换打开阶段的系统边界，供失败路径测试使用。
+        // 只替换系统调用边界，供无硬件回归测试使用。
         internal delegate bool InitializeInterface(SafeFileHandle file, out nint interfaceHandle);
         internal delegate bool QueryInterface(nint handle, byte alternateSettingIndex,
             out UsbInterfaceDescriptor descriptor);
@@ -17,6 +17,8 @@
             byte pipeIndex, out WinUsbPipeInformation information);
         internal unsafe delegate bool ReadDescriptorNative(nint handle, byte descriptorType,
             byte index, ushort languageId, byte* buffer, uint length, out uint transferred);
+        internal unsafe delegate bool ControlTransferNative(nint handle, WinUsbSetupPacket setup,
+            byte* buffer, uint length, uint* transferred, NativeOverlapped* overlapped);
 
         private readonly object _lifecycleSync = new();
         private readonly SafeFileHandle? _file;
@@ -197,6 +199,60 @@
                 if (count > (uint)buffer.Length)
                     throw new InvalidDataException("WinUSB 返回的描述符长度超过接收缓冲区。");
                 return (int)count;
+            }
+        }
+
+        /// <summary>通过默认控制端点同步传输，返回实际传输字节数。</summary>
+        /// <param name="requestType">bmRequestType；bit 7 为 1 时接收，为 0 时发送。</param>
+        /// <param name="request">bRequest，含义由标准、类或厂商协议定义。</param>
+        /// <param name="value">wValue，含义由请求定义。</param>
+        /// <param name="index">wIndex；接口请求的低字节会由 WinUSB 按当前接口设置。</param>
+        /// <param name="buffer">IN 的接收区或 OUT 的发送数据，最多 4096 字节；空表示无数据阶段。</param>
+        /// <remarks>
+        /// wLength 自动取 buffer.Length。接收时只使用返回长度内的数据，发送时也不假定全部完成。
+        /// 当前会话使用初始接口句柄；其他接口或其端点需要后续关联接口 API。
+        /// 调用阻塞直到原生函数返回；期间其他同步操作和 Dispose 等待同一生命周期锁。
+        /// </remarks>
+        /// <exception cref="ArgumentOutOfRangeException">buffer 超过 WinUSB 控制传输上限。</exception>
+        /// <exception cref="ObjectDisposedException">设备已关闭。</exception>
+        /// <exception cref="UsbException">WinUSB 报告传输失败。</exception>
+        public unsafe int ControlTransfer(byte requestType, byte request, ushort value,
+            ushort index, Span<byte> buffer)
+        {
+            return ControlTransferCore(requestType, request, value, index,
+                buffer, WinUsbNative.WinUsb_ControlTransfer);
+        }
+
+        internal unsafe int ControlTransferCore(byte requestType, byte request, ushort value,
+            ushort index, Span<byte> buffer, ControlTransferNative transfer)
+        {
+            lock (_lifecycleSync)
+            {
+                ObjectDisposedException.ThrowIf(IsDisposed, this);
+                // 控制传输的 WinUSB 上限是 4KB，比 setup.Length 的 USHORT 上限更小。
+                if (buffer.Length > 4096)
+                    throw new ArgumentOutOfRangeException(nameof(buffer), buffer.Length,
+                        "WinUSB 控制传输缓冲区最多为 4096 字节。");
+
+                var setup = new WinUsbSetupPacket
+                {
+                    RequestType = requestType,
+                    Request = request,
+                    Value = value,
+                    Index = index,
+                    Length = (ushort)buffer.Length
+                };
+                // 只在同步调用期间固定内存；空 Span 的 data 为 null，wLength 为 0。
+                fixed (byte* data = buffer)
+                {
+                    uint count = 0;
+                    // OVERLAPPED 传 null 选择同步路径，返回前 count 和 data 始终有效。
+                    if (!transfer(_interfaceHandle, setup, data, (uint)buffer.Length, &count, null))
+                        throw new UsbException("WinUsb_ControlTransfer", Marshal.GetLastPInvokeError());
+                    if (count > (uint)buffer.Length)
+                        throw new InvalidDataException("WinUSB 返回的控制传输长度超过缓冲区。");
+                    return (int)count;
+                }
             }
         }
 

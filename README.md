@@ -2,7 +2,7 @@
 
 使用 C# 调用 Windows 系统 WinUSB API 的 USB 库，目标是支持同步/异步传输、设备发现、热插拔和可测量的性能优化。
 
-当前实现处于阶段 02：设备接口枚举、打开和资源释放。传输 API 仍在开发中。
+当前实现处于阶段 03：已支持设备接口枚举、打开和释放、端点查询、描述符读取及同步控制传输。管道读写和异步传输继续按批次开发。
 
 需要 Windows 和 .NET 11 SDK。库、示例和测试统一使用 `net11.0-windows`，不依赖第三方包。
 
@@ -31,6 +31,26 @@ foreach (UsbDeviceInfo info in devices)
 
 参考：[SetupDiGetClassDevsW](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdigetclassdevsw)、[WinUsb_Initialize](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_initialize)。
 
+## 同步控制传输
+
+```csharp
+// device 是上文已打开的 UsbDevice。GET_STATUS 是标准设备请求。
+Span<byte> status = stackalloc byte[2];
+int actual = device.ControlTransfer(
+    requestType: 0x80, // IN、标准请求、接收者为设备。
+    request: 0x00,     // GET_STATUS。
+    value: 0,
+    index: 0,
+    buffer: status);
+Console.WriteLine(Convert.ToHexString(status[..actual]));
+```
+
+`requestType` 的 bit 7 决定方向：1 为 IN，系统向缓冲区写入；0 为 OUT，系统读取缓冲区发送。`wLength` 自动取缓冲区长度，最多 4096 字节；没有数据阶段时传 `Span<byte>.Empty`。返回值是实际传输长度，调用方无需使用 unsafe。当前会话绑定初始接口，接口请求的 wIndex 低字节由 WinUSB 按句柄设置，其他字段应按设备协议提供。
+
+调用同步阻塞，与同一会话的其他同步操作串行；Dispose 等待调用返回。异步、取消和超时控制将在后续阶段增加。更多参数解释、OUT 示例和测试范围见 [开发进度](docs/开发进度.md#阶段-03-第三批同步控制传输)。
+
+参考：[WinUsb_ControlTransfer](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_controltransfer)、[WINUSB_SETUP_PACKET](https://learn.microsoft.com/en-us/windows/win32/api/winusb/ns-winusb-winusb_setup_packet)。
+
 ## 构建和测试
 
 在仓库根目录执行：
@@ -41,7 +61,7 @@ foreach (UsbDeviceInfo info in devices)
 ./scripts/verify.ps1 -IncludeX86
 ```
 
-测试工程是无需第三方测试包的控制台回归程序，失败时返回非零退出码。它直接引用正式库，包含 ABI、DLL 导出、资源回滚和枚举测试。运行真实 Windows SetupAPI 枚举和普通文件的初始化失败路径，不打开真实 USB 设备进行传输。GitHub Actions 执行同一验证脚本。
+测试工程是无需第三方测试包的控制台回归程序，失败时返回非零退出码。它直接引用正式库，包含 ABI、DLL 导出、资源回滚、枚举、端点查询、描述符和控制传输测试。运行真实 Windows SetupAPI 枚举和普通文件的初始化失败路径；控制传输用替换原生调用的方式测试，不打开真实 USB 设备进行传输。GitHub Actions 执行同一验证脚本。
 
 x86 验证优先使用仓库内 `.dotnet-x86/dotnet.exe`，否则使用系统安装的 x86 dotnet；两者都需要具备 .NET 11 x86 运行时。
 
