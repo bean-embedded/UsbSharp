@@ -1,0 +1,578 @@
+using Microsoft.Win32.SafeHandles;
+using System.Buffers;
+using System.IO.Pipes;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using UsbSharp;
+using UsbSharp.Interop;
+
+internal static unsafe class DeviceLifetimeTests
+{
+    internal static readonly (string Name, Action Run)[] Cases =
+    [
+        ("Lifetime: 空闲异步关闭不调用取消", Idle),
+        ("Lifetime: 取消返回后保留内存和两个句柄直到请求收尾", ShutdownOrder),
+        ("Lifetime: 同步 Dispose 等待原生请求结束", SynchronousClose),
+        ("Lifetime: 关闭期间拒绝新请求和同步操作", StopAdmission),
+        ("Lifetime: 多个请求逆序完成后才释放设备", MultipleRequests),
+        ("Lifetime: 并发同步和异步关闭共用一次取消和释放", ConcurrentClose),
+        ("Lifetime: 已完成请求不触发取消", AlreadyCompleted),
+        ("Lifetime: 取消未找到仍等到请求收尾", CancelNotFound),
+        ("Lifetime: 取消失败先排空并释放再报告错误", CancelFailure),
+        ("Lifetime: 取消入口抛异常也先排空", CancelException),
+        ("Lifetime: 取消后仍可能正常完成", SuccessfulCompletionAfterCancel),
+        ("Lifetime: 投递与关闭竞争不会先取消后投递", CloseDuringSubmit),
+        ("Lifetime: 查询未返回时关闭不释放句柄", CloseDuringQuery),
+        ("Lifetime: 立即完成不遗留在途计数", Immediate),
+        ("Lifetime: 投递失败不遗留在途计数", SubmitFailure),
+        ("Lifetime: 投递入口抛异常不遗留在途计数", SubmitException),
+        ("Lifetime: 排空后释放异常仍关闭文件并共享错误", FreeException),
+        ("Lifetime: 初次等待注册失败不遗留在途计数", RegistrationFailure),
+        ("Lifetime: 固定内存失败不遗留在途计数", PinFailure),
+        ("Lifetime: 非本会话端点在固定内存前被拒绝", ForeignEndpoint),
+        ("Lifetime: 空读取不创建原生请求", EmptyRead),
+        ("Lifetime: 空写入仍纳入关闭排空", EmptyWrite),
+        ("Lifetime: 关闭不依赖调用方同步上下文", Context),
+        ("Lifetime: 取消调用方关闭等待不会提前释放", CancelCloseAwait),
+        ("Lifetime: 丢弃设备和 Task 后在途会话仍保活", RetainedSession),
+        ("System: 设备关闭通过真实 CancelIoEx 排空命名管道读取", SystemShutdown),
+    ];
+
+    private static void Idle()
+    {
+        using var fake = new FakeDevice();
+        Finish(fake.Device.DisposeAsync().AsTask());
+        Finish(fake.Device.DisposeAsync().AsTask());
+        fake.Device.Dispose();
+        Check.True(fake.Device.IsDisposed && fake.File.IsClosed);
+        Check.Equal(0, fake.CancelCalls);
+        Check.Equal(1, fake.FreeCalls);
+    }
+
+    private static void ShutdownOrder()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.Start();
+        Task close = fake.Device.DisposeAsync().AsTask();
+        Check.True(fake.Device.IsDisposed);
+        Check.Equal(1, fake.CancelCalls);
+        AssertPending(close, fake, request);
+        request.Complete(995);
+        Check.Equal(995, Check.Throws<UsbException>(() => request.Result()).NativeErrorCode);
+        Finish(close);
+        Check.Equal(1, request.Memory.UnpinCalls);
+        Check.True(request.Event!.IsClosed && fake.File.IsClosed);
+        Check.Equal(1, fake.FreeCalls);
+    }
+
+    private static void SynchronousClose()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.Start();
+        Task close = Task.Factory.StartNew(fake.Device.Dispose, CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            Check.True(fake.CancelCalled.Wait(TimeSpan.FromSeconds(5)));
+            AssertPending(close, fake, request);
+        }
+        finally { request.Complete(); Finish(close); }
+        Check.Equal(3, request.Result());
+    }
+
+    private static void StopAdmission()
+    {
+        using var fake = new FakeDevice();
+        Request accepted = fake.Start();
+        Task close = fake.Device.DisposeAsync().AsTask();
+        using var memory = new CountingMemory(fake);
+        Check.Throws<ObjectDisposedException>(() => fake.Device.TransferAsyncCore(fake.Input,
+            memory.Memory, true, fake.GetCurrent, accepted.Submit, accepted.Query));
+        Check.Throws<ObjectDisposedException>(() => fake.Device.ReadCore(fake.Input,
+            new byte[1], fake.GetCurrent, accepted.Submit));
+        Check.Throws<ObjectDisposedException>(() => fake.Device.QueryEndpoints());
+        Check.Equal(0, memory.PinCalls);
+        Check.Equal(1, fake.SettingCalls);
+        accepted.Complete();
+        Finish(close);
+    }
+
+    private static void MultipleRequests()
+    {
+        using var fake = new FakeDevice();
+        Request first = fake.Start(), second = fake.Start(), third = fake.Start();
+        Task close = fake.Device.DisposeAsync().AsTask();
+        third.Complete();
+        Check.Equal(3, third.Result());
+        second.Complete(995);
+        Check.Throws<UsbException>(() => second.Result());
+        AssertPending(close, fake, first);
+        first.Complete();
+        Finish(close);
+        Check.Equal(1, fake.CancelCalls);
+        Check.Equal(1, fake.FreeCalls);
+    }
+
+    private static void ConcurrentClose()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.Start();
+        Task first = fake.Device.DisposeAsync().AsTask();
+        Task second = fake.Device.DisposeAsync().AsTask();
+        Task[] more = Enumerable.Range(0, 12).Select(index => index % 2 == 0
+            ? Task.Run(fake.Device.Dispose)
+            : Task.Run(() => fake.Device.DisposeAsync().AsTask())).ToArray();
+        AssertPending(first, fake, request);
+        Check.True(!second.IsCompleted);
+        request.Complete();
+        Finish(Task.WhenAll(more.Append(first).Append(second)));
+        Check.Equal(1, fake.CancelCalls);
+        Check.Equal(1, fake.FreeCalls);
+    }
+
+    private static void AlreadyCompleted()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.Start();
+        request.Complete();
+        Check.Equal(3, request.Result());
+        fake.Device.Dispose();
+        Check.Equal(0, fake.CancelCalls);
+    }
+
+    private static void CancelNotFound()
+    {
+        using var fake = new FakeDevice { CancelError = 1168 };
+        Request request = fake.Start();
+        Task close = fake.Device.DisposeAsync().AsTask();
+        AssertPending(close, fake, request);
+        request.Complete();
+        Finish(close);
+        Check.Equal(3, request.Result());
+    }
+
+    private static void CancelFailure()
+    {
+        using var fake = new FakeDevice { CancelError = 5 };
+        Request request = fake.Start();
+        Task close = fake.Device.DisposeAsync().AsTask();
+        AssertPending(close, fake, request);
+        request.Complete();
+        var error = Check.Throws<UsbException>(() => Finish(close));
+        Check.Equal("CancelIoEx", error.Operation);
+        Check.Equal(5, error.NativeErrorCode);
+        Check.True(fake.File.IsClosed);
+        Check.Equal(3, request.Result());
+        Check.True(ReferenceEquals(error, Check.Throws<UsbException>(fake.Device.Dispose)));
+        Check.Equal(1, fake.CancelCalls);
+        Check.Equal(1, fake.FreeCalls);
+    }
+
+    private static void CancelException()
+    {
+        using var fake = new FakeDevice { ThrowCancel = true };
+        Request request = fake.Start();
+        Task close = fake.Device.DisposeAsync().AsTask();
+        AssertPending(close, fake, request);
+        request.Complete(995);
+        Check.Throws<UsbException>(() => request.Result());
+        Check.Equal("模拟取消入口异常。", Check.Throws<InvalidOperationException>(() => Finish(close)).Message);
+        Check.True(fake.File.IsClosed);
+    }
+
+    private static void SuccessfulCompletionAfterCancel()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.Start();
+        Task close = fake.Device.DisposeAsync().AsTask();
+        request.Complete();
+        Check.Equal(3, request.Result());
+        Finish(close);
+    }
+
+    private static void CloseDuringSubmit()
+    {
+        using var fake = new FakeDevice();
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        using var closing = new ManualResetEventSlim();
+        Request request = fake.CreateRequest();
+        request.BeforeSubmitReturn = () =>
+        {
+            entered.Set();
+            Check.True(resume.Wait(TimeSpan.FromSeconds(5)));
+            Check.Equal(0, fake.CancelCalls);
+            Check.True(!fake.File.IsClosed);
+        };
+        Task start = Task.Run(() => { request.Start(); });
+        Task? close = null;
+        try
+        {
+            Check.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            close = Task.Factory.StartNew(() =>
+            {
+                closing.Set();
+                fake.Device.Dispose();
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Check.True(closing.Wait(TimeSpan.FromSeconds(5)));
+            Check.True(!fake.CancelCalled.Wait(TimeSpan.FromMilliseconds(100)));
+        }
+        finally
+        {
+            resume.Set();
+            Finish(start);
+            Check.True(fake.CancelCalled.Wait(TimeSpan.FromSeconds(5)));
+            request.Complete();
+            if (close is not null) Finish(close);
+        }
+        Check.Equal(1, fake.CancelCalls);
+    }
+
+    private static void CloseDuringQuery()
+    {
+        using var fake = new FakeDevice();
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        Request request = fake.Start();
+        request.BeforeQueryReturn = () =>
+        {
+            entered.Set();
+            Check.True(resume.Wait(TimeSpan.FromSeconds(5)));
+            Check.True(!fake.File.IsClosed && fake.FreeCalls == 0);
+        };
+        request.Complete();
+        Task? close = null;
+        try
+        {
+            Check.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            close = fake.Device.DisposeAsync().AsTask();
+            AssertPending(close, fake, request);
+        }
+        finally { resume.Set(); if (close is not null) Finish(close); }
+        Check.Equal(3, request.Result());
+    }
+
+    private static void Immediate()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.CreateRequest();
+        request.Immediate = true;
+        request.CompletionError = 0;
+        Check.Equal(3, request.Start().GetAwaiter().GetResult());
+        fake.Device.Dispose();
+        Check.Equal(0, fake.CancelCalls);
+    }
+
+    private static void SubmitFailure() => FailedStart(request => request.SubmitError = 5, typeof(UsbException));
+    private static void SubmitException() => FailedStart(request => request.ThrowSubmit = true, typeof(InvalidOperationException));
+    private static void RegistrationFailure() => FailedStart(request => request.FailRegistration = true, typeof(InvalidOperationException));
+    private static void PinFailure() => FailedStart(request => request.Memory.ThrowPin = true, typeof(InvalidOperationException));
+
+    private static void FailedStart(Action<Request> configure, Type errorType)
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.CreateRequest();
+        configure(request);
+        request.Start();
+        Check.Equal(errorType, Check.Throws<Exception>(() => request.Result()).GetType());
+        fake.Device.Dispose();
+        Check.Equal(0, fake.CancelCalls);
+        Check.Equal(1, fake.FreeCalls);
+    }
+
+    private static void FreeException()
+    {
+        using var fake = new FakeDevice { ThrowFree = true };
+        Request request = fake.Start();
+        Task close = fake.Device.DisposeAsync().AsTask();
+        request.Complete();
+        var error = Check.Throws<InvalidOperationException>(() => Finish(close));
+        Check.Equal("模拟释放入口异常。", error.Message);
+        Check.True(fake.File.IsClosed && request.Event!.IsClosed);
+        Check.True(ReferenceEquals(error, Check.Throws<InvalidOperationException>(fake.Device.Dispose)));
+        Check.Equal(1, fake.FreeCalls);
+    }
+
+    private static void ForeignEndpoint()
+    {
+        using var fake = new FakeDevice();
+        using var other = new FakeDevice();
+        Request request = fake.CreateRequest();
+        Check.Throws<ArgumentException>(() => request.Start(endpoint: other.Input));
+        Check.Equal(0, request.Memory.PinCalls);
+        Check.Equal(0, fake.SettingCalls);
+    }
+
+    private static void EmptyRead()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.CreateRequest();
+        Check.Equal(0, request.Start(empty: true).GetAwaiter().GetResult());
+        Check.Equal(0, request.Memory.PinCalls);
+        fake.Device.Dispose();
+        Check.Equal(0, fake.CancelCalls);
+    }
+
+    private static void EmptyWrite()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.CreateRequest();
+        request.Start(empty: true, isRead: false);
+        Task close = fake.Device.DisposeAsync().AsTask();
+        Check.Equal(1, fake.CancelCalls);
+        Check.Equal(1, request.SubmitCalls);
+        Check.Equal((uint)0, request.SubmitLength);
+        request.Complete();
+        Finish(close);
+        Check.Equal(0, request.Result());
+    }
+
+    private static void Context()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.Start();
+        var previous = SynchronizationContext.Current;
+        Task close;
+        try
+        {
+            SynchronizationContext.SetSynchronizationContext(new RejectingContext());
+            close = fake.Device.DisposeAsync().AsTask();
+        }
+        finally { SynchronizationContext.SetSynchronizationContext(previous); }
+        request.Complete();
+        Finish(close);
+    }
+
+    private static void CancelCloseAwait()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.Start();
+        Task close = fake.Device.DisposeAsync().AsTask();
+        using var cancellation = new CancellationTokenSource();
+        Task waiting = close.WaitAsync(cancellation.Token);
+        cancellation.Cancel();
+        Check.Throws<OperationCanceledException>(() => Finish(waiting));
+        AssertPending(close, fake, request);
+        request.Complete();
+        Finish(close);
+    }
+
+    private static void RetainedSession()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.CreateRequest();
+        var retained = ForgetSession(fake, request);
+        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+        Check.True(retained.Device.TryGetTarget(out UsbDevice? device), "在途请求没有强持有设备会话。");
+        Check.True(retained.Request.TryGetTarget(out Task<int>? task));
+        fake.Device = device!;
+        request.Task = task;
+        Check.True(!fake.File.IsClosed && fake.FreeCalls == 0);
+        request.Complete();
+        Check.Equal(3, request.Result());
+        fake.Device.Dispose();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference<UsbDevice> Device, WeakReference<Task<int>> Request) ForgetSession(FakeDevice fake, Request request)
+    {
+        var retained = (new WeakReference<UsbDevice>(fake.Device), new WeakReference<Task<int>>(request.Start()));
+        fake.Device = null!;
+        request.Task = null;
+        return retained;
+    }
+
+    private static void SystemShutdown()
+    {
+        string name = $"UsbSharp-shutdown-{Guid.NewGuid():N}";
+        using var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        Task connect = server.WaitForConnectionAsync();
+        using SafeFileHandle file = Kernel32Native.CreateFile($@"\\.\pipe\{name}",
+            NativeConstants.GENERIC_READ | NativeConstants.GENERIC_WRITE, 0, 0,
+            NativeConstants.OPEN_EXISTING, NativeConstants.FILE_FLAG_OVERLAPPED, 0);
+        Check.True(!file.IsInvalid);
+        Finish(connect);
+        using var fake = new FakeDevice(file);
+        Request request = fake.Start();
+        Check.True(!request.Task!.IsCompleted, "真实管道读取没有挂起。");
+        Finish(fake.Device.DisposeAsync().AsTask());
+        Check.Equal(995, Check.Throws<UsbException>(() => request.Result()).NativeErrorCode);
+        Check.True(file.IsClosed && request.Event!.IsClosed);
+        Check.Equal(1, request.Memory.UnpinCalls);
+        Check.Equal(1, fake.FreeCalls);
+    }
+
+    private static void AssertPending(Task close, FakeDevice fake, Request request)
+    {
+        Check.True(!close.Wait(TimeSpan.FromMilliseconds(100)), "原生收尾前关闭已结束。");
+        Check.True(!fake.File.IsClosed && fake.FreeCalls == 0);
+        Check.Equal(0, request.Memory.UnpinCalls);
+    }
+
+    private static void Finish(Task task) => task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+
+    private sealed class FakeDevice : IDisposable
+    {
+        internal readonly SafeFileHandle File;
+        internal readonly bool SystemIo;
+        internal readonly ManualResetEventSlim CancelCalled = new();
+        private readonly List<Request> _requests = [];
+        internal UsbDevice Device;
+        internal UsbEndpoint Input, Output;
+        internal int CancelCalls, FreeCalls, SettingCalls, CancelError;
+        internal bool ThrowCancel, ThrowFree;
+
+        internal FakeDevice(SafeFileHandle? file = null)
+        {
+            File = file ?? new(123, ownsHandle: false);
+            SystemIo = file is not null;
+            Device = UsbDevice.OpenCore("lifetime-test", _ => File,
+                (SafeFileHandle opened, out nint handle) => { handle = 456; return true; },
+                Free, SystemIo ? null : Cancel);
+            var endpoints = Device.QueryEndpointsCore(0,
+                (nint handle, byte index, out UsbInterfaceDescriptor descriptor) =>
+                { descriptor = new() { AlternateSetting = 7, NumEndpoints = 2 }; return true; },
+                (nint handle, byte setting, byte index, out WinUsbPipeInformation pipe) =>
+                { pipe = new() { PipeType = UsbPipeType.Bulk, PipeId = index == 0 ? (byte)0x81 : (byte)0x02 }; return true; });
+            Input = endpoints[0]; Output = endpoints[1];
+        }
+
+        internal Request CreateRequest() { var request = new Request(this); _requests.Add(request); return request; }
+        internal Request Start() { Request request = CreateRequest(); request.Start(); return request; }
+        internal void CheckLive() => Check.True(!File.IsClosed && FreeCalls == 0, "在途操作的设备句柄被提前释放。");
+        internal bool GetCurrent(nint handle, out byte setting)
+        { CheckLive(); SettingCalls++; setting = 7; return true; }
+
+        private bool Cancel(SafeFileHandle file)
+        {
+            Check.True(ReferenceEquals(File, file));
+            CheckLive();
+            Interlocked.Increment(ref CancelCalls);
+            CancelCalled.Set();
+            if (ThrowCancel) throw new InvalidOperationException("模拟取消入口异常。");
+            Marshal.SetLastPInvokeError(CancelError == 0 ? 5 : CancelError);
+            return CancelError == 0;
+        }
+
+        private bool Free(nint handle)
+        {
+            Check.Equal((nint)456, handle);
+            CheckLive();
+            foreach (Request request in _requests)
+            {
+                Check.True(!request.Memory.IsPinned);
+                Check.True(request.Event is null || request.Event.IsClosed, "等待未释放就释放了接口。");
+            }
+            Interlocked.Increment(ref FreeCalls);
+            if (ThrowFree) throw new InvalidOperationException("模拟释放入口异常。");
+            return true;
+        }
+
+        public void Dispose()
+        {
+            foreach (Request request in _requests)
+            {
+                if (request.Task is not null)
+                {
+                    if (!request.Task.IsCompleted && !SystemIo) request.Complete();
+                    if (!request.Task.IsCompleted && SystemIo) Kernel32Native.CancelIoEx(File, null);
+                    try { request.Result(); } catch (Exception) when (request.Task.IsCompleted) { }
+                }
+                ((IDisposable)request.Memory).Dispose();
+            }
+            try { Device?.Dispose(); } catch (Exception) when (File.IsClosed) { }
+            CancelCalled.Dispose();
+        }
+    }
+
+    private sealed class Request(FakeDevice owner)
+    {
+        internal readonly CountingMemory Memory = new(owner);
+        internal Task<int>? Task;
+        internal SafeWaitHandle? Event;
+        internal int CompletionError = 996, SubmitError = 997, SubmitCalls;
+        internal uint SubmitLength;
+        internal bool Immediate, FailRegistration, ThrowSubmit;
+        internal Action? BeforeSubmitReturn, BeforeQueryReturn;
+        private nint _eventHandle;
+
+        internal Task<int> Start(bool empty = false, bool isRead = true, UsbEndpoint? endpoint = null)
+            => Task = owner.Device.TransferAsyncCore(endpoint ?? (isRead ? owner.Input : owner.Output),
+                empty ? Memory.Memory[..0] : Memory.Memory, isRead, owner.GetCurrent, Submit, Query, Register);
+
+        private RegisteredWaitHandle Register(WaitHandle handle, WaitOrTimerCallback callback, object state)
+        {
+            Event = handle.SafeWaitHandle;
+            if (FailRegistration) throw new InvalidOperationException("模拟注册失败。");
+            return ThreadPool.UnsafeRegisterWaitForSingleObject(handle, callback, state, Timeout.Infinite, true);
+        }
+
+        internal bool Submit(nint handle, byte pipeId, byte* buffer, uint length, uint* count, NativeOverlapped* overlapped)
+        {
+            owner.CheckLive(); Check.Equal((nint)456, handle);
+            Check.True(count == null && overlapped != null && buffer != null);
+            SubmitCalls++; SubmitLength = length;
+            _eventHandle = overlapped->EventHandle & ~((nint)1);
+            if (ThrowSubmit) throw new InvalidOperationException("模拟投递入口异常。");
+            BeforeSubmitReturn?.Invoke();
+            if (owner.SystemIo) return PipeIo.ReadFile(owner.File, buffer, length, null, overlapped);
+            Marshal.SetLastPInvokeError(Immediate ? 5 : SubmitError);
+            return Immediate;
+        }
+
+        internal bool Query(nint handle, NativeOverlapped* overlapped, out uint count)
+        {
+            owner.CheckLive(); Check.Equal((nint)456, handle);
+            Check.Equal(0, Memory.UnpinCalls);
+            BeforeQueryReturn?.Invoke();
+            if (owner.SystemIo) return PipeIo.GetOverlappedResult(owner.File, overlapped, out count, false);
+            count = Math.Min(3u, SubmitLength);
+            int error = Volatile.Read(ref CompletionError);
+            Marshal.SetLastPInvokeError(error == 0 ? 5 : error);
+            return error == 0;
+        }
+
+        internal void Complete(int error = 0)
+        { Volatile.Write(ref CompletionError, error); Check.True(Kernel32Native.SetEvent(_eventHandle)); }
+        internal int Result() => Task!.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+    }
+
+    private sealed class CountingMemory(FakeDevice owner) : MemoryManager<byte>
+    {
+        private readonly byte[] _data = new byte[16];
+        private GCHandle _pin;
+        internal int PinCalls, UnpinCalls;
+        internal bool ThrowPin;
+        internal bool IsPinned => _pin.IsAllocated;
+        public override Span<byte> GetSpan() => _data;
+        public override MemoryHandle Pin(int elementIndex = 0)
+        {
+            if (ThrowPin) throw new InvalidOperationException("模拟固定内存失败。");
+            PinCalls++;
+            _pin = GCHandle.Alloc(_data, GCHandleType.Pinned);
+            return new MemoryHandle((byte*)_pin.AddrOfPinnedObject() + elementIndex, default, this);
+        }
+        public override void Unpin() { owner.CheckLive(); _pin.Free(); UnpinCalls++; }
+        protected override void Dispose(bool disposing) => Check.True(!_pin.IsAllocated);
+    }
+
+    private sealed class RejectingContext : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback callback, object? state)
+            => throw new InvalidOperationException("关闭不应请求调用方上下文。");
+    }
+
+    private static class PipeIo
+    {
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool ReadFile(SafeFileHandle handle, byte* buffer, uint length,
+            uint* count, NativeOverlapped* overlapped);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool GetOverlappedResult(SafeFileHandle handle, NativeOverlapped* overlapped,
+            out uint count, [MarshalAs(UnmanagedType.Bool)] bool wait);
+    }
+}

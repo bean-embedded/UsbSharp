@@ -5,9 +5,10 @@
     using System.Runtime.InteropServices;
     using UsbSharp.Descriptors;
     using UsbSharp.Interop;
+    using UsbSharp.Transfers;
 
     /// <summary>拥有文件句柄和初始 WinUSB 接口句柄的设备会话。</summary>
-    public sealed class UsbDevice : IDisposable
+    public sealed class UsbDevice : IDisposable, IAsyncDisposable
     {
         // 只替换系统调用边界，供无硬件回归测试使用。
         internal delegate bool InitializeInterface(SafeFileHandle file, out nint interfaceHandle);
@@ -22,20 +23,26 @@
         internal delegate bool GetCurrentSetting(nint handle, out byte settingNumber);
         internal unsafe delegate bool PipeTransferNative(nint handle, byte pipeId,
             byte* buffer, uint length, uint* transferred, NativeOverlapped* overlapped);
+        internal unsafe delegate bool QueryOverlappedNative(nint handle,
+            NativeOverlapped* overlapped, out uint transferred);
 
         private readonly object _lifecycleSync = new();
         private readonly SafeFileHandle? _file;
         private readonly Func<nint, bool>? _freeInterface;
+        private readonly Func<SafeFileHandle, bool>? _cancelIo;
         private nint _interfaceHandle;
         private int _disposed;
+        private int _activeRequests;
+        private TaskCompletionSource? _requestsDrained, _closeCompletion;
 
         private UsbDevice(string path, SafeFileHandle file, nint interfaceHandle,
-            Func<nint, bool> freeInterface)
+            Func<nint, bool> freeInterface, Func<SafeFileHandle, bool> cancelIo)
         {
             DevicePath = path;
             _freeInterface = freeInterface;
             _file = file;
             _interfaceHandle = interfaceHandle;
+            _cancelIo = cancelIo;
         }
 
         /// <summary>打开本会话时使用的设备接口路径。</summary>
@@ -55,7 +62,8 @@
         internal static UsbDevice OpenCore(string devicePath,
             Func<string, SafeFileHandle> createFile,
             InitializeInterface initialize,
-            Func<nint, bool> freeInterface)
+            Func<nint, bool> freeInterface,
+            Func<SafeFileHandle, bool>? cancelIo = null)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(devicePath);
 
@@ -74,7 +82,8 @@
                 if (interfaceHandle == 0)
                     throw new InvalidDataException("WinUSB 初始化成功，但未返回有效接口句柄。");
 
-                var device = new UsbDevice(devicePath, file, interfaceHandle, freeInterface);
+                var device = new UsbDevice(devicePath, file, interfaceHandle, freeInterface,
+                    cancelIo ?? CancelPendingIo);
                 // 到此才把资源所有权从本方法转交给设备对象。
                 file = null;
                 interfaceHandle = 0;
@@ -102,6 +111,9 @@
                 NativeConstants.FILE_SHARE_READ | NativeConstants.FILE_SHARE_WRITE,
                 0, NativeConstants.OPEN_EXISTING, NativeConstants.FILE_FLAG_OVERLAPPED, 0);
         }
+
+        private static unsafe bool CancelPendingIo(SafeFileHandle file)
+            => Kernel32Native.CancelIoEx(file, null);
 
         /// <summary>查询初始接口指定 alternate setting 下的非零端点信息。</summary>
         /// <param name="alternateSettingIndex">设置的枚举索引：0 表示第一个设置。</param>
@@ -319,7 +331,7 @@
             if (!ReferenceEquals(endpoint.SessionToken, _lifecycleSync))
                 throw new ArgumentException("端点必须来自当前打开会话。", nameof(endpoint));
             if (endpoint.TransferType is not (UsbTransferType.Bulk or UsbTransferType.Interrupt))
-                throw new NotSupportedException("同步管道读写仅支持 Bulk 和 Interrupt 端点。");
+                throw new NotSupportedException("管道读写仅支持 Bulk 和 Interrupt 端点。");
             if (endpoint.Number == 0 || (endpoint.PipeId & 0x70) != 0)
                 throw new ArgumentException("非零管道的端点地址无效。", nameof(endpoint));
             if (endpoint.IsIn != isRead)
@@ -344,11 +356,51 @@
             return (int)count;
         }
 
+        // 先接通内部管道路径和设备生命周期，公开 ReadAsync/WriteAsync 在下一批提供。
+        internal unsafe Task<int> TransferAsyncCore(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer,
+            bool isRead, GetCurrentSetting getCurrentSetting, PipeTransferNative transfer,
+            QueryOverlappedNative query, EventCompletionCoordinator.RegisterWait? registerWait = null)
+        {
+            lock (_lifecycleSync)
+            {
+                ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting);
+                if (isRead && buffer.IsEmpty)
+                    return Task.FromResult(0);
+                nint handle = _interfaceHandle;
+                _activeRequests++;
+                try
+                {
+                    // 注册和投递在接纳锁内结束，关闭不能在投递前就完成取消。
+                    return CompleteRequestAsync(EventCompletionCoordinator.RunAsync(buffer,
+                        isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe",
+                        (data, length, overlapped) => transfer(handle, endpoint.PipeId,
+                            data, length, null, overlapped),
+                        (NativeOverlapped* overlapped, out uint count) => query(handle, overlapped, out count),
+                        endpoint.PipeId, registerWait));
+                }
+                catch { _activeRequests--; throw; }
+            }
+        }
+
+        private async Task<int> CompleteRequestAsync(Task<int> request)
+        {
+            try { return await request.ConfigureAwait(false); }
+            finally
+            {
+                // 协调器 Task 已完成：固定内存、OVERLAPPED 和等待均已收尾。
+                lock (_lifecycleSync)
+                    if (--_activeRequests == 0)
+                        _requestsDrained?.TrySetResult();
+            }
+        }
+
+        /// <summary>停止接纳，取消并等待在途异步请求，最后释放接口和文件。</summary>
+        /// <remarks>会阻塞调用线程；重复或并发关闭等待同一次收尾并观察同一关闭错误。</remarks>
         public void Dispose()
         {
             try
             {
-                DisposeCore();
+                BeginClose().GetAwaiter().GetResult();
             }
             finally
             {
@@ -356,34 +408,75 @@
             }
         }
 
-        private void DisposeCore()
+        /// <summary>停止接纳并异步等待在途请求收尾，然后释放接口和文件。</summary>
+        /// <remarks>
+        /// IsDisposed 表示已停止接纳；返回的 ValueTask 完成才表示句柄已释放。
+        /// 取消失败也继续等待原生终态；驱动一直不完成时，关闭也不会提前返回。
+        /// 获取生命周期锁仍可能等待已有同步操作返回。
+        /// </remarks>
+        public async ValueTask DisposeAsync()
         {
+            try { await BeginClose().ConfigureAwait(false); }
+            finally { GC.SuppressFinalize(this); }
+        }
+
+        private Task BeginClose()
+        {
+            Task drained;
+            TaskCompletionSource completion;
+            Exception? failure = null;
             lock (_lifecycleSync)
             {
-                if (Interlocked.Exchange(ref _disposed, 1) != 0)
-                    return;
+                if (_closeCompletion is not null)
+                    return _closeCompletion.Task;
+                completion = _closeCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref _disposed, 1);
+                drained = _activeRequests == 0 ? Task.CompletedTask
+                    : (_requestsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
 
+                if (_activeRequests != 0)
+                {
+                    try
+                    {
+                        // 只取消本会话独占拥有的文件，不保存可能被并发释放的请求指针。
+                        if (!_cancelIo!(_file!))
+                        {
+                            int error = Marshal.GetLastPInvokeError();
+                            if (error != NativeConstants.ERROR_NOT_FOUND)
+                                failure = new UsbException("CancelIoEx", error);
+                        }
+                    }
+                    catch (Exception exception) { failure = exception; }
+                }
+            }
+            // 不持有生命周期锁等待：请求退场也需要获取这把锁。
+            _ = FinishCloseAsync(drained, completion, failure);
+            return completion.Task;
+        }
+
+        private async Task FinishCloseAsync(Task drained, TaskCompletionSource completion, Exception? failure)
+        {
+            try
+            {
+                await drained.ConfigureAwait(false);
                 nint interfaceHandle = Interlocked.Exchange(ref _interfaceHandle, 0);
                 try
                 {
                     if (interfaceHandle != 0 && !_freeInterface!(interfaceHandle))
-                    {
-                        int error = Marshal.GetLastPInvokeError();
-                        System.Diagnostics.Trace.TraceWarning($"WinUsb_Free 失败，Win32={error}。");
-                    }
+                        System.Diagnostics.Trace.TraceWarning($"WinUsb_Free 失败，Win32={Marshal.GetLastPInvokeError()}。");
                 }
-                finally
-                {
-                    _file?.Dispose();
-                }
+                finally { _file?.Dispose(); }
             }
+            catch (Exception exception) { failure ??= exception; }
+            if (failure is null) completion.TrySetResult();
+            else completion.TrySetException(failure);
         }
 
         ~UsbDevice()
         {
             try
             {
-                DisposeCore();
+                BeginClose().GetAwaiter().GetResult();
             }
             catch
             {
