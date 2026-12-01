@@ -23,7 +23,8 @@ namespace UsbSharp.Interop
         public ushort Index;
         public ushort Length;
     }
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct WinUsbPipeInformation 
     {
         public UsbPipeType PipeType;

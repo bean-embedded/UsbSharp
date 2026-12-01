@@ -1,3 +1,9 @@
 <Solution>
   <Project Path="UsbSharp/UsbSharp.csproj" />
+  <Folder Name="/tests/">
+    <Project Path="../../tests/UsbSharp.Tests/UsbSharp.Tests.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="../../samples/UsbSharp.Console/UsbSharp.Console.csproj" />
+  </Folder>
 </Solution>

@@ -26,15 +26,15 @@ namespace UsbSharp.Interop
 
         [DllImport("winusb.dll", ExactSpelling = true, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        internal static extern bool WinUsb_ControlTransfer(nint interfaceHandle, WinUsbSetupPacket setupPacket, byte* buffer, uint bufferLength, out uint lengthTransferred, NativeOverlapped* overlapped);
+        internal static extern bool WinUsb_ControlTransfer(nint interfaceHandle, WinUsbSetupPacket setupPacket, byte* buffer, uint bufferLength, uint* lengthTransferred, NativeOverlapped* overlapped);
 
         [DllImport("winusb.dll", ExactSpelling = true, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        internal static extern bool WinUsb_ReadPipe(nint interfaceHandle, byte pipeId, byte* buffer, uint bufferLength, out uint lengthTransferred, NativeOverlapped* overlapped);
+        internal static extern bool WinUsb_ReadPipe(nint interfaceHandle, byte pipeId, byte* buffer, uint bufferLength, uint* lengthTransferred, NativeOverlapped* overlapped);
 
         [DllImport("winusb.dll", ExactSpelling = true, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        internal static extern bool WinUsb_WritePipe(nint interfaceHandle, byte pipeId, byte* buffer, uint bufferLength, out uint lengthTransferred, NativeOverlapped* overlapped);
+        internal static extern bool WinUsb_WritePipe(nint interfaceHandle, byte pipeId, byte* buffer, uint bufferLength, uint* lengthTransferred, NativeOverlapped* overlapped);
 
         [DllImport("winusb.dll", ExactSpelling = true, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

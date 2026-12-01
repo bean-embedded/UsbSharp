@@ -7,12 +7,12 @@ namespace UsbSharp.Interop
 {
     internal static unsafe class SetupApiNative
     {
-        [DllImport("setupapi.dll",EntryPoint ="SetupDiGetClassDevW",ExactSpelling =true,CharSet =CharSet.Unicode,SetLastError =true)]
+        [DllImport("setupapi.dll",EntryPoint ="SetupDiGetClassDevsW",ExactSpelling =true,CharSet =CharSet.Unicode,SetLastError =true)]
         internal static extern nint SetupDiGetClassDevs(in Guid classGuid,string? enumerator,nint parent,uint flags);
 
         [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        internal static extern bool SetupDiEnumDeviceInterface(nint set,nint device,in Guid classGuid,uint index,ref SpDeviceInterfaceData data);
+        internal static extern bool SetupDiEnumDeviceInterfaces(nint set,nint device,in Guid classGuid,uint index,ref SpDeviceInterfaceData data);
 
         [DllImport("setupapi.dll",EntryPoint ="SetupDiGetDeviceInterfaceDetailW", ExactSpelling = true, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
