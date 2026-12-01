@@ -4,7 +4,107 @@ using System.Text;
 
 namespace UsbSharp.Discovery
 {
-    internal class UsbDeviceEnumerator
+    using System.Runtime.InteropServices;
+    using UsbSharp.Interop;
+
+    /// <summary>枚举指定设备接口类当前存在的接口路径。</summary>
+    public static class UsbDeviceEnumerator
     {
+        internal delegate nint GetDeviceInfoSet(in Guid classGuid, string? enumerator,
+            nint parent, uint flags);
+        internal delegate bool EnumerateInterface(nint set, nint device, in Guid classGuid,
+            uint index, ref SpDeviceInterfaceData data);
+        internal delegate bool GetInterfaceDetail(nint set, ref SpDeviceInterfaceData data,
+            nint detail, uint detailSize, out uint required, nint deviceInfo);
+
+        /// <summary>返回去重后的设备信息快照。参数是设备接口类 GUID。</summary>
+        /// <remarks>枚举期间设备消失会报告原生错误，调用方可以重新枚举。</remarks>
+        public static IReadOnlyList<UsbDeviceInfo> Enumerate(Guid interfaceClassGuid)
+        {
+            return EnumerateCore(interfaceClassGuid,
+                SetupApiNative.SetupDiGetClassDevs,
+                SetupApiNative.SetupDiEnumDeviceInterfaces,
+                SetupApiNative.SetupDiGetDeviceInterfaceDetail,
+                SetupApiNative.SetupDiDestroyDeviceInfoList);
+        }
+
+        internal static IReadOnlyList<UsbDeviceInfo> EnumerateCore(Guid interfaceClassGuid,
+            GetDeviceInfoSet getSet, EnumerateInterface enumerate,
+            GetInterfaceDetail getDetail, Func<nint, bool> destroySet)
+        {
+            nint set = getSet(in interfaceClassGuid, null, 0,
+                NativeConstants.DIGCF_PRESENT | NativeConstants.DIGCF_DEVICEINTERFACE);
+            if (set == -1)
+                throw new UsbException("SetupDiGetClassDevsW", Marshal.GetLastPInvokeError());
+
+            try
+            {
+                var devices = new Dictionary<string, UsbDeviceInfo>(StringComparer.OrdinalIgnoreCase);
+                for (uint index = 0; ; index++)
+                {
+                    var data = new SpDeviceInterfaceData
+                    {
+                        Size = (uint)Marshal.SizeOf<SpDeviceInterfaceData>()
+                    };
+                    if (!enumerate(set, 0, in interfaceClassGuid, index, ref data))
+                    {
+                        int error = Marshal.GetLastPInvokeError();
+                        if (error == NativeConstants.ERROR_NO_MORE_ITEMS)
+                            break;
+                        throw new UsbException("SetupDiEnumDeviceInterfaces", error);
+                    }
+
+                    bool probe = getDetail(set, ref data, 0, 0, out uint required, 0);
+                    int probeError = probe ? 0 : Marshal.GetLastPInvokeError();
+                    if (!probe && probeError != NativeConstants.ERROR_INSUFFICIENT_BUFFER)
+                        throw new UsbException("SetupDiGetDeviceInterfaceDetailW (length)", probeError);
+                    if (probe || required < (IntPtr.Size == 8 ? 8u : 6u) || (required & 1) != 0)
+                        throw new InvalidDataException("SetupAPI 返回了无效的路径缓冲区长度。");
+
+                    nint detail = Marshal.AllocHGlobal(checked((int)required));
+                    try
+                    {
+                        // W 结构的 cbSize：x64=8、x86=6；路径起点在两个架构上都是 +4。
+                        Marshal.WriteInt32(detail, IntPtr.Size == 8 ? 8 : 6);
+                        if (!getDetail(set, ref data, detail, required, out uint actualRequired, 0))
+                            throw new UsbException("SetupDiGetDeviceInterfaceDetailW", Marshal.GetLastPInvokeError());
+                        if (actualRequired > required)
+                            throw new InvalidDataException("SetupAPI 返回的路径长度超过已分配的缓冲区。");
+
+                        string path = ReadDevicePath(detail, actualRequired);
+                        devices.TryAdd(path, new UsbDeviceInfo(path, interfaceClassGuid));
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(detail);
+                    }
+                }
+
+                return Array.AsReadOnly(devices.Values
+                    .OrderBy(device => device.DevicePath, StringComparer.OrdinalIgnoreCase).ToArray());
+            }
+            finally
+            {
+                destroySet(set);
+            }
+        }
+
+        private static string ReadDevicePath(nint detail, uint byteLength)
+        {
+            if (byteLength < 6 || (byteLength & 1) != 0)
+                throw new InvalidDataException("SetupAPI 返回了无效的 Unicode 路径长度。");
+
+            int length = checked((int)byteLength);
+            for (int offset = 4; offset < length; offset += 2)
+            {
+                if (Marshal.ReadInt16(detail, offset) != 0)
+                    continue;
+                if (offset == 4)
+                    throw new InvalidDataException("SetupAPI 返回的设备路径为空。");
+                return Marshal.PtrToStringUni(detail + 4, (offset - 4) / 2)!;
+            }
+
+            throw new InvalidDataException("SetupAPI 返回的设备路径缺少终止符。");
+        }
     }
 }

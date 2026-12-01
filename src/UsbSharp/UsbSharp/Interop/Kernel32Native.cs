@@ -12,6 +12,7 @@ namespace UsbSharp.Interop
         internal static extern SafeFileHandle CreateFile(string path,uint access,uint share,nint security,uint creation,uint flags,nint template);
 
         [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool CancelIoEx(SafeFileHandle file,NativeOverlapped* overlapped);
 
         [DllImport("kernel32.dll",ExactSpelling =true,SetLastError =true)]

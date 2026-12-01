@@ -1,0 +1,17 @@
+name: 构建与无硬件回归
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: 构建并执行 Windows 回归测试
+        shell: pwsh
+        run: ./scripts/verify.ps1
