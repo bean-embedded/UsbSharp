@@ -1,7 +1,9 @@
 ﻿namespace UsbSharp
 {
     using Microsoft.Win32.SafeHandles;
+    using System.Buffers;
     using System.Runtime.InteropServices;
+    using UsbSharp.Descriptors;
     using UsbSharp.Interop;
 
     /// <summary>拥有文件句柄和初始 WinUSB 接口句柄的设备会话。</summary>
@@ -13,6 +15,8 @@
             out UsbInterfaceDescriptor descriptor);
         internal delegate bool QueryPipe(nint handle, byte alternateSettingIndex,
             byte pipeIndex, out WinUsbPipeInformation information);
+        internal unsafe delegate bool ReadDescriptorNative(nint handle, byte descriptorType,
+            byte index, ushort languageId, byte* buffer, uint length, out uint transferred);
 
         private readonly object _lifecycleSync = new();
         private readonly SafeFileHandle? _file;
@@ -123,6 +127,76 @@
                 }
 
                 return Array.AsReadOnly(endpoints);
+            }
+        }
+
+        /// <summary>同步读取原始描述符，返回实际复制到 buffer 的字节数。</summary>
+        /// <param name="descriptorType">USB bDescriptorType 值。</param>
+        /// <param name="descriptorIndex">描述符索引。</param>
+        /// <param name="languageId">字符串描述符的语言 ID；其他类型通常传 0。</param>
+        /// <param name="buffer">调用方提供的非空缓冲区。</param>
+        /// <remarks>不解析描述符；成功返回 0 也可能表示缓冲区不足，不能用此 API 探测长度。</remarks>
+        public unsafe int ReadDescriptor(byte descriptorType, byte descriptorIndex,
+            ushort languageId, Span<byte> buffer)
+        {
+            return ReadDescriptorCore(descriptorType, descriptorIndex, languageId,
+                buffer, WinUsbNative.WinUsb_GetDescriptor);
+        }
+
+        internal int ReadDescriptorCore(byte descriptorType, byte descriptorIndex,
+            ushort languageId, Span<byte> buffer, ReadDescriptorNative readDescriptor)
+        {
+            lock (_lifecycleSync)
+            {
+                ObjectDisposedException.ThrowIf(IsDisposed, this);
+                return ReadDescriptorLocked(descriptorType, descriptorIndex, languageId, buffer, readDescriptor);
+            }
+        }
+
+        /// <summary>读取整个配置描述符集合，并校验配置头、总长和描述符链边界。</summary>
+        /// <remarks>返回独立字节数组；descriptorIndex 是配置索引，不是 bConfigurationValue。</remarks>
+        public unsafe byte[] ReadConfigurationDescriptor(byte descriptorIndex = 0)
+        {
+            return ReadConfigurationDescriptorCore(descriptorIndex, WinUsbNative.WinUsb_GetDescriptor);
+        }
+
+        internal byte[] ReadConfigurationDescriptorCore(byte descriptorIndex, ReadDescriptorNative readDescriptor)
+        {
+            lock (_lifecycleSync)
+            {
+                ObjectDisposedException.ThrowIf(IsDisposed, this);
+                // wTotalLength 为 USHORT。WinUSB 不保证在缓冲区不足时返回可探测的头部。
+                const int maximumLength = ushort.MaxValue;
+                byte[] rented = ArrayPool<byte>.Shared.Rent(maximumLength);
+                try
+                {
+                    int count = ReadDescriptorLocked(UsbDescriptorParser.ConfigurationType,
+                        descriptorIndex, 0, rented.AsSpan(0, maximumLength), readDescriptor);
+                    ReadOnlySpan<byte> descriptor = rented.AsSpan(0, count);
+                    UsbDescriptorParser.ValidateConfiguration(descriptor);
+                    return descriptor.ToArray();
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+        }
+
+        private unsafe int ReadDescriptorLocked(byte descriptorType, byte descriptorIndex,
+            ushort languageId, Span<byte> buffer, ReadDescriptorNative readDescriptor)
+        {
+            if (buffer.IsEmpty)
+                throw new ArgumentException("描述符接收缓冲区不能为空。", nameof(buffer));
+
+            fixed (byte* data = buffer)
+            {
+                if (!readDescriptor(_interfaceHandle, descriptorType, descriptorIndex,
+                    languageId, data, (uint)buffer.Length, out uint count))
+                    throw new UsbException("WinUsb_GetDescriptor", Marshal.GetLastPInvokeError());
+                if (count > (uint)buffer.Length)
+                    throw new InvalidDataException("WinUSB 返回的描述符长度超过接收缓冲区。");
+                return (int)count;
             }
         }
 
