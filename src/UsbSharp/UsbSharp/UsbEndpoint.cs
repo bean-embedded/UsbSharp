@@ -16,9 +16,10 @@ namespace UsbSharp
     /// <summary>一次查询得到的不可变端点信息，不持有设备句柄。</summary>
     public sealed class UsbEndpoint
     {
-        internal UsbEndpoint(byte interfaceNumber, byte alternateSettingIndex,
+        internal UsbEndpoint(object sessionToken, byte interfaceNumber, byte alternateSettingIndex,
             byte alternateSetting, Interop.WinUsbPipeInformation information)
         {
+            SessionToken = sessionToken;
             InterfaceNumber = interfaceNumber;
             AlternateSettingIndex = alternateSettingIndex;
             AlternateSetting = alternateSetting;
@@ -34,6 +35,9 @@ namespace UsbSharp
                 _ => throw new InvalidDataException("WinUSB 返回了未知的管道类型。")
             };
         }
+
+        // 只保存会话标识；不引用 UsbDevice，避免元数据快照阻止设备终结和句柄释放。
+        internal object SessionToken { get; }
 
         public byte InterfaceNumber { get; }
 

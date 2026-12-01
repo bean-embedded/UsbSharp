@@ -8,7 +8,7 @@ if (!OperatingSystem.IsWindows())
 
 var tests = NativeTests.Cases.Concat(DiscoveryTests.Cases).Concat(DeviceTests.Cases)
     .Concat(EndpointTests.Cases).Concat(DescriptorTests.Cases)
-    .Concat(ControlTransferTests.Cases).ToArray();
+    .Concat(ControlTransferTests.Cases).Concat(PipeTransferTests.Cases).ToArray();
 int failures = 0;
 foreach (var test in tests)
 {

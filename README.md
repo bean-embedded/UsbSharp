@@ -2,7 +2,7 @@
 
 使用 C# 调用 Windows 系统 WinUSB API 的 USB 库，目标是支持同步/异步传输、设备发现、热插拔和可测量的性能优化。
 
-当前实现处于阶段 03：已支持设备接口枚举、打开和释放、端点查询、描述符读取及同步控制传输。管道读写和异步传输继续按批次开发。
+当前实现处于阶段 03：已支持设备接口枚举、打开和释放、端点查询、描述符读取、同步控制传输及 Bulk/Interrupt 管道读写。下一阶段开发异步传输。
 
 需要 Windows 和 .NET 11 SDK。库、示例和测试统一使用 `net11.0-windows`，不依赖第三方包。
 
@@ -51,6 +51,31 @@ Console.WriteLine(Convert.ToHexString(status[..actual]));
 
 参考：[WinUsb_ControlTransfer](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_controltransfer)、[WINUSB_SETUP_PACKET](https://learn.microsoft.com/en-us/windows/win32/api/winusb/ns-winusb-winusb_setup_packet)。
 
+## 同步管道读写
+
+```csharp
+// 假设初始接口当前激活首个设置，固件提供 0x81 IN 和 0x02 OUT；按实际协议选择端点。
+var endpoints = device.QueryEndpoints();
+UsbEndpoint input = endpoints.Single(endpoint => endpoint.PipeId == 0x81);
+UsbEndpoint output = endpoints.Single(endpoint => endpoint.PipeId == 0x02);
+
+ReadOnlySpan<byte> command = [0x10, 0x20, 0x30];
+int sent = device.Write(output, command);
+if (sent != command.Length)
+    throw new IOException($"只发送了 {sent}/{command.Length} 字节。");
+
+// 只有在固件协议约定会返回数据时才发起读取。
+Span<byte> reply = stackalloc byte[512];
+int received = device.Read(input, reply);
+Console.WriteLine(Convert.ToHexString(reply[..received]));
+```
+
+`Read` 使用可写 Span，`Write` 使用 ReadOnlySpan，返回实际字节数。仅支持当前打开会话、当前激活设置的 Bulk/Interrupt 端点；端点快照不能跨设备、跨打开会话复用。每次读写校验当前设置值，不会因为查询了其他设置就将其激活。
+
+空读取校验后直接返回 0；空写入仍提交零长度写请求。传输缓冲区不受控制传输的 4096 字节限制，封装不自动填满、不补发，也不改变管道策略。当前同步操作串行并会阻塞调用线程，取消与超时控制留给后续阶段。详细行为和错误类型见 [开发进度](docs/开发进度.md#阶段-03-第四批同步管道读写)。
+
+参考：[WinUsb_ReadPipe](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_readpipe)、[WinUsb_WritePipe](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_writepipe)、[WinUsb_GetCurrentAlternateSetting](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getcurrentalternatesetting)。
+
 ## 构建和测试
 
 在仓库根目录执行：
@@ -61,7 +86,7 @@ Console.WriteLine(Convert.ToHexString(status[..actual]));
 ./scripts/verify.ps1 -IncludeX86
 ```
 
-测试工程是无需第三方测试包的控制台回归程序，失败时返回非零退出码。它直接引用正式库，包含 ABI、DLL 导出、资源回滚、枚举、端点查询、描述符和控制传输测试。运行真实 Windows SetupAPI 枚举和普通文件的初始化失败路径；控制传输用替换原生调用的方式测试，不打开真实 USB 设备进行传输。GitHub Actions 执行同一验证脚本。
+测试工程是无需第三方测试包的控制台回归程序，失败时返回非零退出码。它直接引用正式库，包含 ABI、DLL 导出、资源回滚、枚举、端点查询、描述符、控制传输和管道读写测试。运行真实 Windows SetupAPI 枚举和普通文件的初始化失败路径；传输用替换原生调用的方式测试，不打开真实 USB 设备进行传输。GitHub Actions 执行同一验证脚本。
 
 x86 验证优先使用仓库内 `.dotnet-x86/dotnet.exe`，否则使用系统安装的 x86 dotnet；两者都需要具备 .NET 11 x86 运行时。
 
