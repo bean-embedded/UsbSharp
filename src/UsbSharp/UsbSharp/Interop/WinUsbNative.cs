@@ -18,6 +18,11 @@ namespace UsbSharp.Interop
 
         [DllImport("winusb.dll", ExactSpelling = true, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool WinUsb_GetDescriptor(nint interfaceHandle, byte descriptorType,
+            byte index, ushort languageId, byte* buffer, uint bufferLength, out uint lengthTransferred);
+
+        [DllImport("winusb.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool WinUsb_FlushPipe(nint interfaceHandle, byte pipeId);
 
         [DllImport("winusb.dll", ExactSpelling = true, SetLastError = true)]
