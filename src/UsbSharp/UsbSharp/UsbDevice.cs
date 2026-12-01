@@ -19,6 +19,9 @@
             byte index, ushort languageId, byte* buffer, uint length, out uint transferred);
         internal unsafe delegate bool ControlTransferNative(nint handle, WinUsbSetupPacket setup,
             byte* buffer, uint length, uint* transferred, NativeOverlapped* overlapped);
+        internal delegate bool GetCurrentSetting(nint handle, out byte settingNumber);
+        internal unsafe delegate bool PipeTransferNative(nint handle, byte pipeId,
+            byte* buffer, uint length, uint* transferred, NativeOverlapped* overlapped);
 
         private readonly object _lifecycleSync = new();
         private readonly SafeFileHandle? _file;
@@ -124,7 +127,7 @@
                 {
                     if (!queryPipe(_interfaceHandle, alternateSettingIndex, index, out var information))
                         throw new UsbException("WinUsb_QueryPipe", Marshal.GetLastPInvokeError());
-                    endpoints[index] = new UsbEndpoint(descriptor.InterfaceNumber,
+                    endpoints[index] = new UsbEndpoint(_lifecycleSync, descriptor.InterfaceNumber,
                         alternateSettingIndex, descriptor.AlternateSetting, information);
                 }
 
@@ -254,6 +257,91 @@
                     return (int)count;
                 }
             }
+        }
+
+        /// <summary>从本会话当前设置的 Bulk/Interrupt IN 端点同步读取。</summary>
+        /// <param name="endpoint">由本会话 QueryEndpoints 返回的端点。</param>
+        /// <param name="buffer">接收区；空缓冲区通过端点校验后直接返回 0。</param>
+        /// <returns>实际接收字节数；只应读取 buffer 的这一部分。</returns>
+        /// <remarks>不保证填满缓冲区；同步调用与 Dispose 共用生命周期锁。</remarks>
+        public unsafe int Read(UsbEndpoint endpoint, Span<byte> buffer)
+        {
+            return ReadCore(endpoint, buffer, WinUsbNative.WinUsb_GetCurrentAlternateSetting,
+                WinUsbNative.WinUsb_ReadPipe);
+        }
+
+        internal unsafe int ReadCore(UsbEndpoint endpoint, Span<byte> buffer,
+            GetCurrentSetting getCurrentSetting, PipeTransferNative transfer)
+        {
+            lock (_lifecycleSync)
+            {
+                ValidatePipeEndpointLocked(endpoint, isRead: true, getCurrentSetting);
+                if (buffer.IsEmpty)
+                    return 0;
+                fixed (byte* data = buffer)
+                    return TransferPipeLocked(endpoint.PipeId, data, buffer.Length, "WinUsb_ReadPipe", transfer);
+            }
+        }
+
+        /// <summary>向本会话当前设置的 Bulk/Interrupt OUT 端点同步写入。</summary>
+        /// <param name="endpoint">由本会话 QueryEndpoints 返回的端点。</param>
+        /// <param name="buffer">待发送数据；空缓冲区仍提交零长度写请求。</param>
+        /// <returns>实际发送字节数；不自动重试或补发剩余数据。</returns>
+        /// <remarks>不修改发送缓冲区，不自动追加零长度包；策略沿用 WinUSB 当前设置。</remarks>
+        public unsafe int Write(UsbEndpoint endpoint, ReadOnlySpan<byte> buffer)
+        {
+            return WriteCore(endpoint, buffer, WinUsbNative.WinUsb_GetCurrentAlternateSetting,
+                WinUsbNative.WinUsb_WritePipe);
+        }
+
+        internal unsafe int WriteCore(UsbEndpoint endpoint, ReadOnlySpan<byte> buffer,
+            GetCurrentSetting getCurrentSetting, PipeTransferNative transfer)
+        {
+            lock (_lifecycleSync)
+            {
+                ValidatePipeEndpointLocked(endpoint, isRead: false, getCurrentSetting);
+                fixed (byte* data = buffer)
+                {
+                    // 零长度写也必须进入 native；提供有效地址，但 BufferLength 仍为 0。
+                    byte empty = 0;
+                    return TransferPipeLocked(endpoint.PipeId, buffer.IsEmpty ? &empty : data,
+                        buffer.Length, "WinUsb_WritePipe", transfer);
+                }
+            }
+        }
+
+        private void ValidatePipeEndpointLocked(UsbEndpoint endpoint, bool isRead,
+            GetCurrentSetting getCurrentSetting)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ArgumentNullException.ThrowIfNull(endpoint);
+            // 复用锁对象作为身份标识，不让快照反向持有设备对象。
+            if (!ReferenceEquals(endpoint.SessionToken, _lifecycleSync))
+                throw new ArgumentException("端点必须来自当前打开会话。", nameof(endpoint));
+            if (endpoint.TransferType is not (UsbTransferType.Bulk or UsbTransferType.Interrupt))
+                throw new NotSupportedException("同步管道读写仅支持 Bulk 和 Interrupt 端点。");
+            if (endpoint.Number == 0 || (endpoint.PipeId & 0x70) != 0)
+                throw new ArgumentException("非零管道的端点地址无效。", nameof(endpoint));
+            if (endpoint.IsIn != isRead)
+                throw new ArgumentException(isRead ? "读取需要 IN 端点。" : "写入需要 OUT 端点。", nameof(endpoint));
+
+            if (!getCurrentSetting(_interfaceHandle, out byte currentSetting))
+                throw new UsbException("WinUsb_GetCurrentAlternateSetting", Marshal.GetLastPInvokeError(), endpoint.PipeId);
+            // QueryEndpoints 使用枚举索引；这里比较描述符里的设置值，而不是枚举索引。
+            if (endpoint.AlternateSetting != currentSetting)
+                throw new InvalidOperationException($"端点属于设置 {endpoint.AlternateSetting}，当前激活的是 {currentSetting}。");
+        }
+
+        private unsafe int TransferPipeLocked(byte pipeId, byte* buffer, int length,
+            string operation, PipeTransferNative transfer)
+        {
+            uint count = 0;
+            // 同步路径必须提供 LengthTransferred，OVERLAPPED 为 null。
+            if (!transfer(_interfaceHandle, pipeId, buffer, (uint)length, &count, null))
+                throw new UsbException(operation, Marshal.GetLastPInvokeError(), pipeId);
+            if (count > (uint)length)
+                throw new InvalidDataException("WinUSB 返回的管道传输长度超过缓冲区。");
+            return (int)count;
         }
 
         public void Dispose()
