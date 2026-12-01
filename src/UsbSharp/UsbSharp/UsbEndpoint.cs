@@ -4,7 +4,60 @@ using System.Text;
 
 namespace UsbSharp
 {
-    internal class UsbEndpoint
+    /// <summary>USB 端点支持的传输类型。</summary>
+    public enum UsbTransferType
     {
+        Control,
+        Isochronous,
+        Bulk,
+        Interrupt
+    }
+
+    /// <summary>一次查询得到的不可变端点信息，不持有设备句柄。</summary>
+    public sealed class UsbEndpoint
+    {
+        internal UsbEndpoint(byte interfaceNumber, byte alternateSettingIndex,
+            byte alternateSetting, Interop.WinUsbPipeInformation information)
+        {
+            InterfaceNumber = interfaceNumber;
+            AlternateSettingIndex = alternateSettingIndex;
+            AlternateSetting = alternateSetting;
+            PipeId = information.PipeId;
+            MaximumPacketSize = information.MaximumPacketSize;
+            Interval = information.Interval;
+            TransferType = information.PipeType switch
+            {
+                Interop.UsbPipeType.Control => UsbTransferType.Control,
+                Interop.UsbPipeType.Isochronous => UsbTransferType.Isochronous,
+                Interop.UsbPipeType.Bulk => UsbTransferType.Bulk,
+                Interop.UsbPipeType.Interrupt => UsbTransferType.Interrupt,
+                _ => throw new InvalidDataException("WinUSB 返回了未知的管道类型。")
+            };
+        }
+
+        public byte InterfaceNumber { get; }
+
+        /// <summary>用于本次查询的设置索引，0 表示第一个设置。</summary>
+        public byte AlternateSettingIndex { get; }
+
+        /// <summary>接口描述符中的 bAlternateSetting 值。</summary>
+        public byte AlternateSetting { get; }
+
+        /// <summary>端点地址，包含端点号和方向位；不是 QueryPipe 的枚举索引。</summary>
+        public byte PipeId { get; }
+
+        public byte Number => (byte)(PipeId & 0x0f);
+
+        /// <summary>是否为从设备到主机的 IN 方向。</summary>
+        public bool IsIn => (PipeId & 0x80) != 0;
+
+        public bool IsOut => !IsIn;
+
+        public UsbTransferType TransferType { get; }
+
+        public ushort MaximumPacketSize { get; }
+
+        /// <summary>WinUSB 返回的原始间隔值；不是统一的毫秒数。</summary>
+        public byte Interval { get; }
     }
 }

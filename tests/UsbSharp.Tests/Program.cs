@@ -6,7 +6,8 @@ if (!OperatingSystem.IsWindows())
     return 2;
 }
 
-var tests = NativeTests.Cases.Concat(DiscoveryTests.Cases).Concat(DeviceTests.Cases).ToArray();
+var tests = NativeTests.Cases.Concat(DiscoveryTests.Cases).Concat(DeviceTests.Cases)
+    .Concat(EndpointTests.Cases).ToArray();
 int failures = 0;
 foreach (var test in tests)
 {
