@@ -22,7 +22,7 @@ foreach (var test in tests)
     }
 }
 
-Console.WriteLine($"RESULT {tests.Length - failures}/{tests.Length}; {RuntimeInformation.ProcessArchitecture}");
+Console.WriteLine($"RESULT {tests.Length - failures}/{tests.Length}; {RuntimeInformation.ProcessArchitecture}; {RuntimeInformation.FrameworkDescription}");
 return failures == 0 ? 0 : 1;
 
 internal static class Check

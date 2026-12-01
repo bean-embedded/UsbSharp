@@ -4,7 +4,11 @@
 
 当前实现处于阶段 02：设备接口枚举、打开和资源释放。传输 API 仍在开发中。
 
-需要 Windows 和 .NET 10 SDK。库项目不依赖第三方包。
+需要 Windows 和 .NET 11 SDK。库、示例和测试统一使用 `net11.0-windows`，不依赖第三方包。
+
+`global.json` 以 11.0.100 为 SDK 基线，允许使用更新的 11.0 正式版 SDK。默认优先查找仓库内 `.dotnet/`，再查找 dotnet 主机安装的 SDK；私有工具目录不提交到 Git。
+
+参考：[global.json 的 SDK 版本和搜索路径规则](https://learn.microsoft.com/en-us/dotnet/core/tools/global-json)。
 
 ## 当前用法
 
@@ -33,11 +37,13 @@ foreach (UsbDeviceInfo info in devices)
 
 ```powershell
 ./scripts/verify.ps1
-# 本机额外装有 x86 .NET 10 运行时时：
+# 本机额外装有 x86 .NET 11 运行时时：
 ./scripts/verify.ps1 -IncludeX86
 ```
 
 测试工程是无需第三方测试包的控制台回归程序，失败时返回非零退出码。它直接引用正式库，包含 ABI、DLL 导出、资源回滚和枚举测试。运行真实 Windows SetupAPI 枚举和普通文件的初始化失败路径，不打开真实 USB 设备进行传输。GitHub Actions 执行同一验证脚本。
+
+x86 验证优先使用仓库内 `.dotnet-x86/dotnet.exe`，否则使用系统安装的 x86 dotnet；两者都需要具备 .NET 11 x86 运行时。
 
 ## 控制台示例
 
