@@ -1,9 +1,9 @@
 using UsbSharp;
 using UsbSharp.Discovery;
 
-if (args.Length != 2 || (args[0] != "enumerate" && args[0] != "open"))
+if (args.Length != 2 || (args[0] != "enumerate" && args[0] != "open" && args[0] != "pipes"))
 {
-    Console.Error.WriteLine("用法：enumerate <设备接口类 GUID> | open <设备接口路径>");
+    Console.Error.WriteLine("用法：enumerate <设备接口类 GUID> | open <设备接口路径> | pipes <设备接口路径>");
     return 2;
 }
 
@@ -26,6 +26,12 @@ try
     {
         using var device = UsbDevice.Open(args[1]);
         Console.WriteLine($"已打开 WinUSB 接口：{device.DevicePath}");
+        if (args[0] == "pipes")
+        {
+            foreach (UsbEndpoint endpoint in device.QueryEndpoints())
+                Console.WriteLine($"0x{endpoint.PipeId:X2} {(endpoint.IsIn ? "IN" : "OUT")} " +
+                    $"{endpoint.TransferType} MPS={endpoint.MaximumPacketSize} Interval={endpoint.Interval}");
+        }
     }
 
     return 0;

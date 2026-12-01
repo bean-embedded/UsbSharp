@@ -9,7 +9,12 @@
     {
         // 只替换打开阶段的系统边界，供失败路径测试使用。
         internal delegate bool InitializeInterface(SafeFileHandle file, out nint interfaceHandle);
+        internal delegate bool QueryInterface(nint handle, byte alternateSettingIndex,
+            out UsbInterfaceDescriptor descriptor);
+        internal delegate bool QueryPipe(nint handle, byte alternateSettingIndex,
+            byte pipeIndex, out WinUsbPipeInformation information);
 
+        private readonly object _lifecycleSync = new();
         private readonly SafeFileHandle? _file;
         private readonly Func<nint, bool>? _freeInterface;
         private nint _interfaceHandle;
@@ -89,6 +94,38 @@
                 0, NativeConstants.OPEN_EXISTING, NativeConstants.FILE_FLAG_OVERLAPPED, 0);
         }
 
+        /// <summary>查询初始接口指定 alternate setting 下的非零端点信息。</summary>
+        /// <param name="alternateSettingIndex">设置的枚举索引：0 表示第一个设置。</param>
+        /// <remarks>返回只读元数据快照；查询不会切换当前设置，也不会包含控制端点零。</remarks>
+        public IReadOnlyList<UsbEndpoint> QueryEndpoints(byte alternateSettingIndex = 0)
+        {
+            return QueryEndpointsCore(alternateSettingIndex,
+                WinUsbNative.WinUsb_QueryInterfaceSettings, WinUsbNative.WinUsb_QueryPipe);
+        }
+
+        internal IReadOnlyList<UsbEndpoint> QueryEndpointsCore(byte alternateSettingIndex,
+            QueryInterface queryInterface, QueryPipe queryPipe)
+        {
+            // 查询和释放在同一把锁内，保证整个查询期间原生句柄持续有效。
+            lock (_lifecycleSync)
+            {
+                ObjectDisposedException.ThrowIf(IsDisposed, this);
+                if (!queryInterface(_interfaceHandle, alternateSettingIndex, out var descriptor))
+                    throw new UsbException("WinUsb_QueryInterfaceSettings", Marshal.GetLastPInvokeError());
+
+                var endpoints = new UsbEndpoint[descriptor.NumEndpoints];
+                for (byte index = 0; index < descriptor.NumEndpoints; index++)
+                {
+                    if (!queryPipe(_interfaceHandle, alternateSettingIndex, index, out var information))
+                        throw new UsbException("WinUsb_QueryPipe", Marshal.GetLastPInvokeError());
+                    endpoints[index] = new UsbEndpoint(descriptor.InterfaceNumber,
+                        alternateSettingIndex, descriptor.AlternateSetting, information);
+                }
+
+                return Array.AsReadOnly(endpoints);
+            }
+        }
+
         public void Dispose()
         {
             try
@@ -103,21 +140,24 @@
 
         private void DisposeCore()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
-                return;
+            lock (_lifecycleSync)
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                    return;
 
-            nint interfaceHandle = Interlocked.Exchange(ref _interfaceHandle, 0);
-            try
-            {
-                if (interfaceHandle != 0 && !_freeInterface!(interfaceHandle))
+                nint interfaceHandle = Interlocked.Exchange(ref _interfaceHandle, 0);
+                try
                 {
-                    int error = Marshal.GetLastPInvokeError();
-                    System.Diagnostics.Trace.TraceWarning($"WinUsb_Free 失败，Win32={error}。");
+                    if (interfaceHandle != 0 && !_freeInterface!(interfaceHandle))
+                    {
+                        int error = Marshal.GetLastPInvokeError();
+                        System.Diagnostics.Trace.TraceWarning($"WinUsb_Free 失败，Win32={error}。");
+                    }
                 }
-            }
-            finally
-            {
-                _file?.Dispose();
+                finally
+                {
+                    _file?.Dispose();
+                }
             }
         }
 
