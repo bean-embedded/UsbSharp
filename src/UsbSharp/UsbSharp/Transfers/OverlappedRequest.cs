@@ -1,0 +1,157 @@
+using System.Buffers;
+using System.Runtime.InteropServices;
+using UsbSharp.Interop;
+
+namespace UsbSharp.Transfers;
+
+/// <summary>单次原生请求的内存和结果；等待通知及设备句柄的所有权由上层协调。</summary>
+internal sealed unsafe class OverlappedRequest : IDisposable
+{
+    // 委托只能包裹一次原生调用；查询必须使用 bWait=false。
+    internal delegate bool SubmitNative(byte* buffer, uint length, NativeOverlapped* overlapped);
+    internal delegate bool QueryNative(NativeOverlapped* overlapped, out uint transferred);
+
+    private enum State { Created, Submitting, Pending, Completed }
+
+    private readonly object _sync = new();
+    private readonly TaskCompletionSource<int> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly ManualResetEvent _event;
+    private readonly int _length;
+    private readonly string _operation;
+    private readonly byte? _pipeId;
+    private MemoryHandle _pin;
+    private NativeOverlapped* _overlapped;
+    private State _state;
+
+    internal OverlappedRequest(ReadOnlyMemory<byte> buffer, string operation, byte? pipeId = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(operation);
+        _length = buffer.Length;
+        _operation = operation;
+        _pipeId = pipeId;
+
+        MemoryHandle pin = buffer.Pin();
+        ManualResetEvent? createdEvent = null;
+        NativeOverlapped* allocated = null;
+        try
+        {
+            if (_length != 0 && pin.Pointer == null)
+                throw new InvalidOperationException("非空缓冲区的 Pin 未返回有效地址。");
+            createdEvent = new ManualResetEvent(false);
+            // 尾部 1 字节仅为空传输提供有效地址，不计入 BufferLength。
+            allocated = (NativeOverlapped*)NativeMemory.AllocZeroed((nuint)sizeof(NativeOverlapped) + 1);
+            // 此组件走事件通知；最低位置 1，禁止该次 I/O 再向已绑定的 IOCP 投递指针。
+            allocated->EventHandle = createdEvent.SafeWaitHandle.DangerousGetHandle() | 1;
+            _event = createdEvent;
+            _overlapped = allocated;
+            _pin = pin;
+        }
+        catch
+        {
+            NativeMemory.Free(allocated);
+            try { createdEvent?.Dispose(); }
+            finally { pin.Dispose(); }
+            throw;
+        }
+    }
+
+    internal Task<int> Completion => _completion.Task;
+
+    /// <summary>上层只能借用此事件注册等待，不能关闭、设置或重置它。</summary>
+    internal WaitHandle CompletionEvent => _event;
+
+    /// <summary>投递一次；立即完成时查询结果，挂起时由通知协调器调用 TryComplete。</summary>
+    internal Task<int> Start(SubmitNative submit, QueryNative query)
+    {
+        ArgumentNullException.ThrowIfNull(submit);
+        ArgumentNullException.ThrowIfNull(query);
+        lock (_sync)
+        {
+            if (_state != State.Created)
+                throw new InvalidOperationException("每个异步请求只能提交一次。");
+            _state = State.Submitting;
+            bool success;
+            int error;
+            try
+            {
+                byte* data = _length == 0 ? (byte*)(_overlapped + 1) : (byte*)_pin.Pointer;
+                success = submit(data, (uint)_length, _overlapped);
+                error = success ? 0 : Marshal.GetLastPInvokeError();
+            }
+            catch (Exception exception)
+            {
+                // 原生入口抛异常表示调用未成功提交；委托不能在提交后再执行其他逻辑。
+                Finish(0, exception);
+                return Completion;
+            }
+
+            if (!success && error != NativeConstants.ERROR_IO_PENDING)
+                Finish(0, new UsbException(_operation, error, _pipeId));
+            else
+            {
+                _state = State.Pending;
+                if (success)
+                    TryComplete(query);
+            }
+            return Completion;
+        }
+    }
+
+    /// <summary>非阻塞查询；未完成时保持全部资源，重复完成通知不重复访问原生内存。</summary>
+    internal bool TryComplete(QueryNative query)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        lock (_sync)
+        {
+            if (_state == State.Completed)
+                return true;
+            if (_state == State.Created)
+                throw new InvalidOperationException("请求尚未提交。");
+            if (_state == State.Submitting)
+                return false; // 同线程重入通知也不能在原生提交返回前释放资源。
+
+            // 查询抛异常时不收尾：尚不能确认原生请求结束，上层必须继续协调。
+            bool success = query(_overlapped, out uint count);
+            int error = success ? 0 : Marshal.GetLastPInvokeError();
+            if (!success && error is NativeConstants.ERROR_IO_INCOMPLETE or NativeConstants.ERROR_IO_PENDING)
+                return false;
+
+            Exception? failure = !success
+                ? new UsbException("WinUsb_GetOverlappedResult", error, _pipeId)
+                : count > (uint)_length ? new InvalidDataException("异步传输完成长度超过缓冲区。") : null;
+            Finish(success ? count : 0, failure);
+            return true;
+        }
+    }
+
+    private void Finish(uint count, Exception? failure)
+    {
+        _state = State.Completed;
+        try { ReleaseResources(); }
+        catch (Exception exception) { failure ??= exception; }
+        // Task 完成前已经释放资源；用户 continuation 不在此锁内同步运行。
+        if (failure is null) _completion.TrySetResult((int)count);
+        else _completion.TrySetException(failure);
+    }
+
+    private void ReleaseResources()
+    {
+        NativeMemory.Free(_overlapped);
+        _overlapped = null;
+        MemoryHandle pin = _pin;
+        _pin = default;
+        try { pin.Dispose(); }
+        finally { _event.Dispose(); }
+    }
+
+    public void Dispose()
+    {
+        lock (_sync)
+        {
+            if (_state is State.Submitting or State.Pending)
+                throw new InvalidOperationException("原生请求仍在途，必须确认完成后才能释放。");
+            if (_state == State.Created)
+                Finish(0, new ObjectDisposedException(nameof(OverlappedRequest)));
+        }
+    }
+}
