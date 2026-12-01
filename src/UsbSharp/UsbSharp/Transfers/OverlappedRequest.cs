@@ -98,7 +98,7 @@ internal sealed unsafe class OverlappedRequest : IDisposable
     }
 
     /// <summary>非阻塞查询；未完成时保持全部资源，重复完成通知不重复访问原生内存。</summary>
-    internal bool TryComplete(QueryNative query)
+    internal bool TryComplete(QueryNative query, bool resetEvent = false)
     {
         ArgumentNullException.ThrowIfNull(query);
         lock (_sync)
@@ -110,6 +110,9 @@ internal sealed unsafe class OverlappedRequest : IDisposable
             if (_state == State.Submitting)
                 return false; // 同线程重入通知也不能在原生提交返回前释放资源。
 
+            // 通知协调器先复位再查询，避免查询后复位吞掉刚到达的最终完成信号。
+            if (resetEvent)
+                _event.Reset();
             // 查询抛异常时不收尾：尚不能确认原生请求结束，上层必须继续协调。
             bool success = query(_overlapped, out uint count);
             int error = success ? 0 : Marshal.GetLastPInvokeError();
