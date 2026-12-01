@@ -2,7 +2,7 @@
 
 使用 C# 调用 Windows 系统 WinUSB API 的 USB 库，目标是支持同步/异步传输、设备发现、热插拔和可测量的性能优化。
 
-阶段 03 的同步基础代码已完成：设备接口枚举、打开和释放、端点查询、描述符读取、同步控制传输及 Bulk/Interrupt 管道读写。阶段 04 已开始实现内部异步请求的内存与结果生命周期，公开 ReadAsync/WriteAsync 尚待等待通知和关闭协调接入。
+阶段 03 的同步基础代码已完成：设备接口枚举、打开和释放、端点查询、描述符读取、同步控制传输及 Bulk/Interrupt 管道读写。阶段 04 已实现内部异步请求及非阻塞事件等待，公开 ReadAsync/WriteAsync 尚待设备请求接纳和关闭协调接入。
 
 需要 Windows 和 .NET 11 SDK。库、示例和测试统一使用 `net11.0-windows`，不依赖第三方包。
 
@@ -86,7 +86,7 @@ Console.WriteLine(Convert.ToHexString(reply[..received]));
 ./scripts/verify.ps1 -IncludeX86
 ```
 
-测试工程是无需第三方测试包的控制台回归程序，失败时返回非零退出码。它直接引用正式库，包含 ABI、DLL 导出、资源回滚、枚举、端点查询、描述符、控制传输、管道读写和内部异步请求测试。运行真实 Windows SetupAPI 枚举、普通文件的初始化失败路径及 overlapped 文件读取；USB 传输用替换原生调用的方式测试，不打开真实 USB 设备进行传输。GitHub Actions 执行同一验证脚本。
+测试工程是无需第三方测试包的控制台回归程序，失败时返回非零退出码。它直接引用正式库，包含 ABI、DLL 导出、资源回滚、枚举、端点查询、描述符、控制传输、管道读写、内部异步请求及事件等待测试。运行真实 Windows SetupAPI 枚举、普通文件的初始化失败路径、overlapped 文件读取，以及命名管道的挂起读取和 CancelIoEx 收尾；USB 传输用替换原生调用的方式测试，不打开真实 USB 设备进行传输。GitHub Actions 执行同一验证脚本。
 
 x86 验证优先使用仓库内 `.dotnet-x86/dotnet.exe`，否则使用系统安装的 x86 dotnet；两者都需要具备 .NET 11 x86 运行时。
 
