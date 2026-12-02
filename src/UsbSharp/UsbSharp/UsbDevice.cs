@@ -449,7 +449,7 @@ namespace UsbSharp
 
         // 管道策略对两个方向都适用，此时 isRead 为 null。
         private InterfaceState ValidatePipeEndpointLocked(UsbEndpoint endpoint, bool? isRead,
-            GetCurrentSetting getCurrentSetting)
+            GetCurrentSetting getCurrentSetting, bool allowRecovery = false)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
             ArgumentNullException.ThrowIfNull(endpoint);
@@ -464,7 +464,7 @@ namespace UsbSharp
                 throw new ArgumentException(read ? "读取需要 IN 端点。" : "写入需要 OUT 端点。", nameof(endpoint));
 
             InterfaceState state = GetInterfaceStateLocked(endpoint.AssociatedInterfaceIndex);
-            state.CheckEndpoint(endpoint);
+            state.CheckEndpoint(endpoint, allowRecovery);
             if (!getCurrentSetting(state.Handle, out byte currentSetting))
                 throw new UsbException("WinUsb_GetCurrentAlternateSetting", Marshal.GetLastPInvokeError(), endpoint.PipeId);
             // QueryEndpoints 使用枚举索引；这里比较描述符里的设置值，而不是枚举索引。
@@ -537,9 +537,11 @@ namespace UsbSharp
             if (cancellationToken.CanBeCanceled)
                 cancel ??= CancelRequest;
             InterfaceState state;
+            PipeRecovery? lastRecovery;
             lock (_lifecycleSync)
             {
                 state = ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting);
+                lastRecovery = state.Recoveries.GetValueOrDefault(endpoint.PipeId);
                 if (isRead && buffer.IsEmpty)
                     return Task.FromResult(0);
                 if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);
@@ -559,6 +561,8 @@ namespace UsbSharp
                         // 关闭可能在准备期间完成。只有仍开放的会话才登记并投递。
                         ObjectDisposedException.ThrowIf(IsDisposed, this);
                         state.CheckEndpoint(endpoint); // Pin 或注册等待期间可能发生了切换。
+                        if (state.Recoveries.GetValueOrDefault(pipeId) != lastRecovery)
+                            throw new InvalidOperationException("准备传输期间管道已执行维护，请重新提交。");
                         if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);
                         cancellationToken.ThrowIfCancellationRequested();
                         lock (_requestSync)
@@ -591,7 +595,11 @@ namespace UsbSharp
                 lock (_requestSync)
                 {
                     if (--state.ActivePipes[pipeId] == 0)
+                    {
                         state.ActivePipes.Remove(pipeId);
+                        if (state.Recoveries.TryGetValue(pipeId, out var recovery))
+                            recovery.Drained?.TrySetResult();
+                    }
                     if (state.ActivePipes.Count == 0)
                         state.Drained?.TrySetResult();
                     _activeRequests--;
@@ -642,7 +650,7 @@ namespace UsbSharp
                 {
                     // 新请求已无法进入。检查计数与安装信号必须一起完成，以免错过最后一次退场。
                     cancelTransfers = _activeRequests != 0;
-                    drained = !cancelTransfers && _activeSettingChanges == 0 ? Task.CompletedTask
+                    drained = !cancelTransfers && _activeMaintenance == 0 ? Task.CompletedTask
                         : (_requestsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
                 }
 

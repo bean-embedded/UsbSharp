@@ -8,13 +8,15 @@ public sealed partial class UsbDevice
 {
     internal delegate bool SetSettingNative(nint handle, byte settingNumber);
     internal delegate bool AbortPipeNative(nint handle, byte pipeId);
-    private int _activeSettingChanges; // 由 _requestSync 保护，设备关闭也要等待切换收尾。
+    private int _activeMaintenance; // 由 _requestSync 保护，设备关闭也要等待切换收尾。
 
     private sealed class InterfaceState(nint handle)
     {
         internal readonly nint Handle = handle;
         internal UsbInterface? View;
         // _lifecycleSync 保护设置变更和端点快照。
+        // 字典写入时同时持有生命周期锁和计数锁，完成线程只在计数锁内读取。
+        internal readonly Dictionary<byte, PipeRecovery> Recoveries = [];
         internal readonly Dictionary<byte, uint?> RawReadLimits = [];
         internal long Generation;
         internal bool Changing;
@@ -27,11 +29,17 @@ public sealed partial class UsbDevice
             if (Changing) throw new InvalidOperationException("接口设置正在切换。");
         }
 
-        internal void CheckEndpoint(UsbEndpoint endpoint)
+        internal void CheckEndpoint(UsbEndpoint endpoint, bool allowRecovery = false)
         {
             CheckAvailable();
             if (endpoint.Generation != Generation)
                 throw new InvalidOperationException("端点快照已失效，请重新查询该接口的端点。");
+            if (Recoveries.TryGetValue(endpoint.PipeId, out var recovery))
+            {
+                if (recovery.Busy) throw new InvalidOperationException("管道正在执行维护操作。");
+                if (recovery.NeedsReset && !allowRecovery)
+                    throw new InvalidOperationException("管道维护失败，请重试 RecoverPipeAsync。");
+            }
         }
     }
 
@@ -51,12 +59,14 @@ public sealed partial class UsbDevice
             ObjectDisposedException.ThrowIf(IsDisposed, this);
             state = GetInterfaceStateLocked(associatedIndex);
             state.CheckAvailable();
+            if (state.Recoveries.Values.Any(r => r.Busy))
+                throw new InvalidOperationException("请等待接口的管道维护结束后再切换设置。");
             lock (_requestSync)
             {
                 pipes = [.. state.ActivePipes.Keys];
                 state.Drained = pipes.Length == 0 ? null : new(TaskCreationOptions.RunContinuationsAsynchronously);
                 drained = state.Drained?.Task ?? Task.CompletedTask;
-                _activeSettingChanges++;
+                _activeMaintenance++;
             }
             state.RawReadLimits.Clear();
             state.Generation++;
@@ -87,6 +97,9 @@ public sealed partial class UsbDevice
             // 至此设置调用已接纳。即使随后关闭，会话也会等本次切换退出才释放句柄。
             if (!set(state.Handle, settingNumber))
                 throw new UsbException("WinUsb_SetCurrentAlternateSetting", Marshal.GetLastPInvokeError());
+            lock (_lifecycleSync)
+            lock (_requestSync)
+                state.Recoveries.Clear();
         }
         finally
         {
@@ -95,7 +108,7 @@ public sealed partial class UsbDevice
                 lock (_requestSync)
                 {
                     state.Drained = null;
-                    _activeSettingChanges--;
+                    _activeMaintenance--;
                     SignalDeviceDrainedLocked();
                 }
                 state.Changing = false;
@@ -105,7 +118,7 @@ public sealed partial class UsbDevice
 
     private void SignalDeviceDrainedLocked()
     {
-        if (_activeRequests == 0 && _activeSettingChanges == 0)
+        if (_activeRequests == 0 && _activeMaintenance == 0)
             _requestsDrained?.TrySetResult();
     }
 }
