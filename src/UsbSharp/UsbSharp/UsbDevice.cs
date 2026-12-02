@@ -1,4 +1,4 @@
-﻿namespace UsbSharp
+namespace UsbSharp
 {
     using Microsoft.Win32.SafeHandles;
     using System.Buffers;
@@ -356,30 +356,71 @@
             return (int)count;
         }
 
-        // 先接通内部管道路径和设备生命周期，公开 ReadAsync/WriteAsync 在下一批提供。
+        /// <summary>从本会话当前设置的 Bulk/Interrupt IN 端点异步读取。</summary>
+        /// <param name="endpoint">由本会话 QueryEndpoints 返回的端点。</param>
+        /// <param name="buffer">接收区。空缓冲区通过端点校验后返回 0。</param>
+        /// <returns>完成时的实际接收字节数，可能小于缓冲区长度。</returns>
+        /// <remarks>在返回的 Task 结束前保留缓冲区的所有权，并保持该区域专用于本次传输。</remarks>
+        public unsafe Task<int> ReadAsync(UsbEndpoint endpoint, Memory<byte> buffer)
+        {
+            return TransferAsyncCore(endpoint, buffer, isRead: true,
+                WinUsbNative.WinUsb_GetCurrentAlternateSetting, WinUsbNative.WinUsb_ReadPipe, QueryOverlapped);
+        }
+
+        /// <summary>向本会话当前设置的 Bulk/Interrupt OUT 端点异步写入。</summary>
+        /// <param name="endpoint">由本会话 QueryEndpoints 返回的端点。</param>
+        /// <param name="buffer">发送区。空缓冲区仍提交零长度写请求。</param>
+        /// <returns>完成时的实际发送字节数，可能小于待发送长度。</returns>
+        /// <remarks>在返回的 Task 结束前保留缓冲区的所有权和内容。调用方按协议处理短写。</remarks>
+        public unsafe Task<int> WriteAsync(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer)
+        {
+            return TransferAsyncCore(endpoint, buffer, isRead: false,
+                WinUsbNative.WinUsb_GetCurrentAlternateSetting, WinUsbNative.WinUsb_WritePipe, QueryOverlapped);
+        }
+
+        private static unsafe bool QueryOverlapped(nint handle, NativeOverlapped* overlapped, out uint count)
+            => WinUsbNative.WinUsb_GetOverlappedResult(handle, overlapped, out count, wait: false);
+
         internal unsafe Task<int> TransferAsyncCore(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer,
             bool isRead, GetCurrentSetting getCurrentSetting, PipeTransferNative transfer,
             QueryOverlappedNative query, EventCompletionCoordinator.RegisterWait? registerWait = null)
         {
+            nint handle = 0;
             lock (_lifecycleSync)
             {
                 ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting);
                 if (isRead && buffer.IsEmpty)
                     return Task.FromResult(0);
-                nint handle = _interfaceHandle;
-                _activeRequests++;
-                try
-                {
-                    // 注册和投递在接纳锁内结束，关闭不能在投递前就完成取消。
-                    return CompleteRequestAsync(EventCompletionCoordinator.RunAsync(buffer,
-                        isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe",
-                        (data, length, overlapped) => transfer(handle, endpoint.PipeId,
-                            data, length, null, overlapped),
-                        (NativeOverlapped* overlapped, out uint count) => query(handle, overlapped, out count),
-                        endpoint.PipeId, registerWait));
-                }
-                catch { _activeRequests--; throw; }
             }
+
+            // Pin 可调用用户提供的 MemoryManager。准备工作在设备锁外执行。
+            byte pipeId = endpoint.PipeId;
+            bool admitted = false;
+            Task<int> request = EventCompletionCoordinator.RunAsync(buffer,
+                isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe",
+                (data, length, overlapped) =>
+                {
+                    bool submitted;
+                    int error;
+                    lock (_lifecycleSync)
+                    {
+                        // 关闭可能在准备期间完成。只有仍开放的会话才登记并投递。
+                        ObjectDisposedException.ThrowIf(IsDisposed, this);
+                        _activeRequests++;
+                        admitted = true;
+                        handle = _interfaceHandle;
+                        submitted = transfer(handle, pipeId, data, length, null, overlapped);
+                        error = submitted ? 0 : Marshal.GetLastPInvokeError();
+                    }
+                    // 退出有竞争的锁可能覆盖线程上的错误码。把原值交回请求状态机。
+                    if (!submitted)
+                        Marshal.SetLastPInvokeError(error);
+                    return submitted;
+                },
+                (NativeOverlapped* overlapped, out uint count) => query(handle, overlapped, out count),
+                pipeId, registerWait);
+            // 协调器在第一次异步等待前已尝试投递，因此可在此读取接纳结果。
+            return admitted ? CompleteRequestAsync(request) : request;
         }
 
         private async Task<int> CompleteRequestAsync(Task<int> request)
