@@ -10,6 +10,10 @@ internal static unsafe class DeviceLifetimeTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("AsyncPipes: 公开读写拒绝无效端点和已关闭会话", PublicValidation),
+        ("AsyncPipes: 挂起读取写入指定切片并返回短读长度", ReadSlice),
+        ("AsyncPipes: 写入只读切片并报告短写，不补发", WriteSlice),
+        ("AsyncPipes: Pin 内关闭会话时不再投递已准备请求", CloseDuringPin),
         ("Lifetime: 空闲异步关闭不调用取消", Idle),
         ("Lifetime: 取消返回后保留内存和两个句柄直到请求收尾", ShutdownOrder),
         ("Lifetime: 同步 Dispose 等待原生请求结束", SynchronousClose),
@@ -37,6 +41,72 @@ internal static unsafe class DeviceLifetimeTests
         ("Lifetime: 丢弃设备和 Task 后在途会话仍保活", RetainedSession),
         ("System: 设备关闭通过真实 CancelIoEx 排空命名管道读取", SystemShutdown),
     ];
+
+    private static void PublicValidation()
+    {
+        using var fake = new FakeDevice();
+        Check.Throws<ArgumentNullException>(() => fake.Device.ReadAsync(null!, Memory<byte>.Empty));
+        Check.Throws<ArgumentException>(() => fake.Device.ReadAsync(fake.Output, Memory<byte>.Empty));
+        Check.Throws<ArgumentException>(() => fake.Device.WriteAsync(fake.Input, ReadOnlyMemory<byte>.Empty));
+
+        fake.Device.Dispose();
+        Check.Throws<ObjectDisposedException>(() => fake.Device.ReadAsync(fake.Input, new byte[8]));
+        Check.Throws<ObjectDisposedException>(() => fake.Device.WriteAsync(fake.Output, new byte[8]));
+    }
+
+    private static void ReadSlice()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.CreateRequest();
+        request.Memory.GetSpan().Fill(0xCC);
+        request.OnSuccessfulQuery = (data, count) => new Span<byte>(data, (int)count).Fill(0xA5);
+        request.Start(buffer: request.Memory.Memory.Slice(2, 6));
+        Check.True(!request.Task!.IsCompleted);
+        Check.Equal((uint)6, request.SubmitLength);
+        Check.Equal((byte)0x81, request.SubmitPipeId);
+        request.Complete();
+
+        Check.Equal(3, request.Result());
+        Check.Equal(1, request.Memory.UnpinCalls);
+        Check.True(request.Memory.GetSpan()[..8].SequenceEqual(
+            new byte[] { 0xCC, 0xCC, 0xA5, 0xA5, 0xA5, 0xCC, 0xCC, 0xCC }));
+    }
+
+    private static void WriteSlice()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.CreateRequest();
+        byte[] packet = [0xEE, 0x10, 0x20, 0x30, 0x40, 0xEE];
+        packet.AsSpan().CopyTo(request.Memory.GetSpan());
+        ReadOnlyMemory<byte> payload = request.Memory.Memory.Slice(1, 4);
+        byte[]? sent = null;
+        request.OnSuccessfulQuery = (data, _) => sent = new ReadOnlySpan<byte>(data, 4).ToArray();
+        request.Start(isRead: false, buffer: payload);
+        request.Complete();
+
+        Check.Equal(3, request.Result());
+        Check.Equal((byte)0x02, request.SubmitPipeId);
+        Check.Equal((uint)4, request.SubmitLength);
+        Check.True(sent.AsSpan().SequenceEqual(packet.AsSpan(1, 4)));
+        Check.Equal(1, request.SubmitCalls);
+        Check.True(request.Memory.GetSpan()[..packet.Length].SequenceEqual(packet));
+    }
+
+    private static void CloseDuringPin()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.CreateRequest();
+        Task? closing = null;
+        request.Memory.BeforePin = () => closing = fake.Device.DisposeAsync().AsTask();
+        request.Start();
+
+        Check.Throws<ObjectDisposedException>(() => request.Result());
+        Finish(closing!);
+        Check.True(fake.File.IsClosed && request.Event!.IsClosed);
+        Check.Equal(0, fake.CancelCalls);
+        Check.Equal(0, request.SubmitCalls);
+        Check.Equal(1, request.Memory.UnpinCalls);
+    }
 
     private static void Idle()
     {
@@ -493,13 +563,18 @@ internal static unsafe class DeviceLifetimeTests
         internal SafeWaitHandle? Event;
         internal int CompletionError = 996, SubmitError = 997, SubmitCalls;
         internal uint SubmitLength;
+        internal byte SubmitPipeId;
+        internal delegate void InspectData(byte* data, uint count);
+        internal InspectData? OnSuccessfulQuery;
+        private byte* _buffer;
         internal bool Immediate, FailRegistration, ThrowSubmit;
         internal Action? BeforeSubmitReturn, BeforeQueryReturn;
         private nint _eventHandle;
 
-        internal Task<int> Start(bool empty = false, bool isRead = true, UsbEndpoint? endpoint = null)
+        internal Task<int> Start(bool empty = false, bool isRead = true, UsbEndpoint? endpoint = null,
+            ReadOnlyMemory<byte>? buffer = null)
             => Task = owner.Device.TransferAsyncCore(endpoint ?? (isRead ? owner.Input : owner.Output),
-                empty ? Memory.Memory[..0] : Memory.Memory, isRead, owner.GetCurrent, Submit, Query, Register);
+                buffer ?? (empty ? Memory.Memory[..0] : Memory.Memory), isRead, owner.GetCurrent, Submit, Query, Register);
 
         private RegisteredWaitHandle Register(WaitHandle handle, WaitOrTimerCallback callback, object state)
         {
@@ -512,7 +587,11 @@ internal static unsafe class DeviceLifetimeTests
         {
             owner.CheckLive(); Check.Equal((nint)456, handle);
             Check.True(count == null && overlapped != null && buffer != null);
-            SubmitCalls++; SubmitLength = length;
+            SubmitCalls++;
+            SubmitLength = length;
+            SubmitPipeId = pipeId;
+            _buffer = buffer;
+            Memory.NativeSubmissionStarted = true;
             _eventHandle = overlapped->EventHandle & ~((nint)1);
             if (ThrowSubmit) throw new InvalidOperationException("模拟投递入口异常。");
             BeforeSubmitReturn?.Invoke();
@@ -529,6 +608,8 @@ internal static unsafe class DeviceLifetimeTests
             if (owner.SystemIo) return PipeIo.GetOverlappedResult(owner.File, overlapped, out count, false);
             count = Math.Min(3u, SubmitLength);
             int error = Volatile.Read(ref CompletionError);
+            if (error == 0)
+                OnSuccessfulQuery?.Invoke(_buffer, count);
             Marshal.SetLastPInvokeError(error == 0 ? 5 : error);
             return error == 0;
         }
@@ -543,17 +624,25 @@ internal static unsafe class DeviceLifetimeTests
         private readonly byte[] _data = new byte[16];
         private GCHandle _pin;
         internal int PinCalls, UnpinCalls;
-        internal bool ThrowPin;
+        internal bool ThrowPin, NativeSubmissionStarted;
+        internal Action? BeforePin;
         internal bool IsPinned => _pin.IsAllocated;
         public override Span<byte> GetSpan() => _data;
         public override MemoryHandle Pin(int elementIndex = 0)
         {
+            BeforePin?.Invoke();
             if (ThrowPin) throw new InvalidOperationException("模拟固定内存失败。");
             PinCalls++;
             _pin = GCHandle.Alloc(_data, GCHandleType.Pinned);
             return new MemoryHandle((byte*)_pin.AddrOfPinnedObject() + elementIndex, default, this);
         }
-        public override void Unpin() { owner.CheckLive(); _pin.Free(); UnpinCalls++; }
+        public override void Unpin()
+        {
+            if (NativeSubmissionStarted)
+                owner.CheckLive();
+            _pin.Free();
+            UnpinCalls++;
+        }
         protected override void Dispose(bool disposing) => Check.True(!_pin.IsAllocated);
     }
 

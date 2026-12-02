@@ -2,7 +2,7 @@
 
 使用 C# 调用 Windows 系统 WinUSB API 的 USB 库，目标是支持同步/异步传输、设备发现、热插拔和可测量的性能优化。
 
-阶段 03 的同步基础代码已完成：设备接口枚举、打开和释放、端点查询、描述符读取、同步控制传输及 Bulk/Interrupt 管道读写。阶段 04 已实现内部异步请求、非阻塞事件等待、设备请求接纳和关闭排空；公开 ReadAsync/WriteAsync 为下一批任务。
+阶段 03 的同步基础代码已完成：设备接口枚举、打开和释放、端点查询、描述符读取、同步控制传输及 Bulk/Interrupt 管道读写。阶段 04 已提供 Bulk/Interrupt 管道的 `ReadAsync` 和 `WriteAsync`，并接入事件等待和设备关闭排空。
 
 需要 Windows 和 .NET 11 SDK。库、示例和测试统一使用 `net11.0-windows`，不依赖第三方包。
 
@@ -76,9 +76,28 @@ Console.WriteLine(Convert.ToHexString(reply[..received]));
 
 参考：[WinUsb_ReadPipe](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_readpipe)、[WinUsb_WritePipe](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_writepipe)、[WinUsb_GetCurrentAlternateSetting](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getcurrentalternatesetting)。
 
+## 异步管道读写
+
+```csharp
+// 使用上文按设备协议选出的 output、input 和已打开的 device。
+ReadOnlyMemory<byte> command = new byte[] { 0x10, 0x20, 0x30 };
+int sent = await device.WriteAsync(output, command);
+if (sent != command.Length)
+    throw new IOException($"只发送了 {sent}/{command.Length} 字节。");
+
+// 在设备协议约定返回数据时读取。
+Memory<byte> reply = new byte[512];
+int received = await device.ReadAsync(input, reply);
+Console.WriteLine(Convert.ToHexString(reply.Span[..received]));
+```
+
+`ReadAsync` 接收 `Memory<byte>`，`WriteAsync` 接收 `ReadOnlyMemory<byte>`。返回值为实际传输长度，空读校验后返回 0，空写仍提交零长度请求。请等原始传输任务进入终态后再复用或归还缓冲区，发送数据在此期间须保持不变。设备级取消见下文。逐请求取消和超时将在阶段 05 开发。
+
+参考 [WinUsb_GetOverlappedResult](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getoverlappedresult) 和 [.NET Memory<T> 异步使用规则](https://learn.microsoft.com/en-us/dotnet/standard/memory-and-spans/memory-t-usage-guidelines)。
+
 ## 关闭设备
 
-`UsbDevice` 支持 `IDisposable` 和 `IAsyncDisposable`，可以使用 `using` 或 `await using`。内部异步请求已接入设备生命周期，关闭顺序为：停止接纳 → 对本会话文件调用 CancelIoEx → 等待全部请求及其资源收尾 → WinUsb_Free → 关闭文件。同步操作仍与关闭共用生命周期锁，关闭会先等待已有同步调用返回。
+`UsbDevice` 支持 `IDisposable` 和 `IAsyncDisposable`，可以使用 `using` 或 `await using`。关闭顺序为：停止接纳 → 对本会话文件调用 CancelIoEx → 等待全部请求及其资源收尾 → WinUsb_Free → 关闭文件。同步操作仍与关闭共用生命周期锁，关闭会先等待已有同步调用返回。
 
 `IsDisposed` 为 true 表示已经停止接纳新操作；`Dispose` 返回或 `DisposeAsync` 完成才表示关闭流程结束。并发和重复关闭共用一次收尾；关闭错误也由后续调用继续观察。请求自己的传输错误由请求 Task 报告，不会仅因请求被取消而使设备关闭失败。
 
