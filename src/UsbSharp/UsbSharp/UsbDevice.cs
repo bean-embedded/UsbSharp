@@ -361,10 +361,17 @@ namespace UsbSharp
         /// <param name="buffer">接收区。空缓冲区通过端点校验后返回 0。</param>
         /// <returns>完成时的实际接收字节数，可能小于缓冲区长度。</returns>
         /// <remarks>在返回的 Task 结束前保留缓冲区的所有权，并保持该区域专用于本次传输。</remarks>
-        public unsafe Task<int> ReadAsync(UsbEndpoint endpoint, Memory<byte> buffer)
+        public Task<int> ReadAsync(UsbEndpoint endpoint, Memory<byte> buffer)
+            => ReadAsync(endpoint, buffer, CancellationToken.None);
+
+        /// <summary>异步读取 IN 端点，允许使用令牌取消本次传输。</summary>
+        /// <remarks>已取消的令牌会直接返回已取消的任务。在途请求按原生最终结果完成，
+        /// 请等待原始任务结束后再复用缓冲区。</remarks>
+        public unsafe Task<int> ReadAsync(UsbEndpoint endpoint, Memory<byte> buffer, CancellationToken cancellationToken)
         {
             return TransferAsyncCore(endpoint, buffer, isRead: true,
-                WinUsbNative.WinUsb_GetCurrentAlternateSetting, WinUsbNative.WinUsb_ReadPipe, QueryOverlapped);
+                WinUsbNative.WinUsb_GetCurrentAlternateSetting, WinUsbNative.WinUsb_ReadPipe, QueryOverlapped,
+                cancellationToken: cancellationToken);
         }
 
         /// <summary>向本会话当前设置的 Bulk/Interrupt OUT 端点异步写入。</summary>
@@ -372,19 +379,34 @@ namespace UsbSharp
         /// <param name="buffer">发送区。空缓冲区仍提交零长度写请求。</param>
         /// <returns>完成时的实际发送字节数，可能小于待发送长度。</returns>
         /// <remarks>在返回的 Task 结束前保留缓冲区的所有权和内容。调用方按协议处理短写。</remarks>
-        public unsafe Task<int> WriteAsync(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer)
+        public Task<int> WriteAsync(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer)
+            => WriteAsync(endpoint, buffer, CancellationToken.None);
+
+        /// <summary>异步写入 OUT 端点，允许使用令牌取消本次传输。</summary>
+        /// <remarks>已取消的令牌会直接返回已取消的任务。在途请求按原生最终结果完成，
+        /// 请等待原始任务结束后再复用缓冲区。</remarks>
+        public unsafe Task<int> WriteAsync(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
         {
             return TransferAsyncCore(endpoint, buffer, isRead: false,
-                WinUsbNative.WinUsb_GetCurrentAlternateSetting, WinUsbNative.WinUsb_WritePipe, QueryOverlapped);
+                WinUsbNative.WinUsb_GetCurrentAlternateSetting, WinUsbNative.WinUsb_WritePipe, QueryOverlapped,
+                cancellationToken: cancellationToken);
         }
+
+        private unsafe bool CancelRequest(NativeOverlapped* overlapped)
+            => Kernel32Native.CancelIoEx(_file!, overlapped);
 
         private static unsafe bool QueryOverlapped(nint handle, NativeOverlapped* overlapped, out uint count)
             => WinUsbNative.WinUsb_GetOverlappedResult(handle, overlapped, out count, wait: false);
 
         internal unsafe Task<int> TransferAsyncCore(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer,
             bool isRead, GetCurrentSetting getCurrentSetting, PipeTransferNative transfer,
-            QueryOverlappedNative query, EventCompletionCoordinator.RegisterWait? registerWait = null)
+            QueryOverlappedNative query, EventCompletionCoordinator.RegisterWait? registerWait = null,
+            CancellationToken cancellationToken = default, OverlappedRequest.CancelNative? cancel = null)
         {
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled<int>(cancellationToken);
+            if (cancellationToken.CanBeCanceled)
+                cancel ??= CancelRequest;
             nint handle = 0;
             lock (_lifecycleSync)
             {
@@ -406,6 +428,7 @@ namespace UsbSharp
                     {
                         // 关闭可能在准备期间完成。只有仍开放的会话才登记并投递。
                         ObjectDisposedException.ThrowIf(IsDisposed, this);
+                        cancellationToken.ThrowIfCancellationRequested();
                         _activeRequests++;
                         admitted = true;
                         handle = _interfaceHandle;
@@ -418,7 +441,7 @@ namespace UsbSharp
                     return submitted;
                 },
                 (NativeOverlapped* overlapped, out uint count) => query(handle, overlapped, out count),
-                pipeId, registerWait);
+                pipeId, registerWait, cancellationToken, cancel);
             // 协调器在第一次异步等待前已尝试投递，因此可在此读取接纳结果。
             return admitted ? CompleteRequestAsync(request) : request;
         }

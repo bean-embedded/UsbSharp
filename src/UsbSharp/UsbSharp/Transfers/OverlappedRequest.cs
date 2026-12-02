@@ -11,6 +11,8 @@ internal sealed unsafe class OverlappedRequest : IDisposable
     internal delegate bool SubmitNative(byte* buffer, uint length, NativeOverlapped* overlapped);
     internal delegate bool QueryNative(NativeOverlapped* overlapped, out uint transferred);
 
+    internal delegate bool CancelNative(NativeOverlapped* overlapped);
+
     private enum State { Created, Submitting, Pending, Completed }
 
     private readonly object _sync = new();
@@ -94,6 +96,22 @@ internal sealed unsafe class OverlappedRequest : IDisposable
                     TryComplete(query);
             }
             return Completion;
+        }
+    }
+
+    // 在与完成查询相同的锁内借用指针。取消调用返回时，系统仍可能使用请求资源。
+    internal bool RequestCancellation(CancelNative cancel)
+    {
+        lock (_sync)
+        {
+            if (_state != State.Pending)
+                return false;
+            if (cancel(_overlapped))
+                return true;
+            int error = Marshal.GetLastPInvokeError();
+            if (error == NativeConstants.ERROR_NOT_FOUND)
+                return false;
+            throw new UsbException("CancelIoEx", error, _pipeId);
         }
     }
 

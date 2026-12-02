@@ -1,4 +1,5 @@
 using System.Runtime.ExceptionServices;
+using UsbSharp.Interop;
 
 namespace UsbSharp.Transfers;
 
@@ -10,14 +11,20 @@ internal static class EventCompletionCoordinator
 
     internal static async Task<int> RunAsync(ReadOnlyMemory<byte> buffer, string operation,
         OverlappedRequest.SubmitNative submit, OverlappedRequest.QueryNative query,
-        byte? pipeId = null, RegisterWait? registerWait = null)
+        byte? pipeId = null, RegisterWait? registerWait = null,
+        CancellationToken cancellationToken = default, OverlappedRequest.CancelNative? cancel = null)
     {
         ArgumentNullException.ThrowIfNull(submit);
         ArgumentNullException.ThrowIfNull(query);
+        if (cancellationToken.CanBeCanceled)
+            ArgumentNullException.ThrowIfNull(cancel);
+        cancellationToken.ThrowIfCancellationRequested();
         registerWait ??= Register;
         var request = new OverlappedRequest(buffer, operation, pipeId);
         SignalWait? wait = null;
         Exception? coordinationFailure = null;
+        CancellationToken waitToken = cancellationToken;
+        bool cancelAccepted = false;
         try
         {
             // 注册失败发生在投递前，此时可以安全释放；快速完成也不会丢失通知。
@@ -33,11 +40,21 @@ internal static class EventCompletionCoordinator
 
             while (!request.Completion.IsCompleted)
             {
-                if (wait is not null)
-                    await wait.Signal.ConfigureAwait(false);
-                else
-                    // 仅在等待注册或查询异常后退回非阻塞查询，不为每次正常 I/O 轮询。
-                    await Task.Delay(10).ConfigureAwait(false);
+                if (waitToken.IsCancellationRequested)
+                {
+                    // 仅提交一次定向取消。之后继续等待原有事件并查询最终结果。
+                    waitToken = CancellationToken.None;
+                    try { cancelAccepted = request.RequestCancellation(cancel!); }
+                    catch (Exception exception) { coordinationFailure ??= exception; }
+                }
+
+                // 正常路径由事件唤醒，只有等待注册或查询异常时才退回延迟查询。
+                Task signal = wait?.Signal ?? Task.Delay(10);
+                try { await signal.WaitAsync(waitToken).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (waitToken.IsCancellationRequested)
+                {
+                    continue; // 保留原等待注册，下一轮在协调器内发起取消。
+                }
                 wait?.Dispose();
                 wait = null;
 
@@ -57,7 +74,12 @@ internal static class EventCompletionCoordinator
             }
 
             // 原生错误优先；原生成功时仍向调用方报告本次等待协调发生的异常。
-            int count = await request.Completion.ConfigureAwait(false);
+            int count;
+            try { count = await request.Completion.ConfigureAwait(false); }
+            catch (UsbException failure) when (cancelAccepted && failure.NativeErrorCode == NativeConstants.ERROR_OPERATION_ABORTED)
+            {
+                throw new OperationCanceledException("本次管道传输已取消。", failure, cancellationToken);
+            }
             if (coordinationFailure is not null)
                 ExceptionDispatchInfo.Capture(coordinationFailure).Throw();
             return count;
