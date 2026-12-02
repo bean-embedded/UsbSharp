@@ -26,7 +26,8 @@ namespace UsbSharp.Interop
         internal const uint DIGCF_PRESENT = 0x00000002;
         internal const uint DIGCF_DEVICEINTERFACE = 0x00000010;
 
-        // WinUSB 管道策略编号；值来自 SDK，不是超时时长。
+        // Windows SDK winusbio.h 中的管道策略编号。
         internal const uint PIPE_TRANSFER_TIMEOUT = 3;
+        internal const uint MAXIMUM_TRANSFER_SIZE = 8;
     }
 }

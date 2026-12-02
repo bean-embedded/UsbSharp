@@ -46,6 +46,7 @@ internal static unsafe class AssociatedInterfaceTests
         Finish(session.Device.SetAlternateSettingCore(null, 4, Set, UnexpectedAbort));
         Check.Equal((byte)4, active);
         Check.Throws<InvalidOperationException>(() => ReadEmpty(original));
+        Check.Throws<InvalidOperationException>(() => session.Device.GetMaximumTransferSizeBytes(original));
         ReadEmpty(Initial());
         ReadEmpty(associated);
         session.Device.Dispose();
@@ -350,6 +351,16 @@ internal static unsafe class AssociatedInterfaceTests
                     return true;
                 });
             Check.Equal(17u, timeout);
+            uint maximum = session.Device.GetMaximumTransferSizeCore(endpoints[1], Current,
+                (nint handle, byte pipe, uint policy, ref uint length, void* data) =>
+                {
+                    Check.Equal(expected, handle);
+                    Check.Equal(endpoints[1].PipeId, pipe);
+                    Check.Equal(8u, policy);
+                    *(uint*)data = 1024u << index;
+                    return true;
+                });
+            Check.Equal(1024u << index, maximum);
         }
     }
 

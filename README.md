@@ -128,6 +128,17 @@ int count = await device.ReadAsync(input, reply, cancellationToken);
 
 参考 [WinUsb_GetOverlappedResult](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getoverlappedresult) 和 [.NET Memory<T> 异步使用规则](https://learn.microsoft.com/en-us/dotnet/standard/memory-and-spans/memory-t-usage-guidelines)。
 
+## 查询管道最大传输长度
+
+`GetMaximumTransferSizeBytes` 查询 WinUSB 为当前 Bulk 或 Interrupt 管道报告的最大传输字节数。`UsbEndpoint.MaximumPacketSize` 来自端点描述符，表示单个 USB 数据包的最大字节数。
+
+```csharp
+uint transferBytes = device.GetMaximumTransferSizeBytes(input);
+Console.WriteLine($"端点 0x{input.PipeId:X2}：包长 {input.MaximumPacketSize} 字节，最大传输长度 {transferBytes} 字节");
+```
+
+[WinUSB 管道策略说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-functions-for-pipe-policy-modification) · [实现与测试](docs/开发进度.md#阶段-06-第三批查询管道最大传输长度)
+
 ## 管道传输超时
 
 ```csharp

@@ -8,6 +8,9 @@ internal static unsafe class PipeTransferTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("PipeSize: 在 Bulk/Interrupt IN 和 OUT 上读回驱动的 ULONG 字节数", MaximumTransferSize),
+        ("PipeSize: 读取失败保留原生错误，成功须返回完整 ULONG", MaximumTransferSizeErrors),
+        ("PipeSize: 在查询策略前校验会话、端点类型和激活设置", MaximumTransferSizeValidation),
         ("PipeTimeout: 两类管道的 IN/OUT 使用 4 字节毫秒数并读回驱动值", TimeoutValues),
         ("PipeTimeout: 拒绝原生成功但返回长度异常的值", TimeoutLength),
         ("PipeTimeout: 保留策略原生错误及管道地址", TimeoutErrors),
@@ -37,6 +40,72 @@ internal static unsafe class PipeTransferTests
         ("Pipes: 写入失败返回后才释放句柄", () => DisposeDuringCall(read: false, fail: true)),
         ("Pipes: Dispose 也等待当前设置查询结束", () => DisposeDuringCall(read: true, fail: false, duringSetting: true)),
     ];
+
+    private static void MaximumTransferSize()
+    {
+        foreach (var type in new[] { UsbPipeType.Bulk, UsbPipeType.Interrupt })
+        {
+            using var fake = new FakeTransfer(type);
+            foreach (var endpoint in new[] { fake.Input, fake.Output })
+            {
+                uint reported = 65536;
+                bool Get(nint handle, byte pipeId, uint policy, ref uint length, void* value)
+                {
+                    Check.Equal((nint)456, handle);
+                    Check.Equal(endpoint.PipeId, pipeId);
+                    Check.Equal(8u, policy);
+                    Check.Equal(4u, length);
+                    *(uint*)value = reported;
+                    return true;
+                }
+
+                Check.Equal(65536u, fake.Device.GetMaximumTransferSizeCore(endpoint, fake.GetCurrent, Get));
+                reported = uint.MaxValue;
+                Check.Equal(uint.MaxValue, fake.Device.GetMaximumTransferSizeCore(endpoint, fake.GetCurrent, Get));
+            }
+        }
+    }
+
+    private static void MaximumTransferSizeErrors()
+    {
+        using var fake = new FakeTransfer();
+        bool success = false;
+        uint reportedLength = 0;
+        bool Get(nint handle, byte pipeId, uint policy, ref uint length, void* value)
+        {
+            length = reportedLength;
+            Marshal.SetLastPInvokeError(122);
+            return success;
+        }
+        uint Read() => fake.Device.GetMaximumTransferSizeCore(fake.Output, fake.GetCurrent, Get);
+        var error = Check.Throws<UsbException>(() => Read());
+        Check.Equal("WinUsb_GetPipePolicy", error.Operation);
+        Check.Equal(122, error.NativeErrorCode);
+        Check.Equal((byte?)fake.Output.PipeId, error.PipeId);
+
+        success = true;
+        foreach (uint invalid in new[] { 0u, 1u, 8u })
+        {
+            reportedLength = invalid;
+            Check.Throws<InvalidDataException>(() => Read());
+        }
+    }
+
+    private static void MaximumTransferSizeValidation()
+    {
+        using var fake = new FakeTransfer();
+        using var other = new FakeTransfer();
+        using var iso = new FakeTransfer(UsbPipeType.Isochronous);
+        Check.Throws<ArgumentNullException>(() => fake.Device.GetMaximumTransferSizeBytes(null!));
+        Check.Throws<ArgumentException>(() => fake.Device.GetMaximumTransferSizeBytes(other.Input));
+        Check.Throws<NotSupportedException>(() => iso.Device.GetMaximumTransferSizeBytes(iso.Output));
+        fake.ActiveSetting = 2;
+        Check.Throws<InvalidOperationException>(() => fake.Device.GetMaximumTransferSizeCore(fake.Input,
+            fake.GetCurrent, (nint h, byte pipe, uint policy, ref uint length, void* value) =>
+                throw new Exception("未激活的端点不应进入策略查询。")));
+        fake.Device.Dispose();
+        Check.Throws<ObjectDisposedException>(() => fake.Device.GetMaximumTransferSizeBytes(fake.Input));
+    }
 
     private static void TimeoutValues()
     {

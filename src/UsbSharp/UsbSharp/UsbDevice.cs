@@ -403,18 +403,31 @@ namespace UsbSharp
 
         internal unsafe uint GetPipeTimeoutCore(UsbEndpoint endpoint, GetCurrentSetting getCurrentSetting,
             GetPipePolicyNative getPolicy)
+            => ReadUInt32PipePolicy(endpoint, NativeConstants.PIPE_TRANSFER_TIMEOUT, getCurrentSetting, getPolicy);
+
+        /// <summary>查询 WinUSB 为当前 Bulk/Interrupt 管道报告的最大传输长度，单位为字节。</summary>
+        /// <param name="endpoint">本会话当前设置中的 IN 或 OUT 端点。</param>
+        public unsafe uint GetMaximumTransferSizeBytes(UsbEndpoint endpoint)
+            => GetMaximumTransferSizeCore(endpoint, WinUsbNative.WinUsb_GetCurrentAlternateSetting,
+                WinUsbNative.WinUsb_GetPipePolicy);
+
+        internal unsafe uint GetMaximumTransferSizeCore(UsbEndpoint endpoint, GetCurrentSetting getCurrentSetting,
+            GetPipePolicyNative getPolicy)
+            => ReadUInt32PipePolicy(endpoint, NativeConstants.MAXIMUM_TRANSFER_SIZE, getCurrentSetting, getPolicy);
+
+        private unsafe uint ReadUInt32PipePolicy(UsbEndpoint endpoint, uint policy, GetCurrentSetting getCurrentSetting,
+            GetPipePolicyNative getPolicy)
         {
             lock (_lifecycleSync)
             {
                 nint handle = ValidatePipeEndpointLocked(endpoint, isRead: null, getCurrentSetting).Handle;
-                uint milliseconds = 0;
+                uint value = 0;
                 uint length = sizeof(uint);
-                if (!getPolicy(handle, endpoint.PipeId, NativeConstants.PIPE_TRANSFER_TIMEOUT,
-                    ref length, &milliseconds))
+                if (!getPolicy(handle, endpoint.PipeId, policy, ref length, &value))
                     throw new UsbException("WinUsb_GetPipePolicy", Marshal.GetLastPInvokeError(), endpoint.PipeId);
                 if (length != sizeof(uint))
-                    throw new InvalidDataException($"WinUSB 返回的管道超时值长度为 {length} 字节，预期为 4 字节。");
-                return milliseconds;
+                    throw new InvalidDataException($"WinUSB 返回的管道策略 0x{policy:X2} 长度为 {length} 字节，预期为 4 字节。");
+                return value;
             }
         }
 
