@@ -236,6 +236,23 @@ dotnet run -c Release --project samples/UsbSharp.Console -- usb2canfd-bulk
 
 协议依据为《USB2CANFD_S 控制协议与帧协议清单》第 1、2 节。相关代码见[真机测试](samples/UsbSharp.Console/Usb2CanFdBulkSample.cs)和[控制帧编解码](samples/UsbSharp.Console/Usb2CanFdProtocol.cs)。
 
+### 持续 Bulk IN 读取
+
+`stream-in` 按提交顺序处理完成的数据块。每个读取槽租一块缓冲区，消费回调可以在 `await` 期间借用本次实际返回的切片。回调结束后，同一个槽才会提交下一笔读取。需要在回调之外保留数据时，在回调结束前复制。读取深度同时限制在途请求与等待消费的数据块总数。
+
+下面用 DM-USB2CANFD-S 的 `0x83` 状态端点运行 5 秒。前一条命令列出板卡接口路径，将它填入第二条命令。板卡只有在已建立固件状态会话时才会上报数据，端点空闲时命令会在到期后正常退出。
+
+```powershell
+dotnet run -c Release --project samples/UsbSharp.Console -- enumerate 1d4b2365-4749-48ea-b38a-7c6fdddd7e26
+dotnet run -c Release --project samples/UsbSharp.Console -- stream-in '实际设备接口路径' initial 83 512 4 5
+```
+
+可以独立复测两槽流水读取。用例在 `0x82` 上接收并校验三条只读版本应答，然后取消挂起的读取。
+
+```powershell
+dotnet run -c Release --project tests/UsbSharp.Tests -- --usb2canfd-stream
+```
+
 ## Bulk IN 性能基准
 
 在仓库根目录执行以下命令，可以在 DM-USB2CANFD-S 上核对短包计数。该用例用两个独立的缓冲区提交读取，再发送一次只读版本查询。它校验应答 CRC，并核对计入的字节数。

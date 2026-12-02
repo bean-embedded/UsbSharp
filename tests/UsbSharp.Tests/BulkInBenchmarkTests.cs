@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using UsbSharp;
 using UsbSharp.Benchmarks;
 using UsbSharp.Discovery;
+using UsbSharp.Samples;
 
 internal static class BulkInBenchmarkTests
 {
@@ -72,7 +73,7 @@ internal static class BulkInBenchmarkTests
     }
 
     // 显式板卡用例，只发一次 GET_VERSION。在同一会话中给基准提供可以核对的真实短包。
-    internal static async Task CheckBoardAsync()
+    internal static async Task CheckBoardAsync(bool stream)
     {
         var paths = UsbDeviceEnumerator.Enumerate(new Guid("1d4b2365-4749-48ea-b38a-7c6fdddd7e26"));
         if (paths.Count != 1) throw new IOException("本用例需要一台 USB2CANFD-S。");
@@ -88,6 +89,11 @@ internal static class BulkInBenchmarkTests
         UsbEndpoint Bulk(byte pipe) => endpoints.Single(e => e.PipeId == pipe && e.TransferType == UsbTransferType.Bulk && e.AlternateSetting == 0);
         var input = Bulk(0x82);
         var output = Bulk(0x02);
+        if (stream)
+        {
+            await CheckBoardStreamAsync(device, input, output);
+            return;
+        }
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int issued = 0, frameBytes = 0;
@@ -123,6 +129,50 @@ internal static class BulkInBenchmarkTests
                 frameBytes = received;
             }
             return received;
+        }
+    }
+
+    private static async Task CheckBoardStreamAsync(UsbDevice device, UsbEndpoint input, UsbEndpoint output)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(limit.Token);
+        int submissions = 0, replies = 0, bytes = 0;
+        var run = PooledBulkReader.RunAsync(512, 2, Read, Consume, stop.Token);
+        try
+        {
+            Check.Equal(2, submissions);
+            await SendVersionAsync(limit.Token);
+        }
+        catch
+        {
+            await stop.CancelAsync();
+            try { await run; } catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            throw;
+        }
+        try { await run; }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested && !limit.IsCancellationRequested) { }
+        Check.Equal(3, replies);
+        Console.WriteLine($"PASS USB2CANFD: {replies} 条短应答校验通过，共 {bytes} B，深度 2，停止后已排空。");
+
+        Task<int> Read(Memory<byte> buffer, CancellationToken token)
+        {
+            submissions++;
+            return device.ReadAsync(input, buffer, token);
+        }
+
+        async ValueTask Consume(ReadOnlyMemory<byte> data, CancellationToken token)
+        {
+            var version = Usb2CanFdProtocol.DescribeVersion(Usb2CanFdProtocol.ParseReply(Usb2CanFdProtocol.GetVersion, data.Span));
+            bytes += data.Length;
+            Console.WriteLine($"GET_VERSION #{++replies}: {data.Length} B，{version}");
+            if (replies == 3) await stop.CancelAsync();
+            else await SendVersionAsync(token);
+        }
+
+        async Task SendVersionAsync(CancellationToken token)
+        {
+            byte[] request = Usb2CanFdProtocol.BuildQuery(Usb2CanFdProtocol.GetVersion);
+            Check.Equal(request.Length, await device.WriteAsync(output, request, token));
         }
     }
 }
