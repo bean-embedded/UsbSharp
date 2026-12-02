@@ -117,6 +117,7 @@ internal static class CanLoopbackStream
             before = credit.Counters;
             long allocationBaseline = GC.GetTotalAllocatedBytes(precise: true);
             var cpuBaseline = process.TotalProcessorTime;
+            BenchmarkEvents.Log.WindowStart();
             var clock = Stopwatch.StartNew();
             using var timer = CancellationTokenSource.CreateLinkedTokenSource(token);
             Task alarm = Task.Delay(TimeSpan.FromSeconds(seconds), timer.Token);
@@ -125,6 +126,7 @@ internal static class CanLoopbackStream
                 token.ThrowIfCancellationRequested();
                 if (!stopping && clock.Elapsed.TotalSeconds >= seconds)
                 {
+                    BenchmarkEvents.Log.WindowStop();
                     stopping = true;
                     inWindow = receiver.WireBytes;
                     framesInWindow = receiver.Frames;
