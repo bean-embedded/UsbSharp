@@ -10,6 +10,18 @@ ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; stop.Cancel();
 Console.CancelKeyPress += onCancel;
 try
 {
+    if (args.Length > 0 && args[0] == "usb2canfd-soak")
+    {
+        if (args.Length != 4 || !int.TryParse(args[1], out int cycles) || cycles is < 1 or > 1440 ||
+            !int.TryParse(args[2], out int cycleSeconds) || cycleSeconds is < 1 or > 300)
+        {
+            Console.Error.WriteLine("用法：usb2canfd-soak <轮数 1～1440> <每轮发帧秒数 1～300> <新报告.jsonl>");
+            return 2;
+        }
+        await CanSoak.RunAsync(args[3], cycles, cycleSeconds, stop.Token,
+            token => CanLoopback.RunAsync(cycleSeconds, 14, false, null, token));
+        return 0;
+    }
     if (args is ["usb2canfd-compare", var oldPath, var newPath])
     {
         var baseline = CanSeries.Read(oldPath);

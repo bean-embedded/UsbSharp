@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using System.Buffers.Binary;
 using UsbSharp.Benchmarks;
 
@@ -10,6 +11,9 @@ internal static class CanLoopbackTests
         ("回归报告：固件、位置、电源计划或单轮负载变化时拒绝比较", RejectDifferentConfig),
         ("回归报告：丢帧、重复、板卡错误及轮数不足时失败", RejectBrokenSeries),
         ("回归报告：重读原始值、保护已有文件，拒绝缺少板卡计数的输入", RoundTripReport),
+        ("长稳：比较非重叠的关闭后样本，排除初始化和单次尖峰", SoakResourceChange),
+        ("长稳：恢复完成才结束本轮，丢帧时保留已完成记录", SoakReportIntegrity),
+        ("长稳：取消后等待清理，报告可在运行中读取", SoakCancellation),
         ("Loopback: 仅应用当前会话增量，支持跳号与序列回绕", CreditSequence),
     ];
 
@@ -76,6 +80,65 @@ internal static class CanLoopbackTests
             Check.Throws<System.Text.Json.JsonException>(() => CanSeries.Read(path));
         }
         finally { File.Delete(path); }
+    }
+
+    private static void SoakResourceChange()
+    {
+        SoakSample[] samples = [.. new[] { 1000, 6, 4, 5, 42, 11, 10, 300 }.Select(n => new SoakSample(n, n * 10, n * 100))];
+        Check.Equal(null, SoakSample.MedianChange(samples[..6]));
+        Check.Equal(new SoakSample(6, 60, 600), SoakSample.MedianChange(samples));
+    }
+
+    private static JsonNode[] ReadSoak(string path)
+    {
+        using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+        return reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => JsonNode.Parse(line)!).ToArray();
+    }
+
+    private static void SoakReportIntegrity()
+    {
+        var run = Series().Runs[0];
+        string path = Path.Combine(Path.GetTempPath(), $"usbsharp-{Guid.NewGuid():N}.jsonl");
+        int opens = 0;
+        try
+        {
+            Task<CanRun> Fake(CancellationToken token) => Task.FromResult(++opens == 1 ? run : run with { Duplicates = 1 });
+            Check.Throws<InvalidDataException>(() => CanSoak.RunAsync(path, 3, 10, default, Fake).GetAwaiter().GetResult());
+            var events = ReadSoak(path);
+            Check.Equal("Started,CycleStarted,Closed,CycleStarted,Failed", string.Join(',', events.Select(e => (string?)e["Kind"])));
+            Check.Equal(1, (int)events[^1]["Data"]!["CompletedCycles"]!);
+            Check.Equal(2000, (int)events[^1]["Data"]!["VerifiedFrames"]!);
+            Check.Throws<IOException>(() => CanSoak.RunAsync(path, 1, 10, default, Fake).GetAwaiter().GetResult());
+            Check.Equal(2, opens);
+            Check.Equal(events.Length, ReadSoak(path).Length);
+        }
+        finally { File.Delete(path); }
+    }
+
+    private static void SoakCancellation()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"usbsharp-{Guid.NewGuid():N}.jsonl");
+        using var stop = new CancellationTokenSource();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<CanRun> Fake(CancellationToken token)
+        {
+            try { await Task.Delay(Timeout.Infinite, token); }
+            finally { await release.Task; }
+            throw new InvalidOperationException();
+        }
+        try
+        {
+            var work = CanSoak.RunAsync(path, 2, 10, stop.Token, Fake);
+            stop.Cancel();
+            Check.True(!work.IsCompleted);
+            Check.Equal("CycleStarted", (string?)ReadSoak(path)[^1]["Kind"]);
+            release.SetResult();
+            Check.Throws<OperationCanceledException>(() => work.GetAwaiter().GetResult());
+            var end = ReadSoak(path)[^1];
+            Check.Equal("Cancelled", (string?)end["Kind"]);
+            Check.Equal(0, (int)end["Data"]!["CompletedCycles"]!);
+        }
+        finally { release.TrySetResult(); File.Delete(path); }
     }
 
     private static void MixedFrames()
