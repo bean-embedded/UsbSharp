@@ -77,7 +77,7 @@ internal static class CanLoopbackStream
         }
     }
 
-    internal static async Task MeasureAsync(UsbDevice device, UsbEndpoint tx, UsbEndpoint rx, UsbEndpoint status,
+    internal static async Task MeasureAsync(CanLoopback.BulkTransfer bulk, string backend, bool rawIo,
         CanCredits credit, int seconds, int window, CancellationToken token)
     {
         byte[] outBuffer = new byte[7 * TxSize], inBuffer = new byte[4096], statusBuffer = new byte[512];
@@ -86,13 +86,18 @@ internal static class CanLoopbackStream
         Task<int>? read = null, update = null, write = null;
         int issued = 0, confirmed = 0, batch = 0;
         var receiver = new Receiver(credit.Session);
-        long inWindow = 0;
+        long inWindow = 0, rxStarted = 0;
+        long drainStarted = 0, allocated = 0;
+        double cpuMilliseconds = 0;
+        var latency = new List<long>(4096);
+        using var process = Process.GetCurrentProcess();
         int framesInWindow = 0, txInWindow = 0;
         bool stopping = false;
+        CanCredits.Stats before;
         try
         {
-            read = device.ReadAsync(rx, inBuffer, stop.Token);
-            update = device.ReadAsync(status, statusBuffer, stop.Token);
+            read = SubmitRead();
+            update = bulk(0x83, statusBuffer, stop.Token);
             async Task NextReport()
             {
                 int previous = credit.Reports;
@@ -105,11 +110,13 @@ internal static class CanLoopbackStream
                     catch (OperationCanceledException) when (!token.IsCancellationRequested)
                     { throw new TimeoutException("等待周期统计超时。"); }
                     if (count > 0) credit.Accept(statusBuffer.AsSpan(0, count));
-                    update = device.ReadAsync(status, statusBuffer, stop.Token);
+                    update = bulk(0x83, statusBuffer, stop.Token);
                 }
             }
             await NextReport();
-            var before = credit.Counters;
+            before = credit.Counters;
+            long allocationBaseline = GC.GetTotalAllocatedBytes(precise: true);
+            var cpuBaseline = process.TotalProcessorTime;
             var clock = Stopwatch.StartNew();
             using var timer = CancellationTokenSource.CreateLinkedTokenSource(token);
             Task alarm = Task.Delay(TimeSpan.FromSeconds(seconds), timer.Token);
@@ -122,20 +129,24 @@ internal static class CanLoopbackStream
                     inWindow = receiver.WireBytes;
                     framesInWindow = receiver.Frames;
                     txInWindow = confirmed;
+                    allocated = GC.GetTotalAllocatedBytes(precise: true) - allocationBaseline;
+                    cpuMilliseconds = (process.TotalProcessorTime - cpuBaseline).TotalMilliseconds;
                     alarm = Task.Delay(TimeSpan.FromSeconds(3), timer.Token);
                 }
                 if (stopping && (write is null && receiver.Frames == issued || alarm.IsCompleted)) break;
                 if (read.IsCompleted)
                 {
                     int n = await read;
+                    if (!stopping && n > 0 && latency.Count < latency.Capacity)
+                        latency.Add(Stopwatch.GetTimestamp() - rxStarted);
                     receiver.Accept(inBuffer.AsSpan(0, n), issued);
-                    read = device.ReadAsync(rx, inBuffer, stop.Token);
+                    read = SubmitRead();
                 }
                 if (update.IsCompleted)
                 {
                     int n = await update;
                     if (n > 0) credit.Accept(statusBuffer.AsSpan(0, n));
-                    update = device.ReadAsync(status, statusBuffer, stop.Token);
+                    update = bulk(0x83, statusBuffer, stop.Token);
                 }
                 if (write?.IsCompleted == true)
                 {
@@ -152,7 +163,7 @@ internal static class CanLoopbackStream
                     {
                         credit.Reserve(batch);
                         for (int i = 0; i < batch; i++) Encode(outBuffer.AsSpan(i * TxSize, TxSize), credit.Session, issued++);
-                        write = device.WriteAsync(tx, outBuffer.AsMemory(0, batch * TxSize), stop.Token);
+                        write = bulk(0x01, outBuffer.AsMemory(0, batch * TxSize), stop.Token);
                     }
                 }
                 if (stopping && write is null && receiver.Frames == issued) break;
@@ -163,20 +174,39 @@ internal static class CanLoopbackStream
             if (write is not null) throw new TimeoutException("测量结束后 OUT 仍未完成。");
             timer.Cancel();
             await NextReport();
-            Console.WriteLine(JsonSerializer.Serialize(new { Seconds = seconds, Window = window, Board = credit.Counters.Since(before), TxConfirmed = confirmed,
-                RxVerified = receiver.Frames, Missing = confirmed - receiver.Frames, receiver.Duplicates, receiver.Echoes,
-                FramesPerSecond = (double)framesInWindow / seconds, UsbInBytes = inWindow,
-                UsbOutBytes = (long)txInWindow * TxSize, UsbInMiBps = inWindow / (seconds * 1048576.0),
-                UsbOutMiBps = (long)txInWindow * TxSize / (seconds * 1048576.0),
-                CanPayloadMiBps = (long)framesInWindow * 64 / (seconds * 1048576.0) }));
-            if (receiver.Frames == 0 || receiver.Frames != confirmed || receiver.Duplicates != 0 || receiver.TailLength != 0)
-                throw new IOException("外部回环发送与回读帧不一致。");
+
         }
         finally
         {
+            drainStarted = Stopwatch.GetTimestamp();
             await stop.CancelAsync();
             try { await Task.WhenAll(new[] { read, update, write }.OfType<Task<int>>()); }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         }
+        double drainMilliseconds = Stopwatch.GetElapsedTime(drainStarted).TotalMilliseconds;
+        latency.Sort();
+        double? Percentile(double p) => latency.Count == 0 ? null :
+            latency[(int)Math.Ceiling(p * latency.Count) - 1] * 1000.0 / Stopwatch.Frequency;
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            Backend = backend, RawIo = rawIo, Seconds = seconds, Window = window,
+            Board = credit.Counters.Since(before), TxConfirmed = confirmed, RxVerified = receiver.Frames,
+            Missing = confirmed - receiver.Frames, receiver.Duplicates, receiver.Echoes,
+            FramesPerSecond = (double)framesInWindow / seconds, UsbInBytes = inWindow,
+            UsbOutBytes = (long)txInWindow * TxSize, UsbInMiBps = inWindow / (seconds * 1048576.0),
+            UsbOutMiBps = (long)txInWindow * TxSize / (seconds * 1048576.0),
+            CanPayloadMiBps = (long)framesInWindow * 64 / (seconds * 1048576.0),
+            RxLatencySamples = latency.Count, RxP50Milliseconds = Percentile(.5), RxP99Milliseconds = Percentile(.99),
+            ProcessCpuMilliseconds = cpuMilliseconds, ProcessAllocatedBytes = allocated, DrainMilliseconds = drainMilliseconds
+        }));
+        if (receiver.Frames == 0 || receiver.Frames != confirmed || receiver.Duplicates != 0 || receiver.TailLength != 0)
+            throw new IOException("外部回环发送与回读帧不一致。");
+
+        Task<int> SubmitRead()
+        {
+            rxStarted = Stopwatch.GetTimestamp();
+            return bulk(0x81, inBuffer, stop.Token);
+        }
+
     }
 }

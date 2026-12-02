@@ -7,11 +7,36 @@ namespace UsbSharp.Benchmarks;
 
 internal sealed class CanLoopback
 {
-    private readonly UsbDevice _device;
-    private readonly UsbEndpoint _command, _reply, _status, _tx, _rx;
-    private CanLoopback(UsbDevice device)
+    internal delegate Task<int> BulkTransfer(byte endpoint, Memory<byte> buffer, CancellationToken token);
+    private readonly BulkTransfer _bulk;
+    private readonly string _backend;
+    private readonly bool _rawIo;
+
+    private CanLoopback(BulkTransfer bulk, string backend, bool rawIo)
     {
-        _device = device;
+        _bulk = bulk;
+        _backend = backend;
+        _rawIo = rawIo;
+    }
+
+    private static UsbEndpoint Pipe(IReadOnlyList<UsbEndpoint> endpoints, int number, byte address) =>
+        endpoints.FirstOrDefault(e => e.InterfaceNumber == number && e.AlternateSetting == 0 &&
+            e.PipeId == address && e.TransferType == UsbTransferType.Bulk)
+        ?? throw new IOException($"接口 {number} 的 Bulk 端点 0x{address:X2} 未找到。");
+
+    internal static async Task RunAsync(int seconds, int window, bool? rawIoOverride, string? nativeDll, CancellationToken token)
+    {
+        var devices = UsbDeviceEnumerator.Enumerate(new Guid("1d4b2365-4749-48ea-b38a-7c6fdddd7e26"));
+        if (devices.Count != 1) throw new IOException($"需要一台 USB2CANFD-S，当前找到 {devices.Count} 台。");
+        if (nativeDll is not null)
+        {
+            bool nativeRawIo = rawIoOverride ?? false;
+            using var native = new NativeLibUsb(nativeDll, nativeRawIo);
+            await new CanLoopback(native.BulkAsync, $"libusb {native.Version}", nativeRawIo).RunBoardAsync(seconds, window, token);
+            return;
+        }
+
+        await using var device = UsbDevice.Open(devices[0].DevicePath);
         byte[] descriptor = new byte[18];
         if (device.ReadDescriptor(1, 0, 0, descriptor) != 18 ||
             BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(8)) != 0x34B7 ||
@@ -19,20 +44,24 @@ internal sealed class CanLoopback
             throw new InvalidDataException("设备描述符与 USB2CANFD-S 不符。");
         var control = device.GetAssociatedInterface(0).QueryEndpoints();
         var data = device.GetAssociatedInterface(1).QueryEndpoints();
-        _command = Pipe(control, 1, 0x02); _reply = Pipe(control, 1, 0x82);
-        _tx = Pipe(data, 2, 0x01); _rx = Pipe(data, 2, 0x81);
-        _status = Pipe(device.QueryEndpoints(), 0, 0x83);
-    }
+        var rx = Pipe(data, 2, 0x81);
+        var pipes = new Dictionary<byte, UsbEndpoint>
+        {
+            [0x02] = Pipe(control, 1, 0x02), [0x82] = Pipe(control, 1, 0x82),
+            [0x01] = Pipe(data, 2, 0x01), [0x81] = rx, [0x83] = Pipe(device.QueryEndpoints(), 0, 0x83)
+        };
+        bool previous = device.GetPipePolicy(rx, UsbBooleanPipePolicy.RawIo);
+        bool rawIo = rawIoOverride ?? previous;
+        if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, rawIo);
+        try { await new CanLoopback(Transfer, "UsbSharp", rawIo).RunBoardAsync(seconds, window, token); }
+        finally { if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, previous); }
 
-    private static UsbEndpoint Pipe(IReadOnlyList<UsbEndpoint> endpoints, int number, byte address) =>
-        endpoints.Single(e => e.InterfaceNumber == number && e.AlternateSetting == 0 && e.PipeId == address && e.TransferType == UsbTransferType.Bulk);
-
-    internal static async Task RunAsync(int seconds, int window, CancellationToken token)
-    {
-        var devices = UsbDeviceEnumerator.Enumerate(new Guid("1d4b2365-4749-48ea-b38a-7c6fdddd7e26"));
-        if (devices.Count != 1) throw new IOException($"需要一台 USB2CANFD-S，当前找到 {devices.Count} 台。");
-        await using var device = UsbDevice.Open(devices[0].DevicePath);
-        await new CanLoopback(device).RunBoardAsync(seconds, window, token);
+        Task<int> Transfer(byte address, Memory<byte> buffer, CancellationToken cancellationToken)
+        {
+            var endpoint = pipes[address];
+            return endpoint.IsIn ? device.ReadAsync(endpoint, buffer, cancellationToken) :
+                device.WriteAsync(endpoint, buffer, cancellationToken);
+        }
     }
 
     private async Task<byte[]> Command(byte cmd, byte[] payload, int expected = -1)
@@ -41,9 +70,9 @@ internal sealed class CanLoopback
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(3));
         try
         {
-            if (await _device.WriteAsync(_command, request, limit.Token) != request.Length) throw new IOException($"命令 {cmd} 短写。");
+            if (await _bulk(0x02, request, limit.Token) != request.Length) throw new IOException($"命令 {cmd} 短写。");
             int count;
-            do { count = await _device.ReadAsync(_reply, reply, limit.Token); } while (count == 0);
+            do { count = await _bulk(0x82, reply, limit.Token); } while (count == 0);
             var body = Usb2CanFdProtocol.ParseReply(cmd, reply.AsSpan(0, count)).ToArray();
             if (expected >= 0 && body.Length != expected) throw new InvalidDataException($"命令 {cmd} 期望 {expected} B，实收 {body.Length} B。");
             return body;
@@ -95,7 +124,7 @@ internal sealed class CanLoopback
         {
             while (credit.Enabled is null)
             {
-                int n = await _device.ReadAsync(_status, buffer, limit.Token);
+                int n = await _bulk(0x83, buffer, limit.Token);
                 if (n > 0) credit.Accept(buffer.AsSpan(0, n));
             }
         }
@@ -132,7 +161,7 @@ internal sealed class CanLoopback
                 await Configure(loop);
                 var credit = await Sync();
                 await Enable(true);
-                await CanLoopbackStream.MeasureAsync(_device, _tx, _rx, _status, credit, seconds, window, token);
+                await CanLoopbackStream.MeasureAsync(_bulk, _backend, _rawIo, credit, seconds, window, token);
             }
             finally
             {

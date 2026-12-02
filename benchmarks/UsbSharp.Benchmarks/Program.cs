@@ -10,10 +10,17 @@ Console.CancelKeyPress += onCancel;
 try
 {
     int window = 14;
-    if (args.Length is 2 or 3 && args[0] == "usb2canfd-loopback" && int.TryParse(args[1], out int loopSeconds) && loopSeconds is >= 1 and <= 300 &&
-        (args.Length == 2 || int.TryParse(args[2], out window) && window is >= 1 and <= 96))
+    if (args.Length > 0 && args[0] == "usb2canfd-loopback")
     {
-        await CanLoopback.RunAsync(loopSeconds, window, stop.Token);
+        if (args.Length is < 2 or > 5 || !int.TryParse(args[1], out int loopSeconds) || loopSeconds is < 1 or > 300 ||
+            (args.Length >= 3 && (!int.TryParse(args[2], out window) || window is < 1 or > 96)) ||
+            (args.Length >= 4 && args[3] is not ("raw-off" or "raw-on")))
+        {
+            Console.Error.WriteLine("用法：usb2canfd-loopback <秒数 1～300> [在途上限 1～96 [raw-off|raw-on [libusb DLL 路径]]]");
+            return 2;
+        }
+        await CanLoopback.RunAsync(loopSeconds, window, args.Length >= 4 ? args[3] == "raw-on" : null,
+            args.Length == 5 ? args[4] : null, stop.Token);
         return 0;
     }
     if (args.Length != 6 || !byte.TryParse(args[2], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out byte pipeId) ||
@@ -21,7 +28,7 @@ try
         !int.TryParse(args[5], out int seconds) || seconds is < 1 or > 86400 ||
         (args[1] != "initial" && !byte.TryParse(args[1], out _)))
     {
-        Console.Error.WriteLine("用法：usb2canfd-loopback <秒数 1～300> [在途上限 1～96] 或 <设备接口路径> <initial 或关联接口索引> <IN 地址十六进制，如 81> <块字节数> <深度> <秒数 1～86400>");
+        Console.Error.WriteLine("用法：<设备接口路径> <initial 或关联接口索引> <IN 地址十六进制，如 81> <块字节数> <深度> <秒数 1～86400>");
         return 2;
     }
     await using var device = UsbDevice.Open(args[0]);
@@ -47,7 +54,7 @@ try
     return 0;
 }
 catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 130; }
-catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or TimeoutException)
+catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or TimeoutException or BadImageFormatException or DllNotFoundException or EntryPointNotFoundException)
 {
     Console.Error.WriteLine(error.Message);
     return 1;
