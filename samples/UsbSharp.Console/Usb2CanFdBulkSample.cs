@@ -11,17 +11,22 @@ internal static class Usb2CanFdBulkSample
 
     internal static async Task RunAsync(string? path)
     {
-        if (path is null)
-        {
-            var devices = UsbDeviceEnumerator.Enumerate(InterfaceClass);
-            if (devices.Count == 0)
-                throw new IOException("未找到 USB2CANFD-S 的 WinUSB 接口。");
-            if (devices.Count > 1)
-                throw new IOException($"发现多个候选接口。请用 enumerate {InterfaceClass} 列出路径，再指定一台设备。");
-            path = devices[0].DevicePath;
-        }
+        await using var device = UsbDevice.Open(path ?? FindSinglePath());
+        await VerifyAsync(device);
+    }
 
-        await using var device = UsbDevice.Open(path);
+    internal static string FindSinglePath()
+    {
+        var devices = UsbDeviceEnumerator.Enumerate(InterfaceClass);
+        if (devices.Count == 0)
+            throw new IOException("未找到 USB2CANFD-S 的 WinUSB 接口。可在监听命令中指定已知设备路径等候接入。");
+        if (devices.Count > 1)
+            throw new IOException($"发现多个候选接口。请用 enumerate {InterfaceClass} 列出路径，再指定一台设备。");
+        return devices[0].DevicePath;
+    }
+
+    internal static async Task<UsbEndpoint> VerifyAsync(UsbDevice device)
+    {
         byte[] descriptor = new byte[18]; // USB_DEVICE_DESCRIPTOR 的 VID、PID 分别位于偏移 8、10。
         if (device.ReadDescriptor(1, 0, 0, descriptor) != descriptor.Length || descriptor[0] != 18 || descriptor[1] != 1 ||
             BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(8)) != 0x34B7 ||
@@ -79,6 +84,7 @@ internal static class Usb2CanFdBulkSample
         }
         string infoText = Usb2CanFdProtocol.DescribeModule(Usb2CanFdProtocol.ParseReply(info, reply.AsSpan(0, count)));
         Console.WriteLine($"PASS GET_MODULE_INFO（异步） OUT={request.Length} B IN={count} B | {infoText}");
+        return input;
     }
 
     private static void CheckWrite(int count, int expected)

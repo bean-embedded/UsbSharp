@@ -205,6 +205,14 @@ dotnet run -c Release --project samples/UsbSharp.Console -- watch 1d4b2365-4749-
 
 库调用入口是 `UsbDeviceWatcher.WatchAsync`。首次发现的板卡显示 `Present #1`，移除后显示 `Removed #1`，重新插入时显示带新编号的 `Arrived`。[事件与重扫约定](docs/开发进度.md#阶段-07-第一批无窗口设备接口监听)
 
+要同时验证设备会话和挂起读取，可在接着单块 DM-USB2CANFD-S 时运行：
+
+```powershell
+dotnet run -c Release --project samples/UsbSharp.Console -- usb2canfd-watch 5
+```
+
+每次连接会查询版本和能力，然后在 `0x82` 提交一次异步读取。5 秒到期或按 Ctrl+C 时，示例会关闭会话并打印读取结果。省略秒数可持续监听并在同一路径重插后复测。已知设备路径时可用 `usb2canfd-watch 60 '设备接口路径'` 在板卡接入前启动。[连接编号与会话释放](docs/开发进度.md#阶段-07-第二批按连接编号释放和重开会话)
+
 ### USB2CANFD-S 真机 Bulk 测试
 
 在 Windows 上接好单路 `DM-USB2CANFD-S`（`34B7:6877`，WinUSB），关闭正在使用模块的上位机。在仓库根目录运行下面的命令。测试只查询模块自身，不需要接 CAN 总线。
