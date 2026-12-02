@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using UsbSharp;
 using UsbSharp.Interop;
+using UsbSharp.Discovery;
 using UsbSharp.Transfers;
 
 internal static unsafe class DeviceLifetimeTests
@@ -62,6 +63,9 @@ internal static unsafe class DeviceLifetimeTests
         ("Lifetime: 取消调用方关闭等待不会提前释放", CancelCloseAwait),
         ("Lifetime: 丢弃设备和 Task 后在途会话仍保活", RetainedSession),
         ("System: 设备关闭通过真实 CancelIoEx 排空命名管道读取", SystemShutdown),
+        ("Connection: 旧会话排空后重开，迟到移除和到达不影响新会话", ConnectionReconnect),
+        ("Connection: 重扫使真实挂起读取结束并释放句柄", ConnectionInvalidated),
+        ("Connection: 打开失败可重试，其他接口和已移除编号不能打开会话", ConnectionRetry),
     ];
 
     private static void PreCanceled()
@@ -779,6 +783,76 @@ internal static unsafe class DeviceLifetimeTests
         Check.Equal(1, request.Memory.UnpinCalls);
         Check.Equal(1, fake.FreeCalls);
     });
+
+    private static void ConnectionReconnect()
+    {
+        using var first = new FakeDevice();
+        using var second = new FakeDevice();
+        var target = new UsbDeviceInfo("LIFETIME-test", Guid.NewGuid());
+        int opens = 0;
+        var connection = new UsbDeviceConnection(target, _ => ++opens == 1 ? first.Device : second.Device);
+        var initial = new UsbDeviceChange(UsbDeviceChangeKind.Present, target with { DevicePath = "lifetime-test" }, 1);
+        var removal = initial with { Kind = UsbDeviceChangeKind.Removed };
+        var arrival = initial with { Kind = UsbDeviceChangeKind.Arrived, Generation = 2 };
+        Check.True(ReferenceEquals(first.Device, connection.ApplyAsync(initial).AsTask().Result));
+        Request request = first.Start();
+        var closing = connection.ApplyAsync(removal).AsTask();
+        var reopening = connection.ApplyAsync(arrival).AsTask();
+        try
+        {
+            Check.True(first.Device.IsDisposed && !closing.IsCompleted && !reopening.IsCompleted);
+            Check.True(request.Memory.IsPinned && !first.File.IsClosed);
+            Check.Equal(1, first.CancelCalls);
+            Check.Equal(1, opens);
+        }
+        finally { request.Complete(995); }
+        Finish(Task.WhenAll(closing, reopening));
+        Check.Equal(995, Check.Throws<UsbException>(() => request.Result()).NativeErrorCode);
+        Check.True(first.File.IsClosed && !request.Memory.IsPinned);
+        Check.True(ReferenceEquals(second.Device, reopening.Result));
+        Check.True(connection.ApplyAsync(removal).AsTask().Result is null);
+        Check.True(connection.ApplyAsync(initial).AsTask().Result is null);
+        Check.True(connection.ApplyAsync(arrival).AsTask().Result is null);
+        Check.Equal(2, opens);
+        Check.True(!second.Device.IsDisposed);
+        Finish(connection.DisposeAsync().AsTask());
+        Check.True(second.File.IsClosed);
+        Check.Throws<ObjectDisposedException>(() => Finish(connection.ApplyAsync(arrival).AsTask()));
+    }
+
+    private static void ConnectionInvalidated() => WithSystemPipe((fake, _) =>
+    {
+        var target = new UsbDeviceInfo(fake.Device.DevicePath, Guid.NewGuid());
+        var connection = new UsbDeviceConnection(target, _ => fake.Device);
+        var initial = new UsbDeviceChange(UsbDeviceChangeKind.Present, target, 7);
+        Finish(connection.ApplyAsync(initial).AsTask());
+        var request = fake.Start();
+        Check.True(!request.Task!.IsCompleted && request.Memory.IsPinned);
+        Finish(connection.ApplyAsync(initial with { Kind = UsbDeviceChangeKind.Invalidated }).AsTask());
+        Check.Equal(995, Check.Throws<UsbException>(() => request.Result()).NativeErrorCode);
+        Check.Equal(1, request.Memory.UnpinCalls);
+        Check.True(fake.File.IsClosed && request.Event!.IsClosed);
+        Finish(connection.DisposeAsync().AsTask());
+    });
+
+    private static void ConnectionRetry()
+    {
+        using var fake = new FakeDevice();
+        var target = new UsbDeviceInfo(fake.Device.DevicePath, Guid.NewGuid());
+        int attempts = 0;
+        var failure = new UsbException("CreateFileW", 2);
+        var connection = new UsbDeviceConnection(target, _ => ++attempts == 1 ? throw failure : fake.Device);
+        var arrival = new UsbDeviceChange(UsbDeviceChangeKind.Arrived, target, 3);
+        Finish(connection.ApplyAsync(arrival with { Device = target with { InterfaceClassGuid = Guid.NewGuid() } }).AsTask());
+        Finish(connection.ApplyAsync(arrival with { Device = target with { DevicePath = "other" } }).AsTask());
+        Check.Equal(0, attempts);
+        Check.True(ReferenceEquals(failure, Check.Throws<UsbException>(() => Finish(connection.ApplyAsync(arrival).AsTask()))));
+        Check.True(ReferenceEquals(fake.Device, connection.ApplyAsync(arrival).AsTask().Result));
+        Finish(connection.ApplyAsync(arrival with { Kind = UsbDeviceChangeKind.Removed }).AsTask());
+        Check.True(connection.ApplyAsync(arrival).AsTask().Result is null);
+        Check.Equal(2, attempts);
+        Finish(connection.DisposeAsync().AsTask());
+    }
 
     private static void SystemTargetedCancel() => WithSystemPipe((fake, server) =>
     {
