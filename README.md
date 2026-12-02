@@ -193,6 +193,29 @@ dotnet run --project samples/UsbSharp.Console -- enumerate '实际设备接口�
 dotnet run --project samples/UsbSharp.Console -- open '实际设备接口路径'
 ```
 
-open 命令仅打开并释放指定 WinUSB 接口；目前没有读写命令。
+`open` 打开并释放指定接口，`pipes` 列出初始接口的端点。
+
+### USB2CANFD-S 真机 Bulk 测试
+
+在 Windows 上接好单路 `DM-USB2CANFD-S`（`34B7:6877`，WinUSB），关闭正在使用模块的上位机。在仓库根目录运行下面的命令。测试只查询模块自身，不需要接 CAN 总线。
+
+```powershell
+dotnet run -c Release --project samples/UsbSharp.Console -- usb2canfd-bulk
+```
+
+接入多台时，先用 `enumerate 1d4b2365-4749-48ea-b38a-7c6fdddd7e26` 列出路径，再将选中的完整路径作为 `usb2canfd-bulk` 的第二个参数，用单引号包住。
+
+示例在关联接口 1 的 `0x02` 发一条查询，在 `0x82` 收到并校验对应应答后才发下一条。每笔查询限时 3 秒。`PASS` 表示已核对实际收发长度、帧头尾、命令号、ACK、CRC 和业务载荷。两笔均通过时退出码为 `0`。
+
+2026-12-02 在 x64 和 x86 进程中分别运行了上述查询。两次结果一致，两个方向的最大包长均为 512 B。
+
+| 查询 | UsbSharp API | OUT / IN 实际字节数 | 模块返回值 |
+|---|---|---|---|
+| `GET_VERSION`（6） | `Write` / `Read` | 7 / 42 | `AUS 2.0.0`，构建 `386297c` |
+| `GET_MODULE_INFO`（22） | `WriteAsync` / `ReadAsync` | 7 / 79 | 1 通道，能力位 `0x0001`，CAN 时钟 80 MHz |
+
+本例覆盖 USB 上承载控制协议的 Bulk 管道。接口 2 的 CAN 帧收发与 echo 需另行验证。
+
+协议依据为《USB2CANFD_S 控制协议与帧协议清单》第 1、2 节。相关代码见[真机测试](samples/UsbSharp.Console/Usb2CanFdBulkSample.cs)和[控制帧编解码](samples/UsbSharp.Console/Usb2CanFdProtocol.cs)。
 
 开发进度、测试范围与下一阶段任务见 [开发进度](docs/开发进度.md)。
