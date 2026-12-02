@@ -236,4 +236,20 @@ dotnet run -c Release --project samples/UsbSharp.Console -- usb2canfd-bulk
 
 协议依据为《USB2CANFD_S 控制协议与帧协议清单》第 1、2 节。相关代码见[真机测试](samples/UsbSharp.Console/Usb2CanFdBulkSample.cs)和[控制帧编解码](samples/UsbSharp.Console/Usb2CanFdProtocol.cs)。
 
+## Bulk IN 性能基准
+
+在仓库根目录执行以下命令，可以在 DM-USB2CANFD-S 上核对短包计数。该用例用两个独立的缓冲区提交读取，再发送一次只读版本查询。它校验应答 CRC，并核对计入的字节数。
+
+```powershell
+dotnet run -c Release --project tests/UsbSharp.Tests -- --usb2canfd-benchmark
+```
+
+测量持续输入时，先让固件或 CAN 对端提供数据，再运行通用基准。参数依次为设备接口路径、关联接口索引（初始接口填 `initial`）、十六进制端点地址、块字节数、并发深度和测量秒数。以下示例读取该板接口 2 的 CAN 数据端点 `0x81`。
+
+```powershell
+dotnet run -c Release --project benchmarks/UsbSharp.Benchmarks -- '设备接口路径' 1 81 4096 4 10
+```
+
+程序预热 1 秒，排空预热请求后再开始测量，输出一份 JSON。窗口内每次成功的短读按实际字节数累计，零字节读取另行计数。延迟从调用 `ReadAsync` 到调用方观察到完成为止，每个槽最多保留前 4096 次样本。输入空闲时吞吐为 0，延迟分位数为 `null`。测量口径及板卡记录见[阶段 08 开发进度](docs/开发进度.md#阶段-08-第一批bulk-in-基准)。
+
 开发进度、测试范围与下一阶段任务见 [开发进度](docs/开发进度.md)。

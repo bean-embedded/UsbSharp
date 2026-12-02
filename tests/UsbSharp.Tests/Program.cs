@@ -6,12 +6,19 @@ if (!OperatingSystem.IsWindows())
     return 2;
 }
 
+if (args is ["--usb2canfd-benchmark"])
+{
+    await BulkInBenchmarkTests.CheckBoardAsync();
+    return 0;
+}
+
 var tests = NativeTests.Cases.Concat(DiscoveryTests.Cases).Concat(DeviceTests.Cases)
     .Concat(EndpointTests.Cases).Concat(DescriptorTests.Cases)
     .Concat(ControlTransferTests.Cases).Concat(PipeTransferTests.Cases)
     .Concat(OverlappedRequestTests.Cases).Concat(EventCompletionTests.Cases)
     .Concat(DeviceLifetimeTests.Cases).Concat(AssociatedInterfaceTests.Cases)
-    .Concat(Usb2CanFdProtocolTests.Cases).Concat(DeviceWatcherTests.Cases).ToArray();
+    .Concat(Usb2CanFdProtocolTests.Cases).Concat(DeviceWatcherTests.Cases)
+    .Concat(BulkInBenchmarkTests.Cases).ToArray();
 int failures = 0;
 foreach (var test in tests)
 {

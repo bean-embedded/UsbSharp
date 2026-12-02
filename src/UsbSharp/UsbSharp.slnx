@@ -6,4 +6,7 @@
   <Folder Name="/samples/">
     <Project Path="../../samples/UsbSharp.Console/UsbSharp.Console.csproj" />
   </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="../../benchmarks/UsbSharp.Benchmarks/UsbSharp.Benchmarks.csproj" />
+  </Folder>
 </Solution>
