@@ -7,6 +7,13 @@ internal static unsafe class AssociatedInterfaceTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("Settings: 切换使用设置值并使切回前的端点快照失效", Generations),
+        ("Settings: 排空目标接口所有管道且其他接口可继续投递", DrainInterface),
+        ("Settings: 中止失败后仍收尾并保留首个原生错误", AbortFailure),
+        ("Settings: 设置失败后重新查询并核对驱动实际状态", SetFailure),
+        ("Settings: 排空期间关闭设备会跳过设置调用", CloseDuringDrain),
+        ("Settings: 正在执行的设置调用保持句柄有效", CloseDuringSet),
+        ("Settings: 标准 SET_INTERFACE 控制请求同步切换并使旧端点失效", RawSetInterface),
         ("Associated: 并发获取同一索引复用一个句柄和视图", Cache),
         ("Associated: 缺失索引和空句柄保留错误且不转移所有权", AcquireFailure),
         ("Associated: 描述符失败后复用已获得的句柄重试", RetryDescriptor),
@@ -16,6 +23,225 @@ internal static unsafe class AssociatedInterfaceTests
         ("Associated: 在途请求用关联句柄投递、初始句柄收尾后再释放", PendingTransfer),
         ("Associated: 释放一个接口失败仍释放其余接口和文件", FreeFailure),
     ];
+
+    private static void Generations()
+    {
+        using var session = new Session();
+        var view = session.Get(0);
+        UsbEndpoint Initial() => session.Device.QueryEndpointsCore(2, session.Describe, session.Pipe)[0];
+        UsbEndpoint original = Initial();
+        UsbEndpoint associated = view.QueryEndpointsCore(2, session.Describe, session.Pipe)[0];
+        byte active = 4;
+        bool Set(nint handle, byte value)
+        {
+            Check.Equal((nint)Session.Initial, handle);
+            active = value;
+            return true;
+        }
+        bool Current(nint handle, out byte value) { value = active; return true; }
+        void ReadEmpty(UsbEndpoint endpoint) => session.Device.ReadCore(endpoint, Span<byte>.Empty, Current,
+            (handle, pipe, data, length, count, ov) => throw new Exception("空读不应进入 native。"));
+        Finish(session.Device.SetAlternateSettingCore(null, 0, Set, UnexpectedAbort));
+        Check.Equal((byte)0, active);
+        Finish(session.Device.SetAlternateSettingCore(null, 4, Set, UnexpectedAbort));
+        Check.Equal((byte)4, active);
+        Check.Throws<InvalidOperationException>(() => ReadEmpty(original));
+        ReadEmpty(Initial());
+        ReadEmpty(associated);
+        session.Device.Dispose();
+        Check.Throws<ObjectDisposedException>(() => Finish(view.SetAlternateSettingAsync(4)));
+        Check.Throws<ObjectDisposedException>(() => Finish(session.Device.SetAlternateSettingAsync(4)));
+    }
+
+    private static bool UnexpectedAbort(nint handle, byte pipe) => throw new Exception("空闲接口不应中止管道。");
+    private static void Finish(Task task) => task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+
+    private static void DrainInterface()
+    {
+        using var session = new Session();
+        var other = session.Get(0);
+        var target = session.Get(1);
+        var endpoints = target.QueryEndpointsCore(2, session.Describe, session.Pipe);
+        using var first = new Pending(session, endpoints[0]);
+        using var second = new Pending(session, endpoints[0]);
+        using var third = new Pending(session, endpoints[1]);
+        var aborted = new List<byte>();
+        using var abortsSent = new ManualResetEventSlim();
+        int setCalls = 0;
+        Task change = session.Device.SetAlternateSettingCore(1, 9, (handle, value) =>
+        {
+            Check.Equal(Session.Associated(1), handle);
+            Check.Equal((byte)9, value);
+            Interlocked.Increment(ref setCalls);
+            return true;
+        }, (handle, pipe) =>
+        {
+            Check.Equal(Session.Associated(1), handle);
+            aborted.Add(pipe);
+            if (aborted.Count == 2) abortsSent.Set();
+            return true;
+        });
+        try
+        {
+            Check.True(abortsSent.Wait(TimeSpan.FromSeconds(5)));
+            Check.True(aborted.Order().SequenceEqual(new byte[] { 2, 0x81 }));
+            Check.Throws<InvalidOperationException>(() => target.QueryEndpoints());
+            Check.Throws<InvalidOperationException>(() => session.Device.GetPipeTimeoutMilliseconds(endpoints[0]));
+            Check.Throws<InvalidOperationException>(() => Finish(target.SetAlternateSettingAsync(9)));
+            using var unrelated = new Pending(session, other.QueryEndpointsCore(2, session.Describe, session.Pipe)[0]);
+            first.Complete(995);
+            third.Complete(0);
+            Check.Equal(0, Volatile.Read(ref setCalls));
+            Check.True(!change.IsCompleted);
+            second.Complete(995);
+            Finish(change);
+            Check.True(!unrelated.Transfer.IsCompleted);
+            unrelated.Complete(0);
+        }
+        finally { first.Dispose(); second.Dispose(); third.Dispose(); Finish(change); }
+        Check.Equal(1, setCalls);
+    }
+
+    private static void AbortFailure()
+    {
+        using var session = new Session();
+        var endpoints = session.Get(0).QueryEndpointsCore(2, session.Describe, session.Pipe);
+        using var input = new Pending(session, endpoints[0]);
+        using var output = new Pending(session, endpoints[1]);
+        using var attempts = new CountdownEvent(2);
+        int setCalls = 0;
+        Task change = session.Device.SetAlternateSettingCore(0, 3, (h, v) => { setCalls++; return true; }, (h, pipe) =>
+        {
+            attempts.Signal();
+            if (pipe != 0x81) return true;
+            Marshal.SetLastPInvokeError(31);
+            return false;
+        });
+        try
+        {
+            Check.True(attempts.Wait(TimeSpan.FromSeconds(5)));
+            Check.True(!change.IsCompleted);
+        }
+        finally { input.Complete(0); output.Complete(995); }
+        UsbException error = Check.Throws<UsbException>(() => Finish(change));
+        Check.Equal("WinUsb_AbortPipe", error.Operation);
+        Check.Equal(31, error.NativeErrorCode);
+        Check.Equal((byte?)0x81, error.PipeId);
+        Check.Equal(0, setCalls);
+        Check.Throws<InvalidOperationException>(() => session.Device.GetPipeTimeoutMilliseconds(endpoints[0]));
+    }
+
+    private static void SetFailure()
+    {
+        using var session = new Session();
+        var view = session.Get(0);
+        UsbEndpoint previous = view.QueryEndpointsCore(2, session.Describe, session.Pipe)[0];
+        Task change = session.Device.SetAlternateSettingCore(0, 8, (h, v) =>
+        { Marshal.SetLastPInvokeError(87); return false; }, UnexpectedAbort);
+        var error = Check.Throws<UsbException>(() => Finish(change));
+        Check.Equal("WinUsb_SetCurrentAlternateSetting", error.Operation);
+        Check.Equal(87, error.NativeErrorCode);
+        Check.Throws<InvalidOperationException>(() => session.Device.Read(previous, Span<byte>.Empty));
+        using var next = new Pending(session, view.QueryEndpointsCore(2, session.Describe, session.Pipe)[0]);
+        next.Complete(0);
+    }
+
+    private static void CloseDuringDrain()
+    {
+        using var session = new Session();
+        UsbEndpoint endpoint = session.Get(0).QueryEndpointsCore(2, session.Describe, session.Pipe)[0];
+        using var request = new Pending(session, endpoint);
+        using var aborted = new ManualResetEventSlim();
+        int sets = 0;
+        Task change = session.Device.SetAlternateSettingCore(0, 1, (h, v) => { sets++; return true; },
+            (h, pipe) => { aborted.Set(); return true; });
+        Check.True(aborted.Wait(TimeSpan.FromSeconds(5)));
+        Task close = session.Device.DisposeAsync().AsTask();
+        Check.True(!close.IsCompleted && !session.File.IsClosed);
+        request.Complete(995);
+        Check.Throws<ObjectDisposedException>(() => Finish(change));
+        Finish(close);
+        session.CheckClosed(1);
+        Check.Equal(0, sets);
+    }
+
+    private static void CloseDuringSet()
+    {
+        using var session = new Session();
+        session.Get(0);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        Task change = session.Device.SetAlternateSettingCore(0, 1, (h, v) =>
+        {
+            entered.Set();
+            Check.True(release.Wait(TimeSpan.FromSeconds(10)));
+            Check.True(!session.File.IsClosed);
+            return true;
+        }, UnexpectedAbort);
+        Task close;
+        try
+        {
+            Check.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            close = session.Device.DisposeAsync().AsTask();
+            Check.True(!close.IsCompleted && !session.File.IsClosed);
+        }
+        finally { release.Set(); }
+        Finish(change);
+        Finish(close);
+        session.CheckClosed(1);
+    }
+
+    private static void RawSetInterface()
+    {
+        using var session = new Session();
+        UsbEndpoint old = session.Device.QueryEndpointsCore(2, session.Describe, session.Pipe)[0];
+        byte selected = 0;
+        int count = session.Device.ControlTransferCore(0x01, 0x0B, 9, 0, Span<byte>.Empty,
+            (_, _, _, _, _, _) => throw new Exception("标准 SET_INTERFACE 应通过专用原生入口完成。"),
+            (handle, value) => { Check.Equal((nint)Session.Initial, handle); selected = value; return true; },
+            UnexpectedAbort);
+        Check.Equal(0, count);
+        Check.Equal((byte)9, selected);
+        Check.Throws<InvalidOperationException>(() => session.Device.GetPipeTimeoutMilliseconds(old));
+        Check.Throws<ArgumentException>(() => session.Device.ControlTransfer(0x01, 0x0B, 256, 0, Span<byte>.Empty));
+    }
+
+    private sealed class Pending : IDisposable
+    {
+        internal readonly Task<int> Transfer;
+        private nint _event;
+        private int _error;
+
+        internal Pending(Session session, UsbEndpoint endpoint)
+        {
+            Transfer = session.Device.TransferAsyncCore(endpoint, new byte[1], endpoint.IsIn,
+                (nint handle, out byte setting) => { setting = 4; return true; },
+                (h, pipe, data, len, count, ov) =>
+                {
+                    _event = ov->EventHandle & ~(nint)1;
+                    Marshal.SetLastPInvokeError(997);
+                    return false;
+                }, (nint h, NativeOverlapped* ov, out uint count) =>
+                {
+                    count = 1;
+                    int error = Volatile.Read(ref _error);
+                    Marshal.SetLastPInvokeError(error);
+                    return error == 0;
+                });
+        }
+
+        internal void Complete(int error)
+        {
+            if (_event == 0) return;
+            Volatile.Write(ref _error, error);
+            Check.True(Kernel32Native.SetEvent(_event));
+            _event = 0;
+            if (error == 0) Finish(Transfer);
+            else Check.Equal(error, Check.Throws<UsbException>(() => Finish(Transfer)).NativeErrorCode);
+        }
+
+        public void Dispose() => Complete(0);
+    }
 
     private static void Cache()
     {

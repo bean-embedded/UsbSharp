@@ -20,6 +20,11 @@ public sealed class UsbInterface
     /// <summary>从接口描述符读取的 bInterfaceNumber。</summary>
     public byte InterfaceNumber { get; }
 
+    /// <summary>切换到指定的 bAlternateSetting 值。完成后请重新查询本接口的端点。</summary>
+    public Task SetAlternateSettingAsync(byte settingNumber)
+        => _device.SetAlternateSettingCore(AssociatedIndex, settingNumber,
+            WinUsbNative.WinUsb_SetCurrentAlternateSetting, WinUsbNative.WinUsb_AbortPipe);
+
     /// <summary>查询该接口指定设置下的非零端点，保留当前激活设置。</summary>
     public IReadOnlyList<UsbEndpoint> QueryEndpoints(byte alternateSettingIndex = 0)
         => QueryEndpointsCore(alternateSettingIndex, WinUsbNative.WinUsb_QueryInterfaceSettings, WinUsbNative.WinUsb_QueryPipe);
