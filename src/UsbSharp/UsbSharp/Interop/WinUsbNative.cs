@@ -64,6 +64,10 @@ namespace UsbSharp.Interop
 
         [DllImport("winusb.dll", ExactSpelling = true, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool WinUsb_SetCurrentAlternateSetting(nint interfaceHandle, byte settingNumber);
+
+        [DllImport("winusb.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool WinUsb_SetPipePolicy(nint interfaceHandle, byte pipe, uint policy, uint valueLength, void* value);
 
         [DllImport("winusb.dll", ExactSpelling = true, SetLastError = true)]

@@ -11,6 +11,7 @@ internal static unsafe class DeviceLifetimeTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("Settings: Pin 期间切换并切回也不会投递旧快照", SwitchDuringPin),
         ("Concurrency: IN/OUT 并发准备并逆序完成，各自保留结果", ConcurrentPipes),
         ("Concurrency: 同一管道的超时设置可在两次请求投递之间执行", PolicyBetweenSubmissions),
         ("Concurrency: 配置 OUT 超时期间 IN 请求可报告失败", CompletionDuringPolicy),
@@ -297,6 +298,23 @@ internal static unsafe class DeviceLifetimeTests
         Check.Equal(1, fake.SettingCalls);
         accepted.Complete();
         Finish(close);
+    }
+
+    private static void SwitchDuringPin()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.CreateRequest();
+        request.Memory.BeforePin = () =>
+        {
+            bool Set(nint h, byte value) => true;
+            bool Abort(nint h, byte pipe) => throw new Exception("准备中的请求还未投递。");
+            Finish(fake.Device.SetAlternateSettingCore(null, 1, Set, Abort));
+            Finish(fake.Device.SetAlternateSettingCore(null, 7, Set, Abort));
+        };
+        request.Start();
+        Check.Throws<InvalidOperationException>(() => request.Result());
+        Check.Equal(0, request.SubmitCalls);
+        Check.Equal(1, request.Memory.UnpinCalls);
     }
 
     private static void ConcurrentPipes()

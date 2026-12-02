@@ -64,6 +64,19 @@ foreach (UsbEndpoint endpoint in associated.QueryEndpoints())
 
 将查询到的 Bulk/Interrupt 端点传给 `device.ReadAsync`、`WriteAsync` 或同步读写方法即可。一个 `UsbDevice` 负责释放它获取的所有接口。重复获取同一索引会复用已有接口。[关联接口示例与句柄说明](docs/开发进度.md#阶段-06-第一批关联接口的获取与管道读写)
 
+## 切换接口的备用设置
+
+`UsbDevice.SetAlternateSettingAsync` 切换初始接口，`UsbInterface.SetAlternateSettingAsync` 切换对应的关联接口。方法接收描述符里的 `bAlternateSetting` 值。切换开始后，原先从该接口查询到的端点快照失效。
+
+```csharp
+// 示例固件的设置索引 1 对应 bAlternateSetting = 4。
+UsbInterface stream = device.GetAssociatedInterface(0);
+await stream.SetAlternateSettingAsync(4);
+var endpoints = stream.QueryEndpoints(alternateSettingIndex: 1);
+```
+
+切换会中止目标接口有在途请求的管道，等待这些请求收尾，再向 WinUSB 设置新值。传输任务分别报告各自的实际结果。其他接口可在此期间继续传输。[切换示例、并发及错误约定](docs/开发进度.md#阶段-06-第二批接口备用设置切换)
+
 ## 同步管道读写
 
 ```csharp
