@@ -11,6 +11,11 @@ internal static unsafe class DeviceLifetimeTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("Concurrency: IN/OUT 并发准备并逆序完成，各自保留结果", ConcurrentPipes),
+        ("Concurrency: 同一管道的超时设置可在两次请求投递之间执行", PolicyBetweenSubmissions),
+        ("Concurrency: 配置 OUT 超时期间 IN 请求可报告失败", CompletionDuringPolicy),
+        ("Concurrency: 设备取消尚未返回时请求可完成且文件仍打开", CompletionDuringClose),
+        ("System: 同步 OUT 调用等待期间已投递的真实读取可返回", SystemCompletionDuringWrite),
         ("Timeout: 定向取消与驱动超时竞争时保留传输错误 121", () => CancelOutcome(0, 121)),
         ("System: 命名管道等待超时后原请求继续使用缓冲区并收到数据", SystemWaitTimeout),
         ("Cancel: 公开读写接受已取消令牌且不固定缓冲区", PreCanceled),
@@ -293,6 +298,128 @@ internal static unsafe class DeviceLifetimeTests
         accepted.Complete();
         Finish(close);
     }
+
+    private static void ConcurrentPipes()
+    {
+        using var fake = new FakeDevice();
+        Request input = fake.CreateRequest();
+        Request output = fake.CreateRequest();
+        using var preparingInput = new ManualResetEventSlim();
+        using var resumeInput = new ManualResetEventSlim();
+        input.Memory.BeforePin = () =>
+        {
+            preparingInput.Set();
+            Check.True(resumeInput.Wait(TimeSpan.FromSeconds(15)));
+        };
+        Task startInput = Task.Factory.StartNew(() => { input.Start(); }, CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            Check.True(preparingInput.Wait(TimeSpan.FromSeconds(5)));
+            output.Start(isRead: false);
+            Check.Equal(1, output.SubmitCalls);
+        }
+        finally { resumeInput.Set(); Finish(startInput); }
+
+        Check.True(input.SubmittedAddress != output.SubmittedAddress);
+        Check.Equal((byte)0x81, input.SubmitPipeId);
+        Check.Equal((byte)0x02, output.SubmitPipeId);
+        input.Complete(121);
+        var error = Check.Throws<UsbException>(() => input.Result());
+        Check.Equal(121, error.NativeErrorCode);
+        Check.Equal((byte?)0x81, error.PipeId);
+        Check.True(!output.Task!.IsCompleted && output.Memory.IsPinned);
+        output.Complete();
+        Check.Equal(3, output.Result());
+    }
+
+    private static void PolicyBetweenSubmissions()
+    {
+        using var fake = new FakeDevice();
+        uint driverPolicy = 100;
+        uint firstObserved = 0, secondObserved = 0;
+        Request first = fake.CreateRequest(), second = fake.CreateRequest();
+        first.BeforeSubmitReturn = () => firstObserved = driverPolicy;
+        second.BeforeSubmitReturn = () => secondObserved = driverPolicy;
+        first.Start();
+        fake.Device.SetPipeTimeoutCore(fake.Input, 250, fake.GetCurrent, (handle, pipe, policy, length, value) =>
+        {
+            Check.Equal(fake.Input.PipeId, pipe);
+            driverPolicy = *(uint*)value;
+            return true;
+        });
+        second.Start();
+        Check.Equal(100u, firstObserved);
+        Check.Equal(250u, secondObserved);
+        Check.True(!first.Task!.IsCompleted && !second.Task!.IsCompleted);
+        first.Complete();
+        second.Complete();
+        Check.Equal(3, first.Result());
+        Check.Equal(3, second.Result());
+    }
+
+    // 让另一个线程停在指定的原生入口，记录传输能否在放行该入口之前完成。
+    private static bool CompletesDuringCall(Task transfer, Action signalTransfer, Action<Action> call)
+    {
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        Task worker = Task.Factory.StartNew(() => call(() =>
+        {
+            entered.Set();
+            Check.True(resume.Wait(TimeSpan.FromSeconds(15)));
+        }), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            Check.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            signalTransfer();
+            // WaitAny 只观察任务是否结束，原生成功或失败由用例分别断言。
+            return Task.WaitAny([transfer], TimeSpan.FromSeconds(5)) == 0;
+        }
+        finally { resume.Set(); Finish(worker); }
+    }
+
+    private static void CompletionDuringPolicy()
+    {
+        using var fake = new FakeDevice();
+        Request input = fake.Start();
+        bool completed = CompletesDuringCall(input.Task!, () => input.Complete(121), block =>
+            fake.Device.SetPipeTimeoutCore(fake.Output, 250, fake.GetCurrent,
+                (handle, pipe, policy, length, value) => { block(); return true; }));
+        var error = Check.Throws<UsbException>(() => input.Result());
+        Check.Equal(121, error.NativeErrorCode);
+        Check.Equal((byte?)fake.Input.PipeId, error.PipeId);
+        Check.True(completed, "IN 的错误结果被 OUT 策略设置阻塞。");
+    }
+
+    private static void CompletionDuringClose()
+    {
+        using var fake = new FakeDevice();
+        Request input = fake.Start();
+        bool completed = CompletesDuringCall(input.Task!, () => input.Complete(), block =>
+        {
+            fake.BeforeCancelReturn = () => { block(); fake.CheckLive(); };
+            fake.Device.Dispose();
+        });
+        Check.Equal(3, input.Result());
+        Check.True(completed, "关闭正在发起取消时，已成功的传输仍在等待设备锁。");
+        Check.True(fake.File.IsClosed);
+        Check.Equal(1, fake.FreeCalls);
+    }
+
+    private static void SystemCompletionDuringWrite() => WithSystemPipe((fake, server) =>
+    {
+        Request input = fake.Start();
+        Check.True(!input.Task!.IsCompleted);
+        bool completed = CompletesDuringCall(input.Task, () => server.WriteByte(0xA5), block =>
+        {
+            int sent = fake.Device.WriteCore(fake.Output, new byte[1], fake.GetCurrent,
+                (handle, pipe, data, length, count, overlapped) => { block(); *count = length; return true; });
+            Check.Equal(1, sent);
+        });
+        Check.Equal(1, input.Result());
+        Check.Equal((byte)0xA5, input.Memory.GetSpan()[0]);
+        Check.True(completed, "真实读取的结果被另一条管道的同步写入阻塞。");
+    });
 
     private static void MultipleRequests()
     {
@@ -653,6 +780,7 @@ internal static unsafe class DeviceLifetimeTests
         internal UsbEndpoint Input, Output;
         internal int CancelCalls, FreeCalls, SettingCalls, CancelError;
         internal bool ThrowCancel, ThrowFree;
+        internal Action? BeforeCancelReturn;
 
         internal FakeDevice(SafeFileHandle? file = null)
         {
@@ -681,6 +809,7 @@ internal static unsafe class DeviceLifetimeTests
             CheckLive();
             Interlocked.Increment(ref CancelCalls);
             CancelCalled.Set();
+            BeforeCancelReturn?.Invoke();
             if (ThrowCancel) throw new InvalidOperationException("模拟取消入口异常。");
             Marshal.SetLastPInvokeError(CancelError == 0 ? 5 : CancelError);
             return CancelError == 0;
