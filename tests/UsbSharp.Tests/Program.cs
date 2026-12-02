@@ -11,7 +11,7 @@ var tests = NativeTests.Cases.Concat(DiscoveryTests.Cases).Concat(DeviceTests.Ca
     .Concat(ControlTransferTests.Cases).Concat(PipeTransferTests.Cases)
     .Concat(OverlappedRequestTests.Cases).Concat(EventCompletionTests.Cases)
     .Concat(DeviceLifetimeTests.Cases).Concat(AssociatedInterfaceTests.Cases)
-    .Concat(Usb2CanFdProtocolTests.Cases).ToArray();
+    .Concat(Usb2CanFdProtocolTests.Cases).Concat(DeviceWatcherTests.Cases).ToArray();
 int failures = 0;
 foreach (var test in tests)
 {
