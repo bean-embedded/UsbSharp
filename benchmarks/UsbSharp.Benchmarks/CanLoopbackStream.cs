@@ -115,6 +115,9 @@ internal static class CanLoopbackStream
             }
             await NextReport();
             before = credit.Counters;
+#if USBSHARP_CPU_PROFILE
+            JetBrains.Profiler.Api.MeasureProfiler.StartCollectingData();
+#endif
             long allocationBaseline = GC.GetTotalAllocatedBytes(precise: true);
             var cpuBaseline = process.TotalProcessorTime;
             BenchmarkEvents.Log.WindowStart();
@@ -133,6 +136,9 @@ internal static class CanLoopbackStream
                     txInWindow = confirmed;
                     allocated = GC.GetTotalAllocatedBytes(precise: true) - allocationBaseline;
                     cpuMilliseconds = (process.TotalProcessorTime - cpuBaseline).TotalMilliseconds;
+#if USBSHARP_CPU_PROFILE
+                    JetBrains.Profiler.Api.MeasureProfiler.StopCollectingData();
+#endif
                     alarm = Task.Delay(TimeSpan.FromSeconds(3), timer.Token);
                 }
                 if (stopping && (write is null && receiver.Frames == issued || alarm.IsCompleted)) break;
@@ -203,6 +209,9 @@ internal static class CanLoopbackStream
         }));
         if (receiver.Frames == 0 || receiver.Frames != confirmed || receiver.Duplicates != 0 || receiver.TailLength != 0)
             throw new IOException("外部回环发送与回读帧不一致。");
+#if USBSHARP_CPU_PROFILE
+        JetBrains.Profiler.Api.MeasureProfiler.SaveData();
+#endif
 
         Task<int> SubmitRead()
         {
