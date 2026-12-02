@@ -8,6 +8,9 @@ internal static unsafe class PipeTransferTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("Policies: UCHAR 策略方向、宽度和 SDK 编号", BooleanPolicies),
+        ("Policies: 原生错误和错误宽度", BooleanPolicyErrors),
+        ("Policies: RAW_IO 提交前验证包长、上限和策略变化", RawReads),
         ("PipeSize: 在 Bulk/Interrupt IN 和 OUT 上读回驱动的 ULONG 字节数", MaximumTransferSize),
         ("PipeSize: 读取失败保留原生错误，成功须返回完整 ULONG", MaximumTransferSizeErrors),
         ("PipeSize: 在查询策略前校验会话、端点类型和激活设置", MaximumTransferSizeValidation),
@@ -40,6 +43,92 @@ internal static unsafe class PipeTransferTests
         ("Pipes: 写入失败返回后才释放句柄", () => DisposeDuringCall(read: false, fail: true)),
         ("Pipes: Dispose 也等待当前设置查询结束", () => DisposeDuringCall(read: true, fail: false, duringSetting: true)),
     ];
+
+    private static void BooleanPolicies()
+    {
+        foreach (var type in new[] { UsbPipeType.Bulk, UsbPipeType.Interrupt })
+        {
+            using var fake = new FakeTransfer(type);
+            foreach (var (policy, id, input, output) in new[]
+            {
+                (UsbBooleanPipePolicy.ShortPacketTerminate, 1u, false, true),
+                (UsbBooleanPipePolicy.AutoClearStall, 2u, true, false),
+                (UsbBooleanPipePolicy.IgnoreShortPackets, 4u, true, false),
+                (UsbBooleanPipePolicy.AllowPartialReads, 5u, true, false),
+                (UsbBooleanPipePolicy.AutoFlush, 6u, true, false),
+                (UsbBooleanPipePolicy.RawIo, 7u, true, false),
+                (UsbBooleanPipePolicy.ResetPipeOnResume, 9u, true, true)
+            })
+            foreach (var endpoint in new[] { fake.Input, fake.Output })
+            {
+                if (!(endpoint.IsIn ? input : output))
+                {
+                    Check.Throws<ArgumentException>(() => fake.Device.GetPipePolicy(endpoint, policy));
+                    Check.Throws<ArgumentException>(() => fake.Device.SetPipePolicy(endpoint, policy, true));
+                    continue;
+                }
+                byte stored = 0;
+                foreach (bool enabled in new[] { true, false })
+                {
+                    fake.Device.SetBooleanPolicyCore(endpoint, policy, enabled, fake.GetCurrent, (h, pipe, key, size, value) =>
+                    {
+                        Check.Equal((nint)456, h); Check.Equal(endpoint.PipeId, pipe);
+                        Check.Equal(id, key); Check.Equal(1u, size);
+                        Check.Equal(enabled ? (byte)1 : (byte)0, *(byte*)value);
+                        stored = enabled ? (byte)255 : (byte)0;
+                        return true;
+                    });
+                    bool actual = fake.Device.GetBooleanPolicyCore(endpoint, policy, fake.GetCurrent,
+                        (nint h, byte pipe, uint key, ref uint size, void* value) =>
+                        {
+                            Check.Equal(id, key); Check.Equal(1u, size); Check.Equal(endpoint.PipeId, pipe);
+                            *(byte*)value = stored;
+                            return true;
+                        });
+                    Check.Equal(enabled, actual);
+                }
+            }
+        }
+    }
+
+    private static void BooleanPolicyErrors()
+    {
+        using var fake = new FakeTransfer();
+        var policy = UsbBooleanPipePolicy.AutoFlush;
+        Check.Throws<ArgumentOutOfRangeException>(() => fake.Device.GetPipePolicy(fake.Input, (UsbBooleanPipePolicy)3));
+        var error = Check.Throws<UsbException>(() => fake.Device.SetBooleanPolicyCore(fake.Input, policy, true,
+            fake.GetCurrent, (_, _, _, _, _) => { Marshal.SetLastPInvokeError(87); return false; }));
+        Check.Equal(87, error.NativeErrorCode); Check.Equal((byte?)fake.Input.PipeId, error.PipeId);
+        Check.Throws<InvalidDataException>(() => fake.Device.GetBooleanPolicyCore(fake.Input, policy, fake.GetCurrent,
+            (nint h, byte pipe, uint key, ref uint size, void* value) => { size = 4; return true; }));
+    }
+
+    private static void RawReads()
+    {
+        bool raw = false;
+        int probes = 0;
+        bool Get(nint h, byte pipe, uint key, ref uint size, void* value)
+        {
+            probes++;
+            if (key == 7) *(byte*)value = raw ? (byte)1 : (byte)0;
+            else { Check.Equal(8u, key); *(uint*)value = 1024u; }
+            return true;
+        }
+        using var fake = new FakeTransfer(getReadPolicy: Get);
+        bool Set(nint h, byte pipe, uint key, uint size, void* value) { raw = *(byte*)value != 0; return true; }
+        Check.Equal(3, fake.Read(new byte[7]));
+        fake.Device.SetBooleanPolicyCore(fake.Input, UsbBooleanPipePolicy.RawIo, true, fake.GetCurrent, Set);
+        Check.Throws<ArgumentOutOfRangeException>(() => fake.Read(new byte[513]));
+        Check.Throws<ArgumentOutOfRangeException>(() => fake.Read(new byte[1536]));
+        Check.Throws<ArgumentOutOfRangeException>(() => fake.Device.TransferAsyncCore(fake.Input, new byte[5], true,
+            fake.GetCurrent, (_, _, _, _, _, _) => throw new Exception(),
+            (nint h, NativeOverlapped* ov, out uint count) => throw new Exception()));
+        Check.Equal(1, fake.TransferCalls);
+        Check.Equal(3, fake.Read(new byte[1024]));
+        Check.Equal(3, probes);
+        fake.Device.SetBooleanPolicyCore(fake.Input, UsbBooleanPipePolicy.RawIo, false, fake.GetCurrent, Set);
+        Check.Equal(3, fake.Read(new byte[7]));
+    }
 
     private static void MaximumTransferSize()
     {
@@ -502,11 +591,12 @@ internal static unsafe class PipeTransferTests
         internal int SettingCalls, TransferCalls, FreeCalls;
         internal Action? BeforeSetting, BeforeTransfer;
 
-        internal FakeTransfer(UsbPipeType type = UsbPipeType.Bulk, byte inputId = 0x81, byte outputId = 0x02)
+        internal FakeTransfer(UsbPipeType type = UsbPipeType.Bulk, byte inputId = 0x81, byte outputId = 0x02,
+            UsbDevice.GetPipePolicyNative? getReadPolicy = null)
         {
             Device = UsbDevice.OpenCore("pipe-test", _ => File,
                 (SafeFileHandle file, out nint handle) => { handle = 456; return true; },
-                _ => { Interlocked.Increment(ref FreeCalls); return true; });
+                _ => { Interlocked.Increment(ref FreeCalls); return true; }, getReadPolicy: getReadPolicy ?? Check.RawIoDisabled);
             var endpoints = Device.QueryEndpointsCore(2,
                 (nint handle, byte index, out UsbInterfaceDescriptor descriptor) =>
                 {

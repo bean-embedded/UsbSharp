@@ -31,6 +31,14 @@ return failures == 0 ? 0 : 1;
 
 internal static class Check
 {
+    internal static unsafe bool RawIoDisabled(nint handle, byte pipe, uint policy, ref uint length, void* value)
+    {
+        Equal(7u, policy);
+        Equal(1u, length);
+        *(byte*)value = 0;
+        return true;
+    }
+
     internal static void True(bool condition, string message = "条件不成立。")
     {
         if (!condition) throw new InvalidOperationException(message);

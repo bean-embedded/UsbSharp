@@ -806,7 +806,7 @@ internal static unsafe class DeviceLifetimeTests
             SystemIo = file is not null;
             Device = UsbDevice.OpenCore("lifetime-test", _ => File,
                 (SafeFileHandle opened, out nint handle) => { handle = 456; return true; },
-                Free, SystemIo ? null : Cancel);
+                Free, SystemIo ? null : Cancel, Check.RawIoDisabled);
             var endpoints = Device.QueryEndpointsCore(0,
                 (nint handle, byte index, out UsbInterfaceDescriptor descriptor) =>
                 { descriptor = new() { AlternateSetting = 7, NumEndpoints = 2 }; return true; },

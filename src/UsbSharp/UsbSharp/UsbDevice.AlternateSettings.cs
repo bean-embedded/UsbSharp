@@ -15,6 +15,7 @@ public sealed partial class UsbDevice
         internal readonly nint Handle = handle;
         internal UsbInterface? View;
         // _lifecycleSync 保护设置变更和端点快照。
+        internal readonly Dictionary<byte, uint?> RawReadLimits = [];
         internal long Generation;
         internal bool Changing;
         // _requestSync 保护每条管道的在途计数和本接口的排空信号。
@@ -57,6 +58,7 @@ public sealed partial class UsbDevice
                 drained = state.Drained?.Task ?? Task.CompletedTask;
                 _activeSettingChanges++;
             }
+            state.RawReadLimits.Clear();
             state.Generation++;
             state.Changing = true;
         }

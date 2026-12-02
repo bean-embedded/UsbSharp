@@ -434,7 +434,7 @@ internal static unsafe class AssociatedInterfaceTests
                     Freed.Add(handle);
                     if (handle == ThrowOnFree) throw new InvalidOperationException("模拟释放失败。");
                     return true;
-                }, file => true);
+                }, file => true, Check.RawIoDisabled);
         }
 
         internal static nint Associated(byte index) => 500 + index;
