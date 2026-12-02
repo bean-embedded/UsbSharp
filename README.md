@@ -269,6 +269,18 @@ dotnet run -c Release --project benchmarks/UsbSharp.Benchmarks -- usb2canfd-loop
 
 `30` 是测量秒数，`14` 是允许发送序号领先最新回读序号的最大帧数。命令建立新的 credit 会话，保留仲裁段位定时，在 80 MHz 板卡上使用 5 Mbit/s 数据段。每帧载荷 64 B，程序核对回传序号、载荷和设备计数。结束时恢复原通道模式、位定时、使能状态及看门狗设置。输出中 `UsbInMiBps` 和 `UsbOutMiBps` 统计两个数据端点的字节，`CanPayloadMiBps` 只统计已校验的 CAN 载荷。[实测记录](docs/开发进度.md#阶段-08-第二批can-fd-外部回环持续吞吐)
 
+可用同一个回环测试比较 `RAW_IO` 和原生 libusb。开关仅作用于 `0x81`。指定 DLL 路径时，测试程序直接调用原生 libusb 异步 API。此模式使用 [libusb 1.0.30 官方发行包](https://github.com/libusb/libusb/releases/tag/v1.0.30)，请解压并选择与 .NET 进程架构一致的 DLL，例如 x64 的 `VS2022/MS64/dll/libusb-1.0.dll`。
+
+```powershell
+$libusb = 'artifacts/libusb-1.0.30/VS2022/MS64/dll/libusb-1.0.dll'
+dotnet run -c Release --project benchmarks/UsbSharp.Benchmarks -- usb2canfd-loopback 10 14 raw-off
+dotnet run -c Release --project benchmarks/UsbSharp.Benchmarks -- usb2canfd-loopback 10 14 raw-on
+dotnet run -c Release --project benchmarks/UsbSharp.Benchmarks -- usb2canfd-loopback 10 14 raw-off $libusb
+dotnet run -c Release --project benchmarks/UsbSharp.Benchmarks -- usb2canfd-loopback 10 14 raw-on $libusb
+```
+
+每次运行先完成上一组，再运行下一组。[测量口径和实测结果](docs/开发进度.md#阶段-08-第四批raw_io-和原生-libusb-对照)
+
 测量持续输入时，先让固件或 CAN 对端提供数据，再运行通用基准。参数依次为设备接口路径、关联接口索引（初始接口填 `initial`）、十六进制端点地址、块字节数、并发深度和测量秒数。以下示例读取该板接口 2 的 CAN 数据端点 `0x81`。
 
 ```powershell
