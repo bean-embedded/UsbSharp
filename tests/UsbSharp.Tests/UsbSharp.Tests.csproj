@@ -8,6 +8,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../samples/UsbSharp.Console/PooledBulkReader.cs" Link="PooledBulkReader.cs" />
     <ProjectReference Include="../../benchmarks/UsbSharp.Benchmarks/UsbSharp.Benchmarks.csproj" />
     <ProjectReference Include="../../src/UsbSharp/UsbSharp/UsbSharp.csproj" />
   </ItemGroup>
