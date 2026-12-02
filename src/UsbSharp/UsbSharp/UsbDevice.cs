@@ -36,8 +36,12 @@ namespace UsbSharp
         private readonly Func<SafeFileHandle, bool>? _cancelIo;
         private nint _interfaceHandle;
         private int _disposed;
+        private TaskCompletionSource? _closeCompletion;
+
+        // 登记和开始关闭时先持有 _lifecycleSync。请求完成只需这把计数锁。
+        private readonly object _requestSync = new();
         private int _activeRequests;
-        private TaskCompletionSource? _requestsDrained, _closeCompletion;
+        private TaskCompletionSource? _requestsDrained;
 
         private UsbDevice(string path, SafeFileHandle file, nint interfaceHandle,
             Func<nint, bool> freeInterface, Func<SafeFileHandle, bool> cancelIo)
@@ -475,7 +479,8 @@ namespace UsbSharp
                         // 关闭可能在准备期间完成。只有仍开放的会话才登记并投递。
                         ObjectDisposedException.ThrowIf(IsDisposed, this);
                         cancellationToken.ThrowIfCancellationRequested();
-                        _activeRequests++;
+                        lock (_requestSync)
+                            _activeRequests++;
                         admitted = true;
                         handle = _interfaceHandle;
                         submitted = transfer(handle, pipeId, data, length, null, overlapped);
@@ -498,9 +503,11 @@ namespace UsbSharp
             finally
             {
                 // 协调器 Task 已完成：固定内存、OVERLAPPED 和等待均已收尾。
-                lock (_lifecycleSync)
+                lock (_requestSync)
+                {
                     if (--_activeRequests == 0)
                         _requestsDrained?.TrySetResult();
+                }
             }
         }
 
@@ -541,10 +548,14 @@ namespace UsbSharp
                     return _closeCompletion.Task;
                 completion = _closeCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 Volatile.Write(ref _disposed, 1);
-                drained = _activeRequests == 0 ? Task.CompletedTask
-                    : (_requestsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+                lock (_requestSync)
+                {
+                    // 新请求已无法进入。检查计数与安装信号必须一起完成，以免错过最后一次退场。
+                    drained = _activeRequests == 0 ? Task.CompletedTask
+                        : (_requestsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+                }
 
-                if (_activeRequests != 0)
+                if (!drained.IsCompleted)
                 {
                     try
                     {
@@ -559,7 +570,7 @@ namespace UsbSharp
                     catch (Exception exception) { failure = exception; }
                 }
             }
-            // 不持有生命周期锁等待：请求退场也需要获取这把锁。
+            // 发起取消的调用已返回，排空完成后才允许释放设备句柄。
             _ = FinishCloseAsync(drained, completion, failure);
             return completion.Task;
         }
