@@ -1,0 +1,332 @@
+{
+  "Schema": 1,
+  "CapturedUtc": "2026-12-02T15:52:11.0099886+00:00",
+  "LibraryVersion": "1.0.0\u002Ba2f73fbae8cc67dc1dd3774e842be6c5f7e93df0",
+  "Host": {
+    "Architecture": "X64",
+    "Framework": ".NET 11.0.0",
+    "OS": "Microsoft Windows 10.0.26200",
+    "Cpu": "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD",
+    "Build": "Release",
+    "UsbLocation": "PCIROOT(0)#PCI(0801)#PCI(0004)#USBROOT(0)#USB(2)#USBMI(0)",
+    "PowerScheme": "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+  },
+  "Warmup": {
+    "Backend": "UsbSharp",
+    "RawIo": false,
+    "Seconds": 10,
+    "Window": 14,
+    "Workload": {
+      "Firmware": "AUS 2.0.0 (386297c Oct 20 2026 17:50:46)",
+      "CanClockHz": 80000000,
+      "ChannelTiming": "2902001D000A00020001000C00030003000000000000"
+    },
+    "RxBlockBytes": 4096,
+    "RxDepth": 1,
+    "MaxTxBatchFrames": 7,
+    "Board": {
+      "Admitted": 69032,
+      "Completed": 69032,
+      "TxDropped": 0,
+      "Failed": 0,
+      "Received": 69032,
+      "RxDropped": 0
+    },
+    "TxConfirmed": 69032,
+    "RxVerified": 69032,
+    "Duplicates": 0,
+    "Echoes": 0,
+    "TailBytes": 0,
+    "WindowFrames": 69018,
+    "ElapsedSeconds": 10.0000005,
+    "UsbInBytes": 5521440,
+    "UsbOutBytes": 4970304,
+    "RxLatencySamples": 4096,
+    "RxMeanMilliseconds": 0.892836376953125,
+    "RxP50Milliseconds": 0.7179,
+    "RxP95Milliseconds": 0.7778,
+    "RxP99Milliseconds": 0.8133,
+    "ProcessCpuMilliseconds": 4843.75,
+    "ProcessAllocatedBytes": 60077632,
+    "DrainMilliseconds": 8.3431,
+    "Missing": 0,
+    "FramesPerSecond": 6901.799654910017,
+    "UsbInMiBps": 0.5265655254295362,
+    "UsbOutMiBps": 0.4740051032528698,
+    "CanPayloadMiBps": 0.421252420343629
+  },
+  "Runs": [
+    {
+      "Backend": "UsbSharp",
+      "RawIo": false,
+      "Seconds": 10,
+      "Window": 14,
+      "Workload": {
+        "Firmware": "AUS 2.0.0 (386297c Oct 20 2026 17:50:46)",
+        "CanClockHz": 80000000,
+        "ChannelTiming": "2902001D000A00020001000C00030003000000000000"
+      },
+      "RxBlockBytes": 4096,
+      "RxDepth": 1,
+      "MaxTxBatchFrames": 7,
+      "Board": {
+        "Admitted": 68933,
+        "Completed": 68933,
+        "TxDropped": 0,
+        "Failed": 0,
+        "Received": 68933,
+        "RxDropped": 0
+      },
+      "TxConfirmed": 68933,
+      "RxVerified": 68933,
+      "Duplicates": 0,
+      "Echoes": 0,
+      "TailBytes": 0,
+      "WindowFrames": 68919,
+      "ElapsedSeconds": 10.0000007,
+      "UsbInBytes": 5513520,
+      "UsbOutBytes": 4963176,
+      "RxLatencySamples": 4096,
+      "RxMeanMilliseconds": 0.8938212158203125,
+      "RxP50Milliseconds": 0.7184,
+      "RxP95Milliseconds": 0.7779,
+      "RxP99Milliseconds": 0.8144,
+      "ProcessCpuMilliseconds": 5125,
+      "ProcessAllocatedBytes": 60003440,
+      "DrainMilliseconds": 0.3345,
+      "Missing": 0,
+      "FramesPerSecond": 6891.899517567034,
+      "UsbInMiBps": 0.5258102048925044,
+      "UsbOutMiBps": 0.47332531476761863,
+      "CanPayloadMiBps": 0.42064816391400356
+    },
+    {
+      "Backend": "UsbSharp",
+      "RawIo": false,
+      "Seconds": 10,
+      "Window": 14,
+      "Workload": {
+        "Firmware": "AUS 2.0.0 (386297c Oct 20 2026 17:50:46)",
+        "CanClockHz": 80000000,
+        "ChannelTiming": "2902001D000A00020001000C00030003000000000000"
+      },
+      "RxBlockBytes": 4096,
+      "RxDepth": 1,
+      "MaxTxBatchFrames": 7,
+      "Board": {
+        "Admitted": 69098,
+        "Completed": 69098,
+        "TxDropped": 0,
+        "Failed": 0,
+        "Received": 69098,
+        "RxDropped": 0
+      },
+      "TxConfirmed": 69098,
+      "RxVerified": 69098,
+      "Duplicates": 0,
+      "Echoes": 0,
+      "TailBytes": 0,
+      "WindowFrames": 69084,
+      "ElapsedSeconds": 10.0000005,
+      "UsbInBytes": 5526720,
+      "UsbOutBytes": 4975056,
+      "RxLatencySamples": 4096,
+      "RxMeanMilliseconds": 0.8908229248046875,
+      "RxP50Milliseconds": 0.7176,
+      "RxP95Milliseconds": 0.7749,
+      "RxP99Milliseconds": 0.8148,
+      "ProcessCpuMilliseconds": 4421.875,
+      "ProcessAllocatedBytes": 60094400,
+      "DrainMilliseconds": 0.3017,
+      "Missing": 0,
+      "FramesPerSecond": 6908.399654580017,
+      "UsbInMiBps": 0.5270690654434217,
+      "UsbOutMiBps": 0.47445828926536676,
+      "CanPayloadMiBps": 0.4216552523547374
+    },
+    {
+      "Backend": "UsbSharp",
+      "RawIo": false,
+      "Seconds": 10,
+      "Window": 14,
+      "Workload": {
+        "Firmware": "AUS 2.0.0 (386297c Oct 20 2026 17:50:46)",
+        "CanClockHz": 80000000,
+        "ChannelTiming": "2902001D000A00020001000C00030003000000000000"
+      },
+      "RxBlockBytes": 4096,
+      "RxDepth": 1,
+      "MaxTxBatchFrames": 7,
+      "Board": {
+        "Admitted": 69149,
+        "Completed": 69149,
+        "TxDropped": 0,
+        "Failed": 0,
+        "Received": 69149,
+        "RxDropped": 0
+      },
+      "TxConfirmed": 69149,
+      "RxVerified": 69149,
+      "Duplicates": 0,
+      "Echoes": 0,
+      "TailBytes": 0,
+      "WindowFrames": 69135,
+      "ElapsedSeconds": 10.0000274,
+      "UsbInBytes": 5530800,
+      "UsbOutBytes": 4978368,
+      "RxLatencySamples": 4096,
+      "RxMeanMilliseconds": 0.891596435546875,
+      "RxP50Milliseconds": 0.7182,
+      "RxP95Milliseconds": 0.7784,
+      "RxP99Milliseconds": 0.8234,
+      "ProcessCpuMilliseconds": 4609.375,
+      "ProcessAllocatedBytes": 60187536,
+      "DrainMilliseconds": 0.2507,
+      "Missing": 0,
+      "FramesPerSecond": 6913.481057061903,
+      "UsbInMiBps": 0.5274567456864856,
+      "UsbOutMiBps": 0.4747728690442138,
+      "CanPayloadMiBps": 0.4219653965491884
+    },
+    {
+      "Backend": "UsbSharp",
+      "RawIo": false,
+      "Seconds": 10,
+      "Window": 14,
+      "Workload": {
+        "Firmware": "AUS 2.0.0 (386297c Oct 20 2026 17:50:46)",
+        "CanClockHz": 80000000,
+        "ChannelTiming": "2902001D000A00020001000C00030003000000000000"
+      },
+      "RxBlockBytes": 4096,
+      "RxDepth": 1,
+      "MaxTxBatchFrames": 7,
+      "Board": {
+        "Admitted": 69216,
+        "Completed": 69216,
+        "TxDropped": 0,
+        "Failed": 0,
+        "Received": 69216,
+        "RxDropped": 0
+      },
+      "TxConfirmed": 69216,
+      "RxVerified": 69216,
+      "Duplicates": 0,
+      "Echoes": 0,
+      "TailBytes": 0,
+      "WindowFrames": 69202,
+      "ElapsedSeconds": 10.0000009,
+      "UsbInBytes": 5536160,
+      "UsbOutBytes": 4983552,
+      "RxLatencySamples": 4096,
+      "RxMeanMilliseconds": 0.8923833251953125,
+      "RxP50Milliseconds": 0.7184,
+      "RxP95Milliseconds": 0.775,
+      "RxP99Milliseconds": 0.8027,
+      "ProcessCpuMilliseconds": 4468.75,
+      "ProcessAllocatedBytes": 60384784,
+      "DrainMilliseconds": 2.02,
+      "Missing": 0,
+      "FramesPerSecond": 6920.199377182056,
+      "UsbInMiBps": 0.5279693128343244,
+      "UsbOutMiBps": 0.4752685119133339,
+      "CanPayloadMiBps": 0.4223754502674595
+    },
+    {
+      "Backend": "UsbSharp",
+      "RawIo": false,
+      "Seconds": 10,
+      "Window": 14,
+      "Workload": {
+        "Firmware": "AUS 2.0.0 (386297c Oct 20 2026 17:50:46)",
+        "CanClockHz": 80000000,
+        "ChannelTiming": "2902001D000A00020001000C00030003000000000000"
+      },
+      "RxBlockBytes": 4096,
+      "RxDepth": 1,
+      "MaxTxBatchFrames": 7,
+      "Board": {
+        "Admitted": 68987,
+        "Completed": 68987,
+        "TxDropped": 0,
+        "Failed": 0,
+        "Received": 68987,
+        "RxDropped": 0
+      },
+      "TxConfirmed": 68987,
+      "RxVerified": 68987,
+      "Duplicates": 0,
+      "Echoes": 0,
+      "TailBytes": 0,
+      "WindowFrames": 68973,
+      "ElapsedSeconds": 10.000001,
+      "UsbInBytes": 5517840,
+      "UsbOutBytes": 4967064,
+      "RxLatencySamples": 4096,
+      "RxMeanMilliseconds": 0.898578173828125,
+      "RxP50Milliseconds": 0.7183,
+      "RxP95Milliseconds": 0.78,
+      "RxP99Milliseconds": 0.8343,
+      "ProcessCpuMilliseconds": 4906.25,
+      "ProcessAllocatedBytes": 60344248,
+      "DrainMilliseconds": 0.2676,
+      "Missing": 0,
+      "FramesPerSecond": 6897.299310270069,
+      "UsbInMiBps": 0.5262221763816887,
+      "UsbOutMiBps": 0.4736960891050005,
+      "CanPayloadMiBps": 0.4209777411053509
+    }
+  ],
+  "Summary": {
+    "FramesPerSecond": {
+      "Median": 6908.399654580017,
+      "Min": 6891.899517567034,
+      "Max": 6920.199377182056
+    },
+    "UsbInMiBps": {
+      "Median": 0.5270690654434217,
+      "Min": 0.5258102048925044,
+      "Max": 0.5279693128343244
+    },
+    "UsbOutMiBps": {
+      "Median": 0.47445828926536676,
+      "Min": 0.47332531476761863,
+      "Max": 0.4752685119133339
+    },
+    "RxMeanMilliseconds": {
+      "Median": 0.8923833251953125,
+      "Min": 0.8908229248046875,
+      "Max": 0.898578173828125
+    },
+    "RxP50Milliseconds": {
+      "Median": 0.7183,
+      "Min": 0.7176,
+      "Max": 0.7184
+    },
+    "RxP95Milliseconds": {
+      "Median": 0.7779,
+      "Min": 0.7749,
+      "Max": 0.78
+    },
+    "RxP99Milliseconds": {
+      "Median": 0.8148,
+      "Min": 0.8027,
+      "Max": 0.8343
+    },
+    "ProcessCpuMilliseconds": {
+      "Median": 4609.375,
+      "Min": 4421.875,
+      "Max": 5125
+    },
+    "ProcessAllocatedBytes": {
+      "Median": 60187536,
+      "Min": 60003440,
+      "Max": 60384784
+    },
+    "DrainMilliseconds": {
+      "Median": 0.3017,
+      "Min": 0.2507,
+      "Max": 2.02
+    }
+  }
+}

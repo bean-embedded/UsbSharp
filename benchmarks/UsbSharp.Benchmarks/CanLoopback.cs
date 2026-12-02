@@ -5,6 +5,8 @@ using UsbSharp.Discovery;
 
 namespace UsbSharp.Benchmarks;
 
+internal sealed record CanWorkload(string Firmware, uint CanClockHz, string ChannelTiming);
+
 internal sealed class CanLoopback
 {
     internal delegate Task<int> BulkTransfer(byte endpoint, Memory<byte> buffer, CancellationToken token);
@@ -24,7 +26,7 @@ internal sealed class CanLoopback
             e.PipeId == address && e.TransferType == UsbTransferType.Bulk)
         ?? throw new IOException($"接口 {number} 的 Bulk 端点 0x{address:X2} 未找到。");
 
-    internal static async Task RunAsync(int seconds, int window, bool? rawIoOverride, string? nativeDll, CancellationToken token)
+    internal static async Task<CanRun> RunAsync(int seconds, int window, bool? rawIoOverride, string? nativeDll, CancellationToken token)
     {
         var devices = UsbDeviceEnumerator.Enumerate(new Guid("1d4b2365-4749-48ea-b38a-7c6fdddd7e26"));
         if (devices.Count != 1) throw new IOException($"需要一台 USB2CANFD-S，当前找到 {devices.Count} 台。");
@@ -32,8 +34,7 @@ internal sealed class CanLoopback
         {
             bool nativeRawIo = rawIoOverride ?? false;
             using var native = new NativeLibUsb(nativeDll, nativeRawIo);
-            await new CanLoopback(native.BulkAsync, $"libusb {native.Version}", nativeRawIo).RunBoardAsync(seconds, window, token);
-            return;
+            return await new CanLoopback(native.BulkAsync, $"libusb {native.Version}", nativeRawIo).RunBoardAsync(seconds, window, token);
         }
 
         await using var device = UsbDevice.Open(devices[0].DevicePath);
@@ -53,7 +54,7 @@ internal sealed class CanLoopback
         bool previous = device.GetPipePolicy(rx, UsbBooleanPipePolicy.RawIo);
         bool rawIo = rawIoOverride ?? previous;
         if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, rawIo);
-        try { await new CanLoopback(Transfer, "UsbSharp", rawIo).RunBoardAsync(seconds, window, token); }
+        try { return await new CanLoopback(Transfer, "UsbSharp", rawIo).RunBoardAsync(seconds, window, token); }
         finally { if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, previous); }
 
         Task<int> Transfer(byte address, Memory<byte> buffer, CancellationToken cancellationToken)
@@ -133,9 +134,10 @@ internal sealed class CanLoopback
         return credit.Enabled.Value;
     }
 
-    private async Task RunBoardAsync(int seconds, int window, CancellationToken token)
+    private async Task<CanRun> RunBoardAsync(int seconds, int window, CancellationToken token)
     {
-        Console.WriteLine(Usb2CanFdProtocol.DescribeVersion(await Command(6, [])));
+        string firmware = Usb2CanFdProtocol.DescribeVersion(await Command(6, []));
+        Console.WriteLine(firmware);
         var module = await Command(22, [], 71);
         uint clock = BinaryPrimitives.ReadUInt32LittleEndian(module.AsSpan(3));
         byte[] original = (await Command(13, [0], 25))[..22];
@@ -161,7 +163,8 @@ internal sealed class CanLoopback
                 await Configure(loop);
                 var credit = await Sync();
                 await Enable(true);
-                await CanLoopbackStream.MeasureAsync(_bulk, _backend, _rawIo, credit, seconds, window, token);
+                var workload = new CanWorkload(firmware, clock, Convert.ToHexString(loop));
+                return await CanLoopbackStream.MeasureAsync(_bulk, _backend, _rawIo, credit, seconds, window, workload, token);
             }
             finally
             {

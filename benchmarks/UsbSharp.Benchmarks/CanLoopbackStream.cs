@@ -77,8 +77,8 @@ internal static class CanLoopbackStream
         }
     }
 
-    internal static async Task MeasureAsync(CanLoopback.BulkTransfer bulk, string backend, bool rawIo,
-        CanCredits credit, int seconds, int window, CancellationToken token)
+    internal static async Task<CanRun> MeasureAsync(CanLoopback.BulkTransfer bulk, string backend, bool rawIo,
+        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token)
     {
         byte[] outBuffer = new byte[7 * TxSize], inBuffer = new byte[4096], statusBuffer = new byte[512];
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -88,22 +88,22 @@ internal static class CanLoopbackStream
         var receiver = new Receiver(credit.Session);
         long inWindow = 0, rxStarted = 0;
         long drainStarted = 0, allocated = 0;
-        double cpuMilliseconds = 0;
+        double cpuMilliseconds = 0, elapsedSeconds = 0;
         var latency = new List<long>(4096);
         using var process = Process.GetCurrentProcess();
         int framesInWindow = 0, txInWindow = 0;
         bool stopping = false;
-        CanCredits.Stats before;
+        CanCredits.Stats before = default;
         try
         {
             read = SubmitRead();
             update = bulk(0x83, statusBuffer, stop.Token);
-            async Task NextReport()
+            async Task NextReport(int? expectedTx = null)
             {
                 int previous = credit.Reports;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(4));
-                while (credit.Reports == previous)
+                while (true)
                 {
                     int count;
                     try { count = await update.WaitAsync(timeout.Token); }
@@ -111,6 +111,13 @@ internal static class CanLoopbackStream
                     { throw new TimeoutException("等待周期统计超时。"); }
                     if (count > 0) credit.Accept(statusBuffer.AsSpan(0, count));
                     update = bulk(0x83, statusBuffer, stop.Token);
+                    if (credit.Reports == previous) continue;
+                    if (!expectedTx.HasValue) return;
+                    // 排空期间可能已有一个较早的快照等待消费。固件的最终计数或错误才结束等待。
+                    var delta = credit.Counters.Since(before);
+                    if (delta.TxDropped != 0 || delta.Failed != 0 || delta.RxDropped != 0 ||
+                        delta.Completed >= expectedTx.Value && delta.Received >= expectedTx.Value) return;
+                    previous = credit.Reports;
                 }
             }
             await NextReport();
@@ -129,6 +136,7 @@ internal static class CanLoopbackStream
                 token.ThrowIfCancellationRequested();
                 if (!stopping && clock.Elapsed.TotalSeconds >= seconds)
                 {
+                    elapsedSeconds = clock.Elapsed.TotalSeconds;
                     BenchmarkEvents.Log.WindowStop();
                     stopping = true;
                     inWindow = receiver.WireBytes;
@@ -181,8 +189,7 @@ internal static class CanLoopbackStream
             // 等 OUT 终态后再归还缓冲区。超时视为失败，不能将提交数直接当作发送成功数。
             if (write is not null) throw new TimeoutException("测量结束后 OUT 仍未完成。");
             timer.Cancel();
-            await NextReport();
-
+            await NextReport(confirmed);
         }
         finally
         {
@@ -195,23 +202,17 @@ internal static class CanLoopbackStream
         latency.Sort();
         double? Percentile(double p) => latency.Count == 0 ? null :
             latency[(int)Math.Ceiling(p * latency.Count) - 1] * 1000.0 / Stopwatch.Frequency;
-        Console.WriteLine(JsonSerializer.Serialize(new
-        {
-            Backend = backend, RawIo = rawIo, Seconds = seconds, Window = window,
-            Board = credit.Counters.Since(before), TxConfirmed = confirmed, RxVerified = receiver.Frames,
-            Missing = confirmed - receiver.Frames, receiver.Duplicates, receiver.Echoes,
-            FramesPerSecond = (double)framesInWindow / seconds, UsbInBytes = inWindow,
-            UsbOutBytes = (long)txInWindow * TxSize, UsbInMiBps = inWindow / (seconds * 1048576.0),
-            UsbOutMiBps = (long)txInWindow * TxSize / (seconds * 1048576.0),
-            CanPayloadMiBps = (long)framesInWindow * 64 / (seconds * 1048576.0),
-            RxLatencySamples = latency.Count, RxP50Milliseconds = Percentile(.5), RxP99Milliseconds = Percentile(.99),
-            ProcessCpuMilliseconds = cpuMilliseconds, ProcessAllocatedBytes = allocated, DrainMilliseconds = drainMilliseconds
-        }));
-        if (receiver.Frames == 0 || receiver.Frames != confirmed || receiver.Duplicates != 0 || receiver.TailLength != 0)
-            throw new IOException("外部回环发送与回读帧不一致。");
+        var result = new CanRun(backend, rawIo, seconds, window, workload, inBuffer.Length, 1, outBuffer.Length / TxSize,
+            credit.Counters.Since(before), confirmed, receiver.Frames, receiver.Duplicates, receiver.Echoes, receiver.TailLength,
+            framesInWindow, elapsedSeconds, inWindow, (long)txInWindow * TxSize, latency.Count,
+            latency.Count == 0 ? null : latency.Average() * 1000.0 / Stopwatch.Frequency,
+            Percentile(.5), Percentile(.95), Percentile(.99), cpuMilliseconds, allocated, drainMilliseconds);
+        Console.WriteLine(JsonSerializer.Serialize(result));
+        result.CheckIntegrity();
 #if USBSHARP_CPU_PROFILE
         JetBrains.Profiler.Api.MeasureProfiler.SaveData();
 #endif
+        return result;
 
         Task<int> SubmitRead()
         {
