@@ -91,7 +91,14 @@ int received = await device.ReadAsync(input, reply);
 Console.WriteLine(Convert.ToHexString(reply.Span[..received]));
 ```
 
-`ReadAsync` 接收 `Memory<byte>`，`WriteAsync` 接收 `ReadOnlyMemory<byte>`。返回值为实际传输长度，空读校验后返回 0，空写仍提交零长度请求。请等原始传输任务进入终态后再复用或归还缓冲区，发送数据在此期间须保持不变。设备级取消见下文。逐请求取消和超时将在阶段 05 开发。
+`ReadAsync` 接收 `Memory<byte>`，`WriteAsync` 接收 `ReadOnlyMemory<byte>`。返回值为实际传输长度，空读校验后返回 0，空写仍提交零长度请求。请等原始传输任务进入终态后再复用或归还缓冲区，发送数据在此期间须保持不变。带 `CancellationToken` 的重载只请求取消该笔传输。若 Windows 已正常完成传输，仍返回实际字节数。
+
+```csharp
+// 传入上层操作的令牌，例如界面的“停止接收”按钮对应的令牌。
+int count = await device.ReadAsync(input, reply, cancellationToken);
+```
+
+令牌在调用前已取消时，方法直接返回已取消的任务。在途定向取消被接受且 Windows 最终报告 `ERROR_OPERATION_ABORTED` 时，`await` 抛出带原令牌的 `OperationCanceledException`。使用池化内存时，请等待这个 `ReadAsync` 或 `WriteAsync` 任务结束再归还。完整的取消竞争与错误约定见[开发进度](docs/开发进度.md#阶段-05-第一批逐请求取消)。
 
 参考 [WinUsb_GetOverlappedResult](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getoverlappedresult) 和 [.NET Memory<T> 异步使用规则](https://learn.microsoft.com/en-us/dotnet/standard/memory-and-spans/memory-t-usage-guidelines)。
 

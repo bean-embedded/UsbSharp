@@ -5,11 +5,23 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using UsbSharp;
 using UsbSharp.Interop;
+using UsbSharp.Transfers;
 
 internal static unsafe class DeviceLifetimeTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("Cancel: 公开读写接受已取消令牌且不固定缓冲区", PreCanceled),
+        ("Cancel: 在 Pin 内取消后不投递", CancelDuringPin),
+        ("Cancel: 在投递中取消后仅定向取消一次并等待 995", CancelDuringSubmit),
+        ("Cancel: 定向取消与短写竞争时返回实际成功长度", () => CancelOutcome(0, 0, isRead: false)),
+        ("Cancel: 未找到请求时保留成功结果", () => CancelOutcome(1168, 0)),
+        ("Cancel: 未找到请求时保留外部中止错误", () => CancelOutcome(1168, 995)),
+        ("Cancel: 定向取消失败后等待收尾并报告取消错误", () => CancelOutcome(5, 0)),
+        ("Cancel: 最终传输失败优先于取消入口失败", () => CancelOutcome(5, 31)),
+        ("Cancel: 定向取消与设备关闭并发时保留句柄直到收尾", CloseDuringTargetedCancel),
+        ("Cancel: 取消已完成请求不再访问原生指针", LateCancellation),
+        ("System: 同一命名管道的两次真实读取仅取消指定请求", SystemTargetedCancel),
         ("AsyncPipes: 公开读写拒绝无效端点和已关闭会话", PublicValidation),
         ("AsyncPipes: 挂起读取写入指定切片并返回短读长度", ReadSlice),
         ("AsyncPipes: 写入只读切片并报告短写，不补发", WriteSlice),
@@ -41,6 +53,119 @@ internal static unsafe class DeviceLifetimeTests
         ("Lifetime: 丢弃设备和 Task 后在途会话仍保活", RetainedSession),
         ("System: 设备关闭通过真实 CancelIoEx 排空命名管道读取", SystemShutdown),
     ];
+
+    private static void PreCanceled()
+    {
+        using var fake = new FakeDevice();
+        Request request = fake.CreateRequest();
+        var token = new CancellationToken(canceled: true);
+        AssertCanceled(fake.Device.ReadAsync(fake.Input, request.Memory.Memory, token), token);
+        AssertCanceled(fake.Device.WriteAsync(fake.Output, request.Memory.Memory, token), token);
+        Check.Equal(0, request.Memory.PinCalls);
+    }
+
+    private static void CancelDuringPin()
+    {
+        using var fake = new FakeDevice();
+        using var source = new CancellationTokenSource();
+        Request request = fake.CreateRequest();
+        request.Memory.BeforePin = source.Cancel;
+        AssertCanceled(request.Start(token: source.Token), source.Token);
+        Check.Equal(0, request.SubmitCalls);
+        Check.Equal(1, request.Memory.UnpinCalls);
+        Check.Equal(0, fake.CancelCalls);
+    }
+
+    private static void CancelDuringSubmit() => CancelOutcome(0, 995, duringSubmit: true);
+
+    private static void CancelOutcome(int cancelError, int completionError, bool isRead = true, bool duringSubmit = false)
+    {
+        using var fake = new FakeDevice();
+        using var source = new CancellationTokenSource();
+        Request request = fake.CreateRequest();
+        var canceledAddress = new TaskCompletionSource<nint>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        if (duringSubmit) request.BeforeSubmitReturn = source.Cancel;
+        Task<int> transfer = request.Start(isRead: isRead, token: source.Token, cancel: overlapped =>
+        {
+            Interlocked.Increment(ref calls);
+            canceledAddress.TrySetResult((nint)overlapped);
+            Marshal.SetLastPInvokeError(cancelError);
+            return cancelError == 0;
+        });
+        source.Cancel();
+        nint address = canceledAddress.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Check.True(address != 0 && address == request.SubmittedAddress);
+        Check.True(!transfer.IsCompleted && request.Memory.IsPinned && !request.Event!.IsClosed);
+        Check.Equal(0, fake.CancelCalls);
+        request.Complete(completionError);
+
+        if (cancelError == 0 && completionError == 995)
+            AssertCanceled(transfer, source.Token);
+        else if (completionError != 0 || cancelError == 5)
+        {
+            var error = Check.Throws<UsbException>(() => request.Result());
+            Check.Equal(completionError == 0 ? "CancelIoEx" : "WinUsb_GetOverlappedResult", error.Operation);
+            Check.Equal(completionError == 0 ? cancelError : completionError, error.NativeErrorCode);
+            Check.Equal((byte?)request.SubmitPipeId, error.PipeId);
+        }
+        else
+            Check.Equal(3, request.Result());
+        Check.Equal(1, request.Memory.UnpinCalls);
+        Check.Equal(1, calls);
+    }
+
+    private static void CloseDuringTargetedCancel()
+    {
+        using var fake = new FakeDevice();
+        using var source = new CancellationTokenSource();
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        Request request = fake.CreateRequest();
+        Task<int> transfer = request.Start(token: source.Token, cancel: _ =>
+        {
+            entered.Set();
+            Check.True(resume.Wait(TimeSpan.FromSeconds(5)));
+            fake.CheckLive();
+            return true;
+        });
+        Task cancel = Task.Run(source.Cancel);
+        Task close;
+        try
+        {
+            Check.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            close = fake.Device.DisposeAsync().AsTask();
+            request.Complete(995);
+            Check.Equal(1, fake.CancelCalls);
+            Check.True(!close.IsCompleted && !fake.File.IsClosed && request.Memory.IsPinned);
+        }
+        finally { resume.Set(); }
+        Finish(cancel);
+        AssertCanceled(transfer, source.Token);
+        Finish(close);
+        Check.True(fake.File.IsClosed);
+        Check.Equal(1, request.Memory.UnpinCalls);
+    }
+
+    private static void LateCancellation()
+    {
+        using var fake = new FakeDevice();
+        using var source = new CancellationTokenSource();
+        Request request = fake.CreateRequest();
+        int calls = 0;
+        request.Start(token: source.Token, cancel: _ => { calls++; return true; });
+        request.Complete();
+        Check.Equal(3, request.Result());
+        source.Cancel();
+        Check.Equal(0, calls);
+    }
+
+    private static void AssertCanceled(Task<int> transfer, CancellationToken token)
+    {
+        var error = Check.Throws<OperationCanceledException>(() => Finish(transfer));
+        Check.Equal(token, error.CancellationToken);
+        Check.True(transfer.IsCanceled);
+    }
 
     private static void PublicValidation()
     {
@@ -452,7 +577,34 @@ internal static unsafe class DeviceLifetimeTests
         return retained;
     }
 
-    private static void SystemShutdown()
+    private static void SystemShutdown() => WithSystemPipe((fake, _) =>
+    {
+        Request request = fake.Start();
+        Check.True(!request.Task!.IsCompleted, "真实管道读取没有挂起。");
+        Finish(fake.Device.DisposeAsync().AsTask());
+        Check.Equal(995, Check.Throws<UsbException>(() => request.Result()).NativeErrorCode);
+        Check.True(fake.File.IsClosed && request.Event!.IsClosed);
+        Check.Equal(1, request.Memory.UnpinCalls);
+        Check.Equal(1, fake.FreeCalls);
+    });
+
+    private static void SystemTargetedCancel() => WithSystemPipe((fake, server) =>
+    {
+        using var source = new CancellationTokenSource();
+        Request first = fake.Start();
+        Request second = fake.CreateRequest();
+        Task<int> target = second.Start(token: source.Token);
+        Check.True(!first.Task!.IsCompleted && !target.IsCompleted);
+        source.Cancel();
+        AssertCanceled(target, source.Token);
+        Check.Equal(1, second.Memory.UnpinCalls);
+        Check.True(!first.Task.IsCompleted && first.Memory.IsPinned);
+        server.WriteByte(0xA5);
+        Check.Equal(1, first.Result());
+        Check.Equal((byte)0xA5, first.Memory.GetSpan()[0]);
+    });
+
+    private static void WithSystemPipe(Action<FakeDevice, NamedPipeServerStream> run)
     {
         string name = $"UsbSharp-shutdown-{Guid.NewGuid():N}";
         using var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1,
@@ -464,13 +616,7 @@ internal static unsafe class DeviceLifetimeTests
         Check.True(!file.IsInvalid);
         Finish(connect);
         using var fake = new FakeDevice(file);
-        Request request = fake.Start();
-        Check.True(!request.Task!.IsCompleted, "真实管道读取没有挂起。");
-        Finish(fake.Device.DisposeAsync().AsTask());
-        Check.Equal(995, Check.Throws<UsbException>(() => request.Result()).NativeErrorCode);
-        Check.True(file.IsClosed && request.Event!.IsClosed);
-        Check.Equal(1, request.Memory.UnpinCalls);
-        Check.Equal(1, fake.FreeCalls);
+        run(fake, server);
     }
 
     private static void AssertPending(Task close, FakeDevice fake, Request request)
@@ -563,6 +709,7 @@ internal static unsafe class DeviceLifetimeTests
         internal SafeWaitHandle? Event;
         internal int CompletionError = 996, SubmitError = 997, SubmitCalls;
         internal uint SubmitLength;
+        internal nint SubmittedAddress;
         internal byte SubmitPipeId;
         internal delegate void InspectData(byte* data, uint count);
         internal InspectData? OnSuccessfulQuery;
@@ -572,9 +719,9 @@ internal static unsafe class DeviceLifetimeTests
         private nint _eventHandle;
 
         internal Task<int> Start(bool empty = false, bool isRead = true, UsbEndpoint? endpoint = null,
-            ReadOnlyMemory<byte>? buffer = null)
+            ReadOnlyMemory<byte>? buffer = null, CancellationToken token = default, OverlappedRequest.CancelNative? cancel = null)
             => Task = owner.Device.TransferAsyncCore(endpoint ?? (isRead ? owner.Input : owner.Output),
-                buffer ?? (empty ? Memory.Memory[..0] : Memory.Memory), isRead, owner.GetCurrent, Submit, Query, Register);
+                buffer ?? (empty ? Memory.Memory[..0] : Memory.Memory), isRead, owner.GetCurrent, Submit, Query, Register, token, cancel);
 
         private RegisteredWaitHandle Register(WaitHandle handle, WaitOrTimerCallback callback, object state)
         {
@@ -589,6 +736,7 @@ internal static unsafe class DeviceLifetimeTests
             Check.True(count == null && overlapped != null && buffer != null);
             SubmitCalls++;
             SubmitLength = length;
+            SubmittedAddress = (nint)overlapped;
             SubmitPipeId = pipeId;
             _buffer = buffer;
             Memory.NativeSubmissionStarted = true;
