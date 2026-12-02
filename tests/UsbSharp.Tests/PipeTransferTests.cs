@@ -8,6 +8,10 @@ internal static unsafe class PipeTransferTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("PipeTimeout: 两类管道的 IN/OUT 使用 4 字节毫秒数并读回驱动值", TimeoutValues),
+        ("PipeTimeout: 拒绝原生成功但返回长度异常的值", TimeoutLength),
+        ("PipeTimeout: 保留策略原生错误及管道地址", TimeoutErrors),
+        ("PipeTimeout: 校验端点、会话与当前设置后才访问策略", TimeoutValidation),
         ("Pipes: Bulk/Interrupt IN 保留数据和实际长度", Receive),
         ("Pipes: Bulk/Interrupt OUT 接受只读发送区", Send),
         ("Pipes: 读写只访问切片范围", Slices),
@@ -33,6 +37,100 @@ internal static unsafe class PipeTransferTests
         ("Pipes: 写入失败返回后才释放句柄", () => DisposeDuringCall(read: false, fail: true)),
         ("Pipes: Dispose 也等待当前设置查询结束", () => DisposeDuringCall(read: true, fail: false, duringSetting: true)),
     ];
+
+    private static void TimeoutValues()
+    {
+        foreach (var type in new[] { UsbPipeType.Bulk, UsbPipeType.Interrupt })
+        {
+            using var fake = new FakeTransfer(type);
+            foreach (UsbEndpoint endpoint in new[] { fake.Input, fake.Output })
+            {
+                uint expected = 0;
+                bool Set(nint handle, byte pipeId, uint policy, uint length, void* value)
+                {
+                    Check.Equal((nint)456, handle);
+                    Check.Equal(endpoint.PipeId, pipeId);
+                    Check.Equal(3u, policy); // Windows SDK 中 PIPE_TRANSFER_TIMEOUT 的值。
+                    Check.Equal(4u, length);
+                    Check.Equal(expected, *(uint*)value);
+                    return true;
+                }
+                bool Get(nint handle, byte pipeId, uint policy, ref uint length, void* value)
+                {
+                    Check.Equal((nint)456, handle);
+                    Check.Equal(endpoint.PipeId, pipeId);
+                    Check.Equal(3u, policy);
+                    Check.Equal(4u, length);
+                    *(uint*)value = expected;
+                    return true;
+                }
+                foreach (uint milliseconds in new[] { 0u, 1500u, uint.MaxValue })
+                {
+                    expected = milliseconds;
+                    fake.Device.SetPipeTimeoutCore(endpoint, milliseconds, fake.GetCurrent, Set);
+                    Check.Equal(expected, fake.Device.GetPipeTimeoutCore(endpoint, fake.GetCurrent, Get));
+                }
+                // 驱动返回不同的值时，Get 必须重新读取。
+                expected = 17;
+                Check.Equal(expected, fake.Device.GetPipeTimeoutCore(endpoint, fake.GetCurrent, Get));
+            }
+        }
+    }
+
+    private static void TimeoutLength()
+    {
+        using var fake = new FakeTransfer();
+        foreach (uint invalid in new[] { 0u, 2u, 8u, uint.MaxValue })
+        {
+            bool Get(nint handle, byte pipeId, uint policy, ref uint length, void* value)
+            {
+                length = invalid;
+                return true;
+            }
+            Check.Throws<InvalidDataException>(() => fake.Device.GetPipeTimeoutCore(fake.Input, fake.GetCurrent, Get));
+        }
+    }
+
+    private static void TimeoutErrors()
+    {
+        using var fake = new FakeTransfer();
+        static bool Get(nint handle, byte pipeId, uint policy, ref uint length, void* value)
+        {
+            length = 0;
+            Marshal.SetLastPInvokeError(122);
+            return false;
+        }
+        static bool Set(nint handle, byte pipeId, uint policy, uint length, void* value)
+        {
+            Marshal.SetLastPInvokeError(87);
+            return false;
+        }
+        var read = Check.Throws<UsbException>(() => fake.Device.GetPipeTimeoutCore(fake.Input, fake.GetCurrent, Get));
+        Check.Equal("WinUsb_GetPipePolicy", read.Operation);
+        Check.Equal(122, read.NativeErrorCode);
+        Check.Equal((byte?)fake.Input.PipeId, read.PipeId);
+        var write = Check.Throws<UsbException>(() => fake.Device.SetPipeTimeoutCore(fake.Output, 500, fake.GetCurrent, Set));
+        Check.Equal("WinUsb_SetPipePolicy", write.Operation);
+        Check.Equal(87, write.NativeErrorCode);
+        Check.Equal((byte?)fake.Output.PipeId, write.PipeId);
+    }
+
+    private static void TimeoutValidation()
+    {
+        using var fake = new FakeTransfer();
+        using var other = new FakeTransfer();
+        Check.Throws<ArgumentNullException>(() => fake.Device.GetPipeTimeoutMilliseconds(null!));
+        Check.Throws<ArgumentException>(() => fake.Device.SetPipeTimeoutMilliseconds(other.Input, 100));
+        using var iso = new FakeTransfer(UsbPipeType.Isochronous);
+        Check.Throws<NotSupportedException>(() => iso.Device.GetPipeTimeoutMilliseconds(iso.Output));
+
+        fake.ActiveSetting = 2; // 接口处于其他设置，拒绝进入策略调用。
+        Check.Throws<InvalidOperationException>(() => fake.Device.SetPipeTimeoutCore(fake.Input, 0, fake.GetCurrent,
+            (_, _, _, _, _) => throw new Exception("不应设置未激活管道的策略。")));
+        fake.Device.Dispose();
+        Check.Throws<ObjectDisposedException>(() => fake.Device.GetPipeTimeoutMilliseconds(fake.Input));
+        Check.Throws<ObjectDisposedException>(() => fake.Device.SetPipeTimeoutMilliseconds(fake.Output, 100));
+    }
 
     private static void Receive()
     {
@@ -366,7 +464,7 @@ internal static unsafe class PipeTransferTests
         internal int WriteTo(UsbEndpoint endpoint, ReadOnlySpan<byte> buffer) =>
             Device.WriteCore(endpoint, buffer, GetCurrent, TransferNative);
 
-        private bool GetCurrent(nint handle, out byte setting)
+        internal bool GetCurrent(nint handle, out byte setting)
         {
             Check.Equal((nint)456, handle);
             Check.True(!File.IsClosed);

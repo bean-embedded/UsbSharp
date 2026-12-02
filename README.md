@@ -72,7 +72,7 @@ Console.WriteLine(Convert.ToHexString(reply[..received]));
 
 `Read` 使用可写 Span，`Write` 使用 ReadOnlySpan，返回实际字节数。仅支持当前打开会话、当前激活设置的 Bulk/Interrupt 端点；端点快照不能跨设备、跨打开会话复用。每次读写校验当前设置值，不会因为查询了其他设置就将其激活。
 
-空读取校验后直接返回 0；空写入仍提交零长度写请求。传输缓冲区不受控制传输的 4096 字节限制，封装不自动填满、不补发，也不改变管道策略。当前同步操作串行并会阻塞调用线程，取消与超时控制留给后续阶段。详细行为和错误类型见 [开发进度](docs/开发进度.md#阶段-03-第四批同步管道读写)。
+空读取校验后直接返回 0；空写入仍提交零长度写请求。传输缓冲区不受控制传输的 4096 字节限制，封装不自动填满、不补发，也不改变管道策略。当前同步操作串行并会阻塞调用线程，可在提交读写前设置管道超时。详细行为和错误类型见 [开发进度](docs/开发进度.md#阶段-03-第四批同步管道读写)。
 
 参考：[WinUsb_ReadPipe](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_readpipe)、[WinUsb_WritePipe](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_writepipe)、[WinUsb_GetCurrentAlternateSetting](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getcurrentalternatesetting)。
 
@@ -101,6 +101,18 @@ int count = await device.ReadAsync(input, reply, cancellationToken);
 令牌在调用前已取消时，方法直接返回已取消的任务。在途定向取消被接受且 Windows 最终报告 `ERROR_OPERATION_ABORTED` 时，`await` 抛出带原令牌的 `OperationCanceledException`。使用池化内存时，请等待这个 `ReadAsync` 或 `WriteAsync` 任务结束再归还。完整的取消竞争与错误约定见[开发进度](docs/开发进度.md#阶段-05-第一批逐请求取消)。
 
 参考 [WinUsb_GetOverlappedResult](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getoverlappedresult) 和 [.NET Memory<T> 异步使用规则](https://learn.microsoft.com/en-us/dotnet/standard/memory-and-spans/memory-t-usage-guidelines)。
+
+## 管道传输超时
+
+```csharp
+// input 是从本会话查询到的 Bulk 或 Interrupt 端点。
+device.SetPipeTimeoutMilliseconds(input, 1500);
+uint current = device.GetPipeTimeoutMilliseconds(input);
+```
+
+超时按管道配置，对该管道的同步和异步传输生效。驱动使用毫秒计时，`0` 表示禁用这项超时。请求在 WinUSB 队列里停留的时间另计。驱动报告 `ERROR_SEM_TIMEOUT`（121）时，`UsbException.NativeErrorCode` 保留该值。[WinUSB 管道策略](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-functions-for-pipe-policy-modification) · [WinUsb_ReadPipe 返回值](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_readpipe)
+
+调用方通过 `transfer.WaitAsync(duration)` 给本次等待设定时限。若收到 `TimeoutException`，原始 `transfer` 仍可能在用缓冲区。需要到期后取消单笔传输时，可将带 `CancelAfter` 的令牌传给 `ReadAsync` 或 `WriteAsync`，并等待原始任务结束再归还缓冲区。[示例与错误约定](docs/开发进度.md#阶段-05-第二批管道传输超时)
 
 ## 关闭设备
 
