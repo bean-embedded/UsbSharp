@@ -289,4 +289,6 @@ dotnet run -c Release --project benchmarks/UsbSharp.Benchmarks -- '设备接口�
 
 程序预热 1 秒，排空预热请求后再开始测量，输出一份 JSON。窗口内每次成功的短读按实际字节数累计，零字节读取另行计数。延迟从调用 `ReadAsync` 到调用方观察到完成为止，每个槽最多保留前 4096 次样本。输入空闲时吞吐为 0，延迟分位数为 `null`。测量口径及板卡记录见[阶段 08 开发进度](docs/开发进度.md#阶段-08-第一批bulk-in-基准)。
 
+[C + 原生 libusb 回环基准](benchmarks/libusb-c/README.md)提供独立的 C 程序及实机结果。
+
 开发进度、测试范围与下一阶段任务见 [开发进度](docs/开发进度.md)。
