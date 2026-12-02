@@ -128,6 +128,17 @@ int count = await device.ReadAsync(input, reply, cancellationToken);
 
 参考 [WinUsb_GetOverlappedResult](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getoverlappedresult) 和 [.NET Memory<T> 异步使用规则](https://learn.microsoft.com/en-us/dotnet/standard/memory-and-spans/memory-t-usage-guidelines)。
 
+## 布尔管道策略和 STALL 恢复
+
+在指定端点空闲时，使用 `GetPipePolicy` / `SetPipePolicy` 读取或设置一字节策略。例如，固件使用短包标记消息结束时，可以在 OUT 管道启用 `ShortPacketTerminate`。IN 管道启用 `RawIo` 后，库会在投递前校验完整包长和最大传输长度。
+
+```csharp
+device.SetPipePolicy(output, UsbBooleanPipePolicy.ShortPacketTerminate, true);
+bool enabled = device.GetPipePolicy(output, UsbBooleanPipePolicy.ShortPacketTerminate);
+```
+
+应用检测到需要恢复管道时，先暂停该端点的数据生产者，再调用 `RecoverPipeAsync`。它会中止并排空该管道的活动请求，然后复位端点。默认保留缓存，只有 IN 管道显式传入 `flushBufferedInput: true` 才会丢弃缓存。原传输任务分别报告结果，应用按固件协议恢复消息边界后再继续收发。若只需中止和排空，可以使用 `AbortPipeAsync`。[阶段 06 收尾与板卡验收](docs/开发进度.md#阶段-06-收尾)
+
 ## 查询管道最大传输长度
 
 `GetMaximumTransferSizeBytes` 查询 WinUSB 为当前 Bulk 或 Interrupt 管道报告的最大传输字节数。`UsbEndpoint.MaximumPacketSize` 来自端点描述符，表示单个 USB 数据包的最大字节数。

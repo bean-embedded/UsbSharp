@@ -11,6 +11,8 @@ internal static unsafe class DeviceLifetimeTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("Recovery: Pin 期间已恢复管道，旧投递被拒绝", RecoverDuringPin),
+        ("Policies: Pin 期间启用 RAW_IO，投递前按最新约束校验", RawIoDuringPin),
         ("Settings: Pin 期间切换并切回也不会投递旧快照", SwitchDuringPin),
         ("Concurrency: IN/OUT 并发准备并逆序完成，各自保留结果", ConcurrentPipes),
         ("Concurrency: 同一管道的超时设置可在两次请求投递之间执行", PolicyBetweenSubmissions),
@@ -298,6 +300,36 @@ internal static unsafe class DeviceLifetimeTests
         Check.Equal(1, fake.SettingCalls);
         accepted.Complete();
         Finish(close);
+    }
+
+    private static void RecoverDuringPin()
+    {
+        using var fake = new FakeDevice();
+        var request = fake.CreateRequest();
+        request.Memory.BeforePin = () => Finish(fake.Device.MaintainPipeCore(fake.Input, true, false, fake.GetCurrent,
+            (_, _) => throw new Exception("未投递请求不应中止。"), (_, _) => true, (_, _) => throw new Exception()));
+        request.Start();
+        Check.Throws<InvalidOperationException>(() => request.Result());
+        Check.Equal(0, request.SubmitCalls);
+        Check.Equal(1, request.Memory.UnpinCalls);
+    }
+
+    private static void RawIoDuringPin()
+    {
+        bool raw = false;
+        using var fake = new FakeDevice(getReadPolicy: (nint h, byte p, uint key, ref uint size, void* value) =>
+        {
+            if (key == 7) *(byte*)value = raw ? (byte)1 : (byte)0;
+            else *(uint*)value = 4096;
+            return true;
+        });
+        Request request = fake.CreateRequest();
+        request.Memory.BeforePin = () => fake.Device.SetBooleanPolicyCore(fake.Input, UsbBooleanPipePolicy.RawIo, true,
+            fake.GetCurrent, (h, p, id, size, data) => { raw = true; return true; });
+        request.Start();
+        Check.Throws<ArgumentOutOfRangeException>(() => request.Result());
+        Check.Equal(0, request.SubmitCalls);
+        Check.Equal(1, request.Memory.UnpinCalls);
     }
 
     private static void SwitchDuringPin()
@@ -800,13 +832,13 @@ internal static unsafe class DeviceLifetimeTests
         internal bool ThrowCancel, ThrowFree;
         internal Action? BeforeCancelReturn;
 
-        internal FakeDevice(SafeFileHandle? file = null)
+        internal FakeDevice(SafeFileHandle? file = null, UsbDevice.GetPipePolicyNative? getReadPolicy = null)
         {
             File = file ?? new(123, ownsHandle: false);
             SystemIo = file is not null;
             Device = UsbDevice.OpenCore("lifetime-test", _ => File,
                 (SafeFileHandle opened, out nint handle) => { handle = 456; return true; },
-                Free, SystemIo ? null : Cancel);
+                Free, SystemIo ? null : Cancel, getReadPolicy ?? Check.RawIoDisabled);
             var endpoints = Device.QueryEndpointsCore(0,
                 (nint handle, byte index, out UsbInterfaceDescriptor descriptor) =>
                 { descriptor = new() { AlternateSetting = 7, NumEndpoints = 2 }; return true; },

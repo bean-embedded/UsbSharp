@@ -36,6 +36,7 @@ namespace UsbSharp
         private readonly Func<nint, bool>? _freeInterface;
         private readonly Func<SafeFileHandle, bool>? _cancelIo;
         private nint _interfaceHandle;
+        private readonly GetPipePolicyNative _getReadPolicy;
         private readonly InterfaceState _initialState;
         private Dictionary<byte, InterfaceState>? _associated;
         private int _disposed;
@@ -47,8 +48,9 @@ namespace UsbSharp
         private TaskCompletionSource? _requestsDrained;
 
         private UsbDevice(string path, SafeFileHandle file, nint interfaceHandle,
-            Func<nint, bool> freeInterface, Func<SafeFileHandle, bool> cancelIo)
+            Func<nint, bool> freeInterface, Func<SafeFileHandle, bool> cancelIo, GetPipePolicyNative getReadPolicy)
         {
+            _getReadPolicy = getReadPolicy;
             _initialState = new InterfaceState(interfaceHandle);
             DevicePath = path;
             _freeInterface = freeInterface;
@@ -71,11 +73,11 @@ namespace UsbSharp
                 WinUsbNative.WinUsb_Initialize, WinUsbNative.WinUsb_Free);
         }
 
-        internal static UsbDevice OpenCore(string devicePath,
+        internal static unsafe UsbDevice OpenCore(string devicePath,
             Func<string, SafeFileHandle> createFile,
             InitializeInterface initialize,
             Func<nint, bool> freeInterface,
-            Func<SafeFileHandle, bool>? cancelIo = null)
+            Func<SafeFileHandle, bool>? cancelIo = null, GetPipePolicyNative? getReadPolicy = null)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(devicePath);
 
@@ -95,7 +97,7 @@ namespace UsbSharp
                     throw new InvalidDataException("WinUSB 初始化成功，但未返回有效接口句柄。");
 
                 var device = new UsbDevice(devicePath, file, interfaceHandle, freeInterface,
-                    cancelIo ?? CancelPendingIo);
+                    cancelIo ?? CancelPendingIo, getReadPolicy ?? WinUsbNative.WinUsb_GetPipePolicy);
                 // 到此才把资源所有权从本方法转交给设备对象。
                 file = null;
                 interfaceHandle = 0;
@@ -361,11 +363,12 @@ namespace UsbSharp
         {
             lock (_lifecycleSync)
             {
-                nint handle = ValidatePipeEndpointLocked(endpoint, isRead: true, getCurrentSetting).Handle;
+                var state = ValidatePipeEndpointLocked(endpoint, isRead: true, getCurrentSetting);
                 if (buffer.IsEmpty)
                     return 0;
+                ValidateRawReadLocked(state, endpoint, buffer.Length);
                 fixed (byte* data = buffer)
-                    return TransferPipeLocked(handle, endpoint.PipeId, data, buffer.Length, "WinUsb_ReadPipe", transfer);
+                    return TransferPipeLocked(state.Handle, endpoint.PipeId, data, buffer.Length, "WinUsb_ReadPipe", transfer);
             }
         }
 
@@ -421,13 +424,7 @@ namespace UsbSharp
             lock (_lifecycleSync)
             {
                 nint handle = ValidatePipeEndpointLocked(endpoint, isRead: null, getCurrentSetting).Handle;
-                uint value = 0;
-                uint length = sizeof(uint);
-                if (!getPolicy(handle, endpoint.PipeId, policy, ref length, &value))
-                    throw new UsbException("WinUsb_GetPipePolicy", Marshal.GetLastPInvokeError(), endpoint.PipeId);
-                if (length != sizeof(uint))
-                    throw new InvalidDataException($"WinUSB 返回的管道策略 0x{policy:X2} 长度为 {length} 字节，预期为 4 字节。");
-                return value;
+                return ReadPolicyValue<uint>(handle, endpoint.PipeId, policy, getPolicy);
             }
         }
 
@@ -452,7 +449,7 @@ namespace UsbSharp
 
         // 管道策略对两个方向都适用，此时 isRead 为 null。
         private InterfaceState ValidatePipeEndpointLocked(UsbEndpoint endpoint, bool? isRead,
-            GetCurrentSetting getCurrentSetting)
+            GetCurrentSetting getCurrentSetting, bool allowRecovery = false)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
             ArgumentNullException.ThrowIfNull(endpoint);
@@ -467,7 +464,7 @@ namespace UsbSharp
                 throw new ArgumentException(read ? "读取需要 IN 端点。" : "写入需要 OUT 端点。", nameof(endpoint));
 
             InterfaceState state = GetInterfaceStateLocked(endpoint.AssociatedInterfaceIndex);
-            state.CheckEndpoint(endpoint);
+            state.CheckEndpoint(endpoint, allowRecovery);
             if (!getCurrentSetting(state.Handle, out byte currentSetting))
                 throw new UsbException("WinUsb_GetCurrentAlternateSetting", Marshal.GetLastPInvokeError(), endpoint.PipeId);
             // QueryEndpoints 使用枚举索引；这里比较描述符里的设置值，而不是枚举索引。
@@ -540,11 +537,14 @@ namespace UsbSharp
             if (cancellationToken.CanBeCanceled)
                 cancel ??= CancelRequest;
             InterfaceState state;
+            PipeRecovery? lastRecovery;
             lock (_lifecycleSync)
             {
                 state = ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting);
+                lastRecovery = state.Recoveries.GetValueOrDefault(endpoint.PipeId);
                 if (isRead && buffer.IsEmpty)
                     return Task.FromResult(0);
+                if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);
             }
 
             // Pin 可调用用户提供的 MemoryManager。准备工作在设备锁外执行。
@@ -561,6 +561,9 @@ namespace UsbSharp
                         // 关闭可能在准备期间完成。只有仍开放的会话才登记并投递。
                         ObjectDisposedException.ThrowIf(IsDisposed, this);
                         state.CheckEndpoint(endpoint); // Pin 或注册等待期间可能发生了切换。
+                        if (state.Recoveries.GetValueOrDefault(pipeId) != lastRecovery)
+                            throw new InvalidOperationException("准备传输期间管道已执行维护，请重新提交。");
+                        if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);
                         cancellationToken.ThrowIfCancellationRequested();
                         lock (_requestSync)
                         {
@@ -592,7 +595,11 @@ namespace UsbSharp
                 lock (_requestSync)
                 {
                     if (--state.ActivePipes[pipeId] == 0)
+                    {
                         state.ActivePipes.Remove(pipeId);
+                        if (state.Recoveries.TryGetValue(pipeId, out var recovery))
+                            recovery.Drained?.TrySetResult();
+                    }
                     if (state.ActivePipes.Count == 0)
                         state.Drained?.TrySetResult();
                     _activeRequests--;
@@ -643,7 +650,7 @@ namespace UsbSharp
                 {
                     // 新请求已无法进入。检查计数与安装信号必须一起完成，以免错过最后一次退场。
                     cancelTransfers = _activeRequests != 0;
-                    drained = !cancelTransfers && _activeSettingChanges == 0 ? Task.CompletedTask
+                    drained = !cancelTransfers && _activeMaintenance == 0 ? Task.CompletedTask
                         : (_requestsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
                 }
 

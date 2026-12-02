@@ -7,6 +7,12 @@ internal static unsafe class AssociatedInterfaceTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("Recovery: 原传输错误可见，恢复后新传输成功", TransferAfterStall),
+        ("Recovery: 管道传输中拒绝改布尔策略，其他管道仍可设置", BusyPolicy),
+        ("Recovery: 管道排空后 Reset 并按需 Flush，其他管道可继续", RecoveryOrder),
+        ("Recovery: 单独中止只等待指定管道", AbortOnly),
+        ("Recovery: 各原生步骤失败保留错误，显式重试后恢复", RetryRecovery),
+        ("Recovery: 关闭等正在执行的 Reset 返回并跳过后续 Flush", CloseDuringReset),
         ("Settings: 切换使用设置值并使切回前的端点快照失效", Generations),
         ("Settings: 排空目标接口所有管道且其他接口可继续投递", DrainInterface),
         ("Settings: 中止失败后仍收尾并保留首个原生错误", AbortFailure),
@@ -23,6 +29,152 @@ internal static unsafe class AssociatedInterfaceTests
         ("Associated: 在途请求用关联句柄投递、初始句柄收尾后再释放", PendingTransfer),
         ("Associated: 释放一个接口失败仍释放其余接口和文件", FreeFailure),
     ];
+
+    private static void TransferAfterStall()
+    {
+        using var session = new Session();
+        var input = session.Get(0).QueryEndpointsCore(2, session.Describe, session.Pipe)[0];
+        using var failed = new Pending(session, input);
+        failed.Complete(31); // 模拟驱动向应用报告失败，31 本身不能诊断为 STALL。
+        Finish(session.Device.MaintainPipeCore(input, true, false, Current, UnexpectedAbort, (_, _) => true, UnexpectedAbort));
+        Check.True(failed.Transfer.IsFaulted);
+        using var next = new Pending(session, input);
+        next.Complete(0);
+        Check.Equal(1, next.Transfer.Result);
+    }
+
+    private static void BusyPolicy()
+    {
+        using var session = new Session();
+        var endpoints = session.Get(1).QueryEndpointsCore(2, session.Describe, session.Pipe);
+        using var pending = new Pending(session, endpoints[0]);
+        Check.Throws<InvalidOperationException>(() => session.Device.SetBooleanPolicyCore(endpoints[0],
+            UsbBooleanPipePolicy.RawIo, true, Current, (_, _, _, _, _) => throw new Exception()));
+        session.Device.SetBooleanPolicyCore(endpoints[1], UsbBooleanPipePolicy.ShortPacketTerminate, true, Current,
+            (handle, pipe, _, _, _) => { Check.Equal(Session.Associated(1), handle); Check.Equal((byte)2, pipe); return true; });
+        pending.Complete(0);
+    }
+
+    private static void RecoveryOrder()
+    {
+        using var session = new Session();
+        var endpoints = session.Get(1).QueryEndpointsCore(2, session.Describe, session.Pipe);
+        UsbEndpoint input = endpoints[0], output = endpoints[1];
+        using var first = new Pending(session, input);
+        using var second = new Pending(session, input);
+        using var aborted = new ManualResetEventSlim();
+        var calls = new List<string>();
+        bool Record(nint h, byte p, string op)
+        {
+            Check.Equal(Session.Associated(1), h);
+            Check.Equal(input.PipeId, p);
+            calls.Add(op);
+            return true;
+        }
+        Task maintenance = session.Device.MaintainPipeCore(input, true, true, Current,
+            (h, p) => { Record(h, p, "abort"); aborted.Set(); return true; },
+            (h, p) => Record(h, p, "reset"), (h, p) => Record(h, p, "flush"));
+        try
+        {
+            Check.True(aborted.Wait(TimeSpan.FromSeconds(5)));
+            Check.Throws<InvalidOperationException>(() => session.Device.Read(input, new byte[1]));
+            Check.Throws<InvalidOperationException>(() => Finish(session.Device.AbortPipeAsync(input)));
+            Check.Throws<InvalidOperationException>(() => Finish(session.Get(1).SetAlternateSettingAsync(1)));
+            using var unrelated = new Pending(session, output);
+            first.Complete(995);
+            Check.True(calls.SequenceEqual(new[] { "abort" }));
+            Check.True(!maintenance.IsCompleted && !unrelated.Transfer.IsCompleted);
+            second.Complete(0);
+            Finish(maintenance);
+            Check.True(!unrelated.Transfer.IsCompleted);
+            unrelated.Complete(0);
+        }
+        finally { first.Dispose(); second.Dispose(); Finish(maintenance); }
+        Check.True(calls.SequenceEqual(new[] { "abort", "reset", "flush" }));
+        using var next = new Pending(session, input);
+        next.Complete(0);
+    }
+
+    private static bool Current(nint handle, out byte value) { value = 4; return true; }
+
+    private static void AbortOnly()
+    {
+        using var session = new Session();
+        var endpoints = session.Get(0).QueryEndpointsCore(2, session.Describe, session.Pipe);
+        Check.Throws<ArgumentException>(() => Finish(session.Device.RecoverPipeAsync(endpoints[1], flushBufferedInput: true)));
+        using var pending = new Pending(session, endpoints[1]);
+        using var aborted = new ManualResetEventSlim();
+        Task action = session.Device.MaintainPipeCore(endpoints[1], false, false, Current,
+            (h, p) => { aborted.Set(); return true; }, UnexpectedAbort, UnexpectedAbort);
+        Check.True(aborted.Wait(TimeSpan.FromSeconds(5)));
+        Check.True(!action.IsCompleted);
+        pending.Complete(995);
+        Finish(action);
+        // 空闲管道无需中止；默认恢复只做 Reset。
+        int resets = 0;
+        Finish(session.Device.MaintainPipeCore(endpoints[1], true, false, Current, UnexpectedAbort,
+            (h, p) => { resets++; return true; }, UnexpectedAbort));
+        Check.Equal(1, resets);
+    }
+
+    private static void RetryRecovery()
+    {
+        foreach (string operation in new[] { "WinUsb_AbortPipe", "WinUsb_ResetPipe", "WinUsb_FlushPipe" })
+        {
+            using var session = new Session();
+            var input = session.Get(0).QueryEndpointsCore(2, session.Describe, session.Pipe)[0];
+            using var pending = new Pending(session, input);
+            using var aborted = new ManualResetEventSlim();
+            var calls = new List<string>();
+            bool Step(string name)
+            {
+                calls.Add(name);
+                if (name == "WinUsb_AbortPipe") aborted.Set();
+                if (name != operation) return true;
+                Marshal.SetLastPInvokeError(31);
+                return false;
+            }
+            Task recovery = session.Device.MaintainPipeCore(input, true, true, Current,
+                (h, p) => Step("WinUsb_AbortPipe"), (h, p) => Step("WinUsb_ResetPipe"), (h, p) => Step("WinUsb_FlushPipe"));
+            Check.True(aborted.Wait(TimeSpan.FromSeconds(5)));
+            Check.True(!recovery.IsCompleted);
+            pending.Complete(995);
+            var error = Check.Throws<UsbException>(() => Finish(recovery));
+            Check.Equal(operation, calls[^1]);
+            Check.Equal(operation, error.Operation);
+            Check.Equal(31, error.NativeErrorCode);
+            Check.Equal((byte?)input.PipeId, error.PipeId);
+            Check.Throws<InvalidOperationException>(() => session.Device.Read(input, Span<byte>.Empty));
+            Finish(session.Device.MaintainPipeCore(input, true, false, Current, UnexpectedAbort, (h, p) => true, UnexpectedAbort));
+            using var next = new Pending(session, input);
+            next.Complete(0);
+        }
+    }
+
+    private static void CloseDuringReset()
+    {
+        using var session = new Session();
+        var input = session.Get(0).QueryEndpointsCore(2, session.Describe, session.Pipe)[0];
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        Task maintenance = session.Device.MaintainPipeCore(input, true, true, Current, UnexpectedAbort, (h, p) =>
+        {
+            entered.Set();
+            Check.True(release.Wait(TimeSpan.FromSeconds(10)) && !session.File.IsClosed);
+            return true;
+        }, UnexpectedAbort);
+        Task close;
+        try
+        {
+            Check.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            close = session.Device.DisposeAsync().AsTask();
+            Check.True(!close.IsCompleted);
+        }
+        finally { release.Set(); }
+        Check.Throws<ObjectDisposedException>(() => Finish(maintenance));
+        Finish(close);
+        session.CheckClosed(1);
+    }
 
     private static void Generations()
     {
@@ -434,7 +586,7 @@ internal static unsafe class AssociatedInterfaceTests
                     Freed.Add(handle);
                     if (handle == ThrowOnFree) throw new InvalidOperationException("模拟释放失败。");
                     return true;
-                }, file => true);
+                }, file => true, Check.RawIoDisabled);
         }
 
         internal static nint Associated(byte index) => 500 + index;
