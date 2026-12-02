@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -9,6 +10,40 @@ ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; stop.Cancel();
 Console.CancelKeyPress += onCancel;
 try
 {
+    if (args is ["usb2canfd-compare", var oldPath, var newPath])
+    {
+        var baseline = CanSeries.Read(oldPath);
+        var current = CanSeries.Read(newPath);
+        var (change, warn) = CanSeries.Compare(baseline, current);
+        Console.WriteLine($"有效帧/s 中位数 {baseline.Summary["FramesPerSecond"].Median:F1} → {current.Summary["FramesPerSecond"].Median:F1}，变化 {change:+0.00;-0.00;0.00}%。");
+        if (warn) Console.Error.WriteLine($"警告：吞吐下降达到 {CanSeries.WarningPercent}%。");
+        return 0;
+    }
+    if (args is ["usb2canfd-series", var duration, var frameWindow, var policy, var location, var power, var path])
+    {
+        if (!int.TryParse(duration, out int secondsPerRun) || secondsPerRun is < 1 or > 300 ||
+            !int.TryParse(frameWindow, out int limit) || limit is < 1 or > 96 || policy is not ("raw-on" or "raw-off") ||
+            string.IsNullOrWhiteSpace(location) || !Guid.TryParse(power, out var scheme) || scheme == Guid.Empty)
+            throw new ArgumentException("用法：usb2canfd-series <秒数 1～300> <在途上限 1～96> <raw-off|raw-on> <USB 位置路径> <电源计划 GUID> <新报告路径>");
+        if (File.Exists(path)) throw new IOException($"报告已存在：{path}");
+        var host = CanHost.Current(location, scheme);
+        var captured = DateTimeOffset.UtcNow;
+        var version = typeof(UsbDevice).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
+        Console.WriteLine("预热");
+        Task<CanRun> Run() => CanLoopback.RunAsync(secondsPerRun, limit, policy == "raw-on", null, stop.Token);
+        var warmup = await Run();
+        var runs = new CanRun[CanSeries.Measurements];
+        for (int i = 0; i < runs.Length; i++)
+        {
+            stop.Token.ThrowIfCancellationRequested();
+            Console.WriteLine($"测量 {i + 1}/{runs.Length}");
+            runs[i] = await Run();
+        }
+        var report = new CanSeries(1, captured, version, host, warmup, runs);
+        report.Save(path);
+        Console.WriteLine($"已保存 {path}，有效帧/s 中位数 {report.Summary["FramesPerSecond"].Median:F1}。");
+        return 0;
+    }
     int window = 14;
     if (args.Length > 0 && args[0] == "usb2canfd-loopback")
     {
@@ -54,7 +89,7 @@ try
     return 0;
 }
 catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 130; }
-catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or TimeoutException or BadImageFormatException or DllNotFoundException or EntryPointNotFoundException)
+catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or TimeoutException or BadImageFormatException or DllNotFoundException or EntryPointNotFoundException or JsonException or UnauthorizedAccessException)
 {
     Console.Error.WriteLine(error.Message);
     return 1;

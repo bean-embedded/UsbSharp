@@ -8,6 +8,7 @@ internal sealed class CanCredits
     internal int Available { get; private set; }
     internal int Capacity { get; private init; }
     internal bool? Enabled { get; private set; }
+    [method: System.Text.Json.Serialization.JsonConstructor]
     internal readonly record struct Stats(uint Admitted, uint Completed, uint TxDropped, uint Failed, uint Received, uint RxDropped)
     {
         internal Stats Since(Stats before) => new(unchecked(Admitted - before.Admitted), unchecked(Completed - before.Completed),
