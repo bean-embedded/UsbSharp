@@ -2,7 +2,7 @@
 
 使用 C# 调用 Windows 系统 WinUSB API 的 USB 库，目标是支持同步/异步传输、设备发现、热插拔和可测量的性能优化。
 
-阶段 03 的同步基础代码已完成：设备接口枚举、打开和释放、端点查询、描述符读取、同步控制传输及 Bulk/Interrupt 管道读写。阶段 04 已实现内部异步请求及非阻塞事件等待，公开 ReadAsync/WriteAsync 尚待设备请求接纳和关闭协调接入。
+阶段 03 的同步基础代码已完成：设备接口枚举、打开和释放、端点查询、描述符读取、同步控制传输及 Bulk/Interrupt 管道读写。阶段 04 已实现内部异步请求、非阻塞事件等待、设备请求接纳和关闭排空；公开 ReadAsync/WriteAsync 为下一批任务。
 
 需要 Windows 和 .NET 11 SDK。库、示例和测试统一使用 `net11.0-windows`，不依赖第三方包。
 
@@ -47,7 +47,7 @@ Console.WriteLine(Convert.ToHexString(status[..actual]));
 
 `requestType` 的 bit 7 决定方向：1 为 IN，系统向缓冲区写入；0 为 OUT，系统读取缓冲区发送。`wLength` 自动取缓冲区长度，最多 4096 字节；没有数据阶段时传 `Span<byte>.Empty`。返回值是实际传输长度，调用方无需使用 unsafe。当前会话绑定初始接口，接口请求的 wIndex 低字节由 WinUSB 按句柄设置，其他字段应按设备协议提供。
 
-调用同步阻塞，与同一会话的其他同步操作串行；Dispose 等待调用返回。异步、取消和超时控制将在后续阶段增加。更多参数解释、OUT 示例和测试范围见 [开发进度](docs/开发进度.md#阶段-03-第三批同步控制传输)。
+调用同步阻塞，与同一会话的其他同步操作串行；关闭等待调用返回。控制传输的异步、取消和超时控制将在后续阶段增加。更多参数解释、OUT 示例和测试范围见 [开发进度](docs/开发进度.md#阶段-03-第三批同步控制传输)。
 
 参考：[WinUsb_ControlTransfer](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_controltransfer)、[WINUSB_SETUP_PACKET](https://learn.microsoft.com/en-us/windows/win32/api/winusb/ns-winusb-winusb_setup_packet)。
 
@@ -76,6 +76,16 @@ Console.WriteLine(Convert.ToHexString(reply[..received]));
 
 参考：[WinUsb_ReadPipe](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_readpipe)、[WinUsb_WritePipe](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_writepipe)、[WinUsb_GetCurrentAlternateSetting](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getcurrentalternatesetting)。
 
+## 关闭设备
+
+`UsbDevice` 支持 `IDisposable` 和 `IAsyncDisposable`，可以使用 `using` 或 `await using`。内部异步请求已接入设备生命周期，关闭顺序为：停止接纳 → 对本会话文件调用 CancelIoEx → 等待全部请求及其资源收尾 → WinUsb_Free → 关闭文件。同步操作仍与关闭共用生命周期锁，关闭会先等待已有同步调用返回。
+
+`IsDisposed` 为 true 表示已经停止接纳新操作；`Dispose` 返回或 `DisposeAsync` 完成才表示关闭流程结束。并发和重复关闭共用一次收尾；关闭错误也由后续调用继续观察。请求自己的传输错误由请求 Task 报告，不会仅因请求被取消而使设备关闭失败。
+
+取消未找到在途 I/O（ERROR_NOT_FOUND）时仍等待收尾；其他取消错误在排空和释放后报告。若驱动一直不结束请求，关闭也会持续等待，以保留原生仍可能访问的内存和句柄。`DisposeAsync` 异步等待排空，但获取生命周期锁仍可能等待同步操作。
+
+参考：[CancelIoEx 的取消及完成约定](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex)、[实现异步释放和 await using](https://learn.microsoft.com/en-us/dotnet/standard/garbage-collection/implementing-disposeasync)。内部对接示例及无硬件测试见 [开发进度](docs/开发进度.md#阶段-04-第三批设备请求接纳与关闭排空)。
+
 ## 构建和测试
 
 在仓库根目录执行：
@@ -86,7 +96,7 @@ Console.WriteLine(Convert.ToHexString(reply[..received]));
 ./scripts/verify.ps1 -IncludeX86
 ```
 
-测试工程是无需第三方测试包的控制台回归程序，失败时返回非零退出码。它直接引用正式库，包含 ABI、DLL 导出、资源回滚、枚举、端点查询、描述符、控制传输、管道读写、内部异步请求及事件等待测试。运行真实 Windows SetupAPI 枚举、普通文件的初始化失败路径、overlapped 文件读取，以及命名管道的挂起读取和 CancelIoEx 收尾；USB 传输用替换原生调用的方式测试，不打开真实 USB 设备进行传输。GitHub Actions 执行同一验证脚本。
+测试工程是无需第三方测试包的控制台回归程序，失败时返回非零退出码。它直接引用正式库，包含 ABI、DLL 导出、资源回滚、枚举、端点查询、描述符、控制传输、管道读写、内部异步请求、事件等待和设备关闭排空测试。运行真实 Windows SetupAPI 枚举、普通文件的初始化失败路径、overlapped 文件读取，以及命名管道的挂起读取、CancelIoEx 和设备关闭排空；USB 传输用替换原生调用的方式测试，不打开真实 USB 设备进行传输。GitHub Actions 执行同一验证脚本。
 
 x86 验证优先使用仓库内 `.dotnet-x86/dotnet.exe`，否则使用系统安装的 x86 dotnet；两者都需要具备 .NET 11 x86 运行时。
 

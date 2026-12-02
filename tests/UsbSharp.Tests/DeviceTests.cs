@@ -111,7 +111,7 @@ internal static class DeviceTests
         var fake = new FakeDevice { ThrowOnFree = true };
         var device = fake.Open();
         Check.Throws<InvalidOperationException>(() => device.Dispose());
-        device.Dispose();
+        Check.Throws<InvalidOperationException>(() => device.Dispose());
         Check.True(fake.File.IsClosed);
         Check.Equal(1, fake.FreeCalls);
     }
