@@ -8,9 +8,37 @@ try
         await Usb2CanFdBulkSample.RunAsync(args.Length == 2 ? args[1] : null);
         return 0;
     }
+    if (args is ["watch", _] or ["watch", _, _])
+    {
+        if (!Guid.TryParse(args[1], out var guid))
+        {
+            Console.Error.WriteLine("设备接口类 GUID 格式无效。");
+            return 2;
+        }
+        using var stop = new CancellationTokenSource();
+        if (args.Length == 3)
+        {
+            if (!int.TryParse(args[2], out int seconds) || seconds <= 0 || seconds > int.MaxValue / 1000)
+            {
+                Console.Error.WriteLine("监听时长应为正整数秒且不超过 2147483 秒。");
+                return 2;
+            }
+            stop.CancelAfter(TimeSpan.FromSeconds(seconds));
+        }
+        ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
+        Console.CancelKeyPress += cancel;
+        try
+        {
+            await foreach (var change in UsbDeviceWatcher.WatchAsync(guid, stop.Token))
+                Console.WriteLine($"{change.Kind} #{change.Generation} {change.Device.DevicePath}");
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        finally { Console.CancelKeyPress -= cancel; }
+        return 0;
+    }
     if (args.Length != 2 || args[0] is not ("enumerate" or "open" or "pipes"))
     {
-        Console.Error.WriteLine("用法：enumerate <设备接口类 GUID> | open <设备接口路径> | pipes <设备接口路径> | usb2canfd-bulk [设备接口路径]");
+        Console.Error.WriteLine("用法：enumerate <设备接口类 GUID> | open <设备接口路径> | pipes <设备接口路径> | usb2canfd-bulk [设备接口路径] | watch <设备接口类 GUID> [秒]");
         return 2;
     }
 

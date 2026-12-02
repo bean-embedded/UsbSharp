@@ -195,6 +195,16 @@ dotnet run --project samples/UsbSharp.Console -- open '实际设备接口路径'
 
 `open` 打开并释放指定接口，`pipes` 列出初始接口的端点。
 
+### 无窗口热插拔监听
+
+`watch <设备接口类 GUID> [秒]` 启动时列出已连接的设备，随后打印每次变化和连接编号。省略秒数时可按 Ctrl+C 结束。用 DM-USB2CANFD-S 验证启动与退出可以直接执行以下命令，板卡保持连接即可。
+
+```powershell
+dotnet run -c Release --project samples/UsbSharp.Console -- watch 1d4b2365-4749-48ea-b38a-7c6fdddd7e26 5
+```
+
+库调用入口是 `UsbDeviceWatcher.WatchAsync`。首次发现的板卡显示 `Present #1`，移除后显示 `Removed #1`，重新插入时显示带新编号的 `Arrived`。[事件与重扫约定](docs/开发进度.md#阶段-07-第一批无窗口设备接口监听)
+
 ### USB2CANFD-S 真机 Bulk 测试
 
 在 Windows 上接好单路 `DM-USB2CANFD-S`（`34B7:6877`，WinUSB），关闭正在使用模块的上位机。在仓库根目录运行下面的命令。测试只查询模块自身，不需要接 CAN 总线。
