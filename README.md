@@ -244,6 +244,14 @@ dotnet run -c Release --project samples/UsbSharp.Console -- usb2canfd-bulk
 dotnet run -c Release --project tests/UsbSharp.Tests -- --usb2canfd-benchmark
 ```
 
+单路 DM-USB2CANFD-S 可直接使用 CAN0 外部回环产生持续输入。在独占使用的测试模块上运行下列命令。外部回环会向 CAN 线上发送标准 ID `0x123` 的测试帧。
+
+```powershell
+dotnet run -c Release --project benchmarks/UsbSharp.Benchmarks -- usb2canfd-loopback 30 14
+```
+
+`30` 是测量秒数，`14` 是允许发送序号领先最新回读序号的最大帧数。命令建立新的 credit 会话，保留仲裁段位定时，在 80 MHz 板卡上使用 5 Mbit/s 数据段。每帧载荷 64 B，程序核对回传序号、载荷和设备计数。结束时恢复原通道模式、位定时、使能状态及看门狗设置。输出中 `UsbInMiBps` 和 `UsbOutMiBps` 统计两个数据端点的字节，`CanPayloadMiBps` 只统计已校验的 CAN 载荷。[实测记录](docs/开发进度.md#阶段-08-第二批can-fd-外部回环持续吞吐)
+
 测量持续输入时，先让固件或 CAN 对端提供数据，再运行通用基准。参数依次为设备接口路径、关联接口索引（初始接口填 `initial`）、十六进制端点地址、块字节数、并发深度和测量秒数。以下示例读取该板接口 2 的 CAN 数据端点 `0x81`。
 
 ```powershell

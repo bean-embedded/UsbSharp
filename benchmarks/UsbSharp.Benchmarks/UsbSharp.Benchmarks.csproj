@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../samples/UsbSharp.Console/Usb2CanFdProtocol.cs" Link="Usb2CanFdProtocol.cs" />
     <InternalsVisibleTo Include="UsbSharp.Tests" />
     <ProjectReference Include="../../src/UsbSharp/UsbSharp/UsbSharp.csproj" />
   </ItemGroup>

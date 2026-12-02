@@ -4,20 +4,26 @@ using System.Text.Json;
 using UsbSharp;
 using UsbSharp.Benchmarks;
 
-if (args.Length != 6 || !byte.TryParse(args[2], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out byte pipeId) ||
-    !int.TryParse(args[3], out int blockSize) || !int.TryParse(args[4], out int depth) ||
-    !int.TryParse(args[5], out int seconds) || seconds is < 1 or > 86400 ||
-    (args[1] != "initial" && !byte.TryParse(args[1], out _)))
-{
-    Console.Error.WriteLine("用法：<设备接口路径> <initial 或关联接口索引> <IN 地址十六进制，如 81> <块字节数> <深度> <秒数 1～86400>");
-    return 2;
-}
-
 using var stop = new CancellationTokenSource();
 ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
 Console.CancelKeyPress += onCancel;
 try
 {
+    int window = 14;
+    if (args.Length is 2 or 3 && args[0] == "usb2canfd-loopback" && int.TryParse(args[1], out int loopSeconds) && loopSeconds is >= 1 and <= 300 &&
+        (args.Length == 2 || int.TryParse(args[2], out window) && window is >= 1 and <= 96))
+    {
+        await CanLoopback.RunAsync(loopSeconds, window, stop.Token);
+        return 0;
+    }
+    if (args.Length != 6 || !byte.TryParse(args[2], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out byte pipeId) ||
+        !int.TryParse(args[3], out int blockSize) || !int.TryParse(args[4], out int depth) ||
+        !int.TryParse(args[5], out int seconds) || seconds is < 1 or > 86400 ||
+        (args[1] != "initial" && !byte.TryParse(args[1], out _)))
+    {
+        Console.Error.WriteLine("用法：usb2canfd-loopback <秒数 1～300> [在途上限 1～96] 或 <设备接口路径> <initial 或关联接口索引> <IN 地址十六进制，如 81> <块字节数> <深度> <秒数 1～86400>");
+        return 2;
+    }
     await using var device = UsbDevice.Open(args[0]);
     var endpoints = args[1] == "initial" ? device.QueryEndpoints() : device.GetAssociatedInterface(byte.Parse(args[1])).QueryEndpoints();
     var endpoint = endpoints.FirstOrDefault(e => e.PipeId == pipeId && e.IsIn && e.TransferType == UsbTransferType.Bulk)
@@ -41,7 +47,7 @@ try
     return 0;
 }
 catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 130; }
-catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException)
+catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or TimeoutException)
 {
     Console.Error.WriteLine(error.Message);
     return 1;

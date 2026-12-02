@@ -7,11 +7,18 @@ internal static class Usb2CanFdProtocol
     internal const byte GetModuleInfo = 22;
     internal const int MaxReplySize = 512;
 
-    // 本示例只发送两种无载荷的查询。len 为小端 u16，CRC 覆盖 cmd 和 len。
-    internal static byte[] BuildQuery(byte command)
+    internal static byte[] BuildQuery(byte command) => BuildRequest(command, []);
+
+    internal static byte[] BuildRequest(byte command, ReadOnlySpan<byte> payload)
     {
-        byte[] frame = [0xA5, command, 0, 0, 0, 0, 0x5A];
-        BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(4), Crc16Arc(frame.AsSpan(1, 3)));
+        ushort size = checked((ushort)payload.Length);
+        var frame = new byte[7 + size];
+        frame[0] = 0xA5;
+        frame[1] = command;
+        BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(2), size);
+        payload.CopyTo(frame.AsSpan(4));
+        BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(4 + size), Crc16Arc(frame.AsSpan(1, 3 + size)));
+        frame[^1] = 0x5A;
         return frame;
     }
 
