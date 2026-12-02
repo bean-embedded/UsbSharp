@@ -7,11 +7,12 @@ namespace UsbSharp
     using UsbSharp.Interop;
     using UsbSharp.Transfers;
 
-    /// <summary>拥有文件句柄和初始 WinUSB 接口句柄的设备会话。</summary>
+    /// <summary>拥有文件句柄及 WinUSB 接口句柄的设备会话。</summary>
     public sealed class UsbDevice : IDisposable, IAsyncDisposable
     {
         // 只替换系统调用边界，供无硬件回归测试使用。
         internal delegate bool InitializeInterface(SafeFileHandle file, out nint interfaceHandle);
+        internal delegate bool GetAssociatedNative(nint initialHandle, byte associatedIndex, out nint associatedHandle);
         internal delegate bool QueryInterface(nint handle, byte alternateSettingIndex,
             out UsbInterfaceDescriptor descriptor);
         internal delegate bool QueryPipe(nint handle, byte alternateSettingIndex,
@@ -35,6 +36,7 @@ namespace UsbSharp
         private readonly Func<nint, bool>? _freeInterface;
         private readonly Func<SafeFileHandle, bool>? _cancelIo;
         private nint _interfaceHandle;
+        private Dictionary<byte, (nint Handle, UsbInterface? View)>? _associated;
         private int _disposed;
         private TaskCompletionSource? _closeCompletion;
 
@@ -123,6 +125,48 @@ namespace UsbSharp
         private static unsafe bool CancelPendingIo(SafeFileHandle file)
             => Kernel32Native.CancelIoEx(file, null);
 
+        /// <summary>获取初始接口之后的关联接口，同一会话内重复获取返回同一对象。</summary>
+        /// <param name="associatedIndex">关联接口的枚举索引，0 表示第一个关联接口。</param>
+        public UsbInterface GetAssociatedInterface(byte associatedIndex)
+            => GetAssociatedInterfaceCore(associatedIndex, WinUsbNative.WinUsb_GetAssociatedInterface,
+                WinUsbNative.WinUsb_QueryInterfaceSettings);
+
+        internal UsbInterface GetAssociatedInterfaceCore(byte associatedIndex, GetAssociatedNative acquire,
+            QueryInterface queryInterface)
+        {
+            lock (_lifecycleSync)
+            {
+                ObjectDisposedException.ThrowIf(IsDisposed, this);
+                _associated ??= new();
+                if (!_associated.TryGetValue(associatedIndex, out var entry))
+                {
+                    if (!acquire(_interfaceHandle, associatedIndex, out nint handle))
+                        throw new UsbException("WinUsb_GetAssociatedInterface", Marshal.GetLastPInvokeError());
+                    if (handle == 0)
+                        throw new InvalidDataException("WinUSB 获取关联接口成功，但返回了空句柄。");
+                    entry = (handle, null);
+                    try { _associated.Add(associatedIndex, entry); }
+                    catch
+                    {
+                        FreeInterfaceHandle(handle);
+                        throw;
+                    }
+                }
+                if (entry.View is not null)
+                    return entry.View;
+
+                // 同一索引重复申请原生句柄可能失败。描述符查询失败后仍可用原句柄重试。
+                if (!queryInterface(entry.Handle, 0, out var descriptor))
+                    throw new UsbException("WinUsb_QueryInterfaceSettings", Marshal.GetLastPInvokeError());
+                var view = new UsbInterface(this, associatedIndex, descriptor.InterfaceNumber);
+                _associated[associatedIndex] = (entry.Handle, view);
+                return view;
+            }
+        }
+
+        private nint GetInterfaceHandleLocked(byte? associatedIndex)
+            => associatedIndex is byte index ? _associated![index].Handle : _interfaceHandle;
+
         /// <summary>查询初始接口指定 alternate setting 下的非零端点信息。</summary>
         /// <param name="alternateSettingIndex">设置的枚举索引：0 表示第一个设置。</param>
         /// <remarks>返回只读元数据快照；查询不会切换当前设置，也不会包含控制端点零。</remarks>
@@ -133,22 +177,23 @@ namespace UsbSharp
         }
 
         internal IReadOnlyList<UsbEndpoint> QueryEndpointsCore(byte alternateSettingIndex,
-            QueryInterface queryInterface, QueryPipe queryPipe)
+            QueryInterface queryInterface, QueryPipe queryPipe, byte? associatedIndex = null)
         {
             // 查询和释放在同一把锁内，保证整个查询期间原生句柄持续有效。
             lock (_lifecycleSync)
             {
                 ObjectDisposedException.ThrowIf(IsDisposed, this);
-                if (!queryInterface(_interfaceHandle, alternateSettingIndex, out var descriptor))
+                nint handle = GetInterfaceHandleLocked(associatedIndex);
+                if (!queryInterface(handle, alternateSettingIndex, out var descriptor))
                     throw new UsbException("WinUsb_QueryInterfaceSettings", Marshal.GetLastPInvokeError());
 
                 var endpoints = new UsbEndpoint[descriptor.NumEndpoints];
                 for (byte index = 0; index < descriptor.NumEndpoints; index++)
                 {
-                    if (!queryPipe(_interfaceHandle, alternateSettingIndex, index, out var information))
+                    if (!queryPipe(handle, alternateSettingIndex, index, out var information))
                         throw new UsbException("WinUsb_QueryPipe", Marshal.GetLastPInvokeError());
                     endpoints[index] = new UsbEndpoint(_lifecycleSync, descriptor.InterfaceNumber,
-                        alternateSettingIndex, descriptor.AlternateSetting, information);
+                        alternateSettingIndex, descriptor.AlternateSetting, information, associatedIndex);
                 }
 
                 return Array.AsReadOnly(endpoints);
@@ -280,7 +325,7 @@ namespace UsbSharp
         }
 
         /// <summary>从本会话当前设置的 Bulk/Interrupt IN 端点同步读取。</summary>
-        /// <param name="endpoint">由本会话 QueryEndpoints 返回的端点。</param>
+        /// <param name="endpoint">由本会话的初始接口或关联接口查询到的端点。</param>
         /// <param name="buffer">接收区；空缓冲区通过端点校验后直接返回 0。</param>
         /// <returns>实际接收字节数；只应读取 buffer 的这一部分。</returns>
         /// <remarks>不保证填满缓冲区；同步调用与 Dispose 共用生命周期锁。</remarks>
@@ -295,16 +340,16 @@ namespace UsbSharp
         {
             lock (_lifecycleSync)
             {
-                ValidatePipeEndpointLocked(endpoint, isRead: true, getCurrentSetting);
+                nint handle = ValidatePipeEndpointLocked(endpoint, isRead: true, getCurrentSetting);
                 if (buffer.IsEmpty)
                     return 0;
                 fixed (byte* data = buffer)
-                    return TransferPipeLocked(endpoint.PipeId, data, buffer.Length, "WinUsb_ReadPipe", transfer);
+                    return TransferPipeLocked(handle, endpoint.PipeId, data, buffer.Length, "WinUsb_ReadPipe", transfer);
             }
         }
 
         /// <summary>向本会话当前设置的 Bulk/Interrupt OUT 端点同步写入。</summary>
-        /// <param name="endpoint">由本会话 QueryEndpoints 返回的端点。</param>
+        /// <param name="endpoint">由本会话的初始接口或关联接口查询到的端点。</param>
         /// <param name="buffer">待发送数据；空缓冲区仍提交零长度写请求。</param>
         /// <returns>实际发送字节数；不自动重试或补发剩余数据。</returns>
         /// <remarks>不修改发送缓冲区，不自动追加零长度包；策略沿用 WinUSB 当前设置。</remarks>
@@ -319,12 +364,12 @@ namespace UsbSharp
         {
             lock (_lifecycleSync)
             {
-                ValidatePipeEndpointLocked(endpoint, isRead: false, getCurrentSetting);
+                nint handle = ValidatePipeEndpointLocked(endpoint, isRead: false, getCurrentSetting);
                 fixed (byte* data = buffer)
                 {
                     // 零长度写也必须进入 native；提供有效地址，但 BufferLength 仍为 0。
                     byte empty = 0;
-                    return TransferPipeLocked(endpoint.PipeId, buffer.IsEmpty ? &empty : data,
+                    return TransferPipeLocked(handle, endpoint.PipeId, buffer.IsEmpty ? &empty : data,
                         buffer.Length, "WinUsb_WritePipe", transfer);
                 }
             }
@@ -340,10 +385,10 @@ namespace UsbSharp
         {
             lock (_lifecycleSync)
             {
-                ValidatePipeEndpointLocked(endpoint, isRead: null, getCurrentSetting);
+                nint handle = ValidatePipeEndpointLocked(endpoint, isRead: null, getCurrentSetting);
                 uint milliseconds = 0;
                 uint length = sizeof(uint);
-                if (!getPolicy(_interfaceHandle, endpoint.PipeId, NativeConstants.PIPE_TRANSFER_TIMEOUT,
+                if (!getPolicy(handle, endpoint.PipeId, NativeConstants.PIPE_TRANSFER_TIMEOUT,
                     ref length, &milliseconds))
                     throw new UsbException("WinUsb_GetPipePolicy", Marshal.GetLastPInvokeError(), endpoint.PipeId);
                 if (length != sizeof(uint))
@@ -364,15 +409,15 @@ namespace UsbSharp
         {
             lock (_lifecycleSync)
             {
-                ValidatePipeEndpointLocked(endpoint, isRead: null, getCurrentSetting);
-                if (!setPolicy(_interfaceHandle, endpoint.PipeId, NativeConstants.PIPE_TRANSFER_TIMEOUT,
+                nint handle = ValidatePipeEndpointLocked(endpoint, isRead: null, getCurrentSetting);
+                if (!setPolicy(handle, endpoint.PipeId, NativeConstants.PIPE_TRANSFER_TIMEOUT,
                     sizeof(uint), &milliseconds))
                     throw new UsbException("WinUsb_SetPipePolicy", Marshal.GetLastPInvokeError(), endpoint.PipeId);
             }
         }
 
         // 管道策略对两个方向都适用，此时 isRead 为 null。
-        private void ValidatePipeEndpointLocked(UsbEndpoint endpoint, bool? isRead,
+        private nint ValidatePipeEndpointLocked(UsbEndpoint endpoint, bool? isRead,
             GetCurrentSetting getCurrentSetting)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
@@ -387,19 +432,21 @@ namespace UsbSharp
             if (isRead is bool read && endpoint.IsIn != read)
                 throw new ArgumentException(read ? "读取需要 IN 端点。" : "写入需要 OUT 端点。", nameof(endpoint));
 
-            if (!getCurrentSetting(_interfaceHandle, out byte currentSetting))
+            nint handle = GetInterfaceHandleLocked(endpoint.AssociatedInterfaceIndex);
+            if (!getCurrentSetting(handle, out byte currentSetting))
                 throw new UsbException("WinUsb_GetCurrentAlternateSetting", Marshal.GetLastPInvokeError(), endpoint.PipeId);
             // QueryEndpoints 使用枚举索引；这里比较描述符里的设置值，而不是枚举索引。
             if (endpoint.AlternateSetting != currentSetting)
                 throw new InvalidOperationException($"端点属于设置 {endpoint.AlternateSetting}，当前激活的是 {currentSetting}。");
+            return handle;
         }
 
-        private unsafe int TransferPipeLocked(byte pipeId, byte* buffer, int length,
+        private static unsafe int TransferPipeLocked(nint handle, byte pipeId, byte* buffer, int length,
             string operation, PipeTransferNative transfer)
         {
             uint count = 0;
             // 同步路径必须提供 LengthTransferred，OVERLAPPED 为 null。
-            if (!transfer(_interfaceHandle, pipeId, buffer, (uint)length, &count, null))
+            if (!transfer(handle, pipeId, buffer, (uint)length, &count, null))
                 throw new UsbException(operation, Marshal.GetLastPInvokeError(), pipeId);
             if (count > (uint)length)
                 throw new InvalidDataException("WinUSB 返回的管道传输长度超过缓冲区。");
@@ -407,7 +454,7 @@ namespace UsbSharp
         }
 
         /// <summary>从本会话当前设置的 Bulk/Interrupt IN 端点异步读取。</summary>
-        /// <param name="endpoint">由本会话 QueryEndpoints 返回的端点。</param>
+        /// <param name="endpoint">由本会话的初始接口或关联接口查询到的端点。</param>
         /// <param name="buffer">接收区。空缓冲区通过端点校验后返回 0。</param>
         /// <returns>完成时的实际接收字节数，可能小于缓冲区长度。</returns>
         /// <remarks>在返回的 Task 结束前保留缓冲区的所有权，并保持该区域专用于本次传输。</remarks>
@@ -425,7 +472,7 @@ namespace UsbSharp
         }
 
         /// <summary>向本会话当前设置的 Bulk/Interrupt OUT 端点异步写入。</summary>
-        /// <param name="endpoint">由本会话 QueryEndpoints 返回的端点。</param>
+        /// <param name="endpoint">由本会话的初始接口或关联接口查询到的端点。</param>
         /// <param name="buffer">发送区。空缓冲区仍提交零长度写请求。</param>
         /// <returns>完成时的实际发送字节数，可能小于待发送长度。</returns>
         /// <remarks>在返回的 Task 结束前保留缓冲区的所有权和内容。调用方按协议处理短写。</remarks>
@@ -457,10 +504,10 @@ namespace UsbSharp
                 return Task.FromCanceled<int>(cancellationToken);
             if (cancellationToken.CanBeCanceled)
                 cancel ??= CancelRequest;
-            nint handle = 0;
+            nint pipeHandle;
             lock (_lifecycleSync)
             {
-                ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting);
+                pipeHandle = ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting);
                 if (isRead && buffer.IsEmpty)
                     return Task.FromResult(0);
             }
@@ -482,8 +529,7 @@ namespace UsbSharp
                         lock (_requestSync)
                             _activeRequests++;
                         admitted = true;
-                        handle = _interfaceHandle;
-                        submitted = transfer(handle, pipeId, data, length, null, overlapped);
+                        submitted = transfer(pipeHandle, pipeId, data, length, null, overlapped);
                         error = submitted ? 0 : Marshal.GetLastPInvokeError();
                     }
                     // 退出有竞争的锁可能覆盖线程上的错误码。把原值交回请求状态机。
@@ -491,7 +537,8 @@ namespace UsbSharp
                         Marshal.SetLastPInvokeError(error);
                     return submitted;
                 },
-                (NativeOverlapped* overlapped, out uint count) => query(handle, overlapped, out count),
+                // WinUsb_GetOverlappedResult 使用 WinUsb_Initialize 返回的初始接口，直到请求收尾都有效。
+                (NativeOverlapped* overlapped, out uint count) => query(_interfaceHandle, overlapped, out count),
                 pipeId, registerWait, cancellationToken, cancel);
             // 协调器在第一次异步等待前已尝试投递，因此可在此读取接纳结果。
             return admitted ? CompleteRequestAsync(request) : request;
@@ -583,14 +630,29 @@ namespace UsbSharp
                 nint interfaceHandle = Interlocked.Exchange(ref _interfaceHandle, 0);
                 try
                 {
-                    if (interfaceHandle != 0 && !_freeInterface!(interfaceHandle))
-                        System.Diagnostics.Trace.TraceWarning($"WinUsb_Free 失败，Win32={Marshal.GetLastPInvokeError()}。");
+                    if (_associated is not null)
+                    {
+                        foreach (var entry in _associated.Values)
+                        {
+                            try { FreeInterfaceHandle(entry.Handle); }
+                            catch (Exception exception) { failure ??= exception; }
+                        }
+                        _associated.Clear();
+                    }
+                    if (interfaceHandle != 0)
+                        FreeInterfaceHandle(interfaceHandle);
                 }
                 finally { _file?.Dispose(); }
             }
             catch (Exception exception) { failure ??= exception; }
             if (failure is null) completion.TrySetResult();
             else completion.TrySetException(failure);
+        }
+
+        private void FreeInterfaceHandle(nint handle)
+        {
+            if (!_freeInterface!(handle))
+                System.Diagnostics.Trace.TraceWarning($"WinUsb_Free 失败，Win32={Marshal.GetLastPInvokeError()}。");
         }
 
         ~UsbDevice()

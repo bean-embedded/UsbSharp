@@ -45,11 +45,24 @@ int actual = device.ControlTransfer(
 Console.WriteLine(Convert.ToHexString(status[..actual]));
 ```
 
-`requestType` 的 bit 7 决定方向：1 为 IN，系统向缓冲区写入；0 为 OUT，系统读取缓冲区发送。`wLength` 自动取缓冲区长度，最多 4096 字节；没有数据阶段时传 `Span<byte>.Empty`。返回值是实际传输长度，调用方无需使用 unsafe。当前会话绑定初始接口，接口请求的 wIndex 低字节由 WinUSB 按句柄设置，其他字段应按设备协议提供。
+`requestType` 的 bit 7 决定方向：1 为 IN，系统向缓冲区写入；0 为 OUT，系统读取缓冲区发送。`wLength` 自动取缓冲区长度，最多 4096 字节；没有数据阶段时传 `Span<byte>.Empty`。返回值是实际传输长度，调用方无需使用 unsafe。本方法使用初始接口句柄，接口请求的 wIndex 低字节由 WinUSB 按句柄设置，其他字段应按设备协议提供。
 
 调用同步阻塞，与同一会话的其他同步操作串行；关闭等待调用返回。控制传输的异步、取消和超时控制将在后续阶段增加。更多参数解释、OUT 示例和测试范围见 [开发进度](docs/开发进度.md#阶段-03-第三批同步控制传输)。
 
 参考：[WinUsb_ControlTransfer](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_controltransfer)、[WINUSB_SETUP_PACKET](https://learn.microsoft.com/en-us/windows/win32/api/winusb/ns-winusb-winusb_setup_packet)。
+
+## 关联接口
+
+对于同一 WinUSB 功能中的多个接口，可以按关联索引获取接口，再查询它的端点。`0` 表示第一个关联接口。`InterfaceNumber` 返回描述符里的 `bInterfaceNumber`。
+
+```csharp
+UsbInterface associated = device.GetAssociatedInterface(0);
+Console.WriteLine($"接口号 {associated.InterfaceNumber}");
+foreach (UsbEndpoint endpoint in associated.QueryEndpoints())
+    Console.WriteLine($"端点 0x{endpoint.PipeId:X2}，类型 {endpoint.TransferType}");
+```
+
+将查询到的 Bulk/Interrupt 端点传给 `device.ReadAsync`、`WriteAsync` 或同步读写方法即可。一个 `UsbDevice` 负责释放它获取的所有接口。重复获取同一索引会复用已有接口。[关联接口示例与句柄说明](docs/开发进度.md#阶段-06-第一批关联接口的获取与管道读写)
 
 ## 同步管道读写
 

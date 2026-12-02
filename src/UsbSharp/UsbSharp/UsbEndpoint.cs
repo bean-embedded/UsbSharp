@@ -17,10 +17,11 @@ namespace UsbSharp
     public sealed class UsbEndpoint
     {
         internal UsbEndpoint(object sessionToken, byte interfaceNumber, byte alternateSettingIndex,
-            byte alternateSetting, Interop.WinUsbPipeInformation information)
+            byte alternateSetting, Interop.WinUsbPipeInformation information, byte? associatedIndex)
         {
             SessionToken = sessionToken;
             InterfaceNumber = interfaceNumber;
+            AssociatedInterfaceIndex = associatedIndex;
             AlternateSettingIndex = alternateSettingIndex;
             AlternateSetting = alternateSetting;
             PipeId = information.PipeId;
@@ -39,7 +40,11 @@ namespace UsbSharp
         // 只保存会话标识；不引用 UsbDevice，避免元数据快照阻止设备终结和句柄释放。
         internal object SessionToken { get; }
 
+        /// <summary>描述符中的 bInterfaceNumber。</summary>
         public byte InterfaceNumber { get; }
+
+        /// <summary>关联接口的枚举索引。初始接口为 null。</summary>
+        public byte? AssociatedInterfaceIndex { get; }
 
         /// <summary>用于本次查询的设置索引，0 表示第一个设置。</summary>
         public byte AlternateSettingIndex { get; }
