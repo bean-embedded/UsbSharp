@@ -21,6 +21,10 @@ namespace UsbSharp
         internal unsafe delegate bool ControlTransferNative(nint handle, WinUsbSetupPacket setup,
             byte* buffer, uint length, uint* transferred, NativeOverlapped* overlapped);
         internal delegate bool GetCurrentSetting(nint handle, out byte settingNumber);
+        internal unsafe delegate bool SetPipePolicyNative(nint handle, byte pipeId, uint policy,
+            uint valueLength, void* value);
+        internal unsafe delegate bool GetPipePolicyNative(nint handle, byte pipeId, uint policy,
+            ref uint valueLength, void* value);
         internal unsafe delegate bool PipeTransferNative(nint handle, byte pipeId,
             byte* buffer, uint length, uint* transferred, NativeOverlapped* overlapped);
         internal unsafe delegate bool QueryOverlappedNative(nint handle,
@@ -322,7 +326,49 @@ namespace UsbSharp
             }
         }
 
-        private void ValidatePipeEndpointLocked(UsbEndpoint endpoint, bool isRead,
+        /// <summary>读取指定 Bulk/Interrupt 管道的驱动传输超时，单位为毫秒。</summary>
+        /// <returns>当前的 PIPE_TRANSFER_TIMEOUT 值。0 表示该管道禁用驱动传输超时。</returns>
+        public unsafe uint GetPipeTimeoutMilliseconds(UsbEndpoint endpoint)
+            => GetPipeTimeoutCore(endpoint, WinUsbNative.WinUsb_GetCurrentAlternateSetting, WinUsbNative.WinUsb_GetPipePolicy);
+
+        internal unsafe uint GetPipeTimeoutCore(UsbEndpoint endpoint, GetCurrentSetting getCurrentSetting,
+            GetPipePolicyNative getPolicy)
+        {
+            lock (_lifecycleSync)
+            {
+                ValidatePipeEndpointLocked(endpoint, isRead: null, getCurrentSetting);
+                uint milliseconds = 0;
+                uint length = sizeof(uint);
+                if (!getPolicy(_interfaceHandle, endpoint.PipeId, NativeConstants.PIPE_TRANSFER_TIMEOUT,
+                    ref length, &milliseconds))
+                    throw new UsbException("WinUsb_GetPipePolicy", Marshal.GetLastPInvokeError(), endpoint.PipeId);
+                if (length != sizeof(uint))
+                    throw new InvalidDataException($"WinUSB 返回的管道超时值长度为 {length} 字节，预期为 4 字节。");
+                return milliseconds;
+            }
+        }
+
+        /// <summary>设置指定 Bulk/Interrupt 管道的驱动传输超时，单位为毫秒。</summary>
+        /// <param name="endpoint">本会话当前设置中的 IN 或 OUT 端点。</param>
+        /// <param name="milliseconds">0 表示禁用驱动传输超时。</param>
+        /// <remarks>建议在提交该管道的读写前设置。请求在 WinUSB 队列中的等待时间不计入超时。</remarks>
+        public unsafe void SetPipeTimeoutMilliseconds(UsbEndpoint endpoint, uint milliseconds)
+            => SetPipeTimeoutCore(endpoint, milliseconds, WinUsbNative.WinUsb_GetCurrentAlternateSetting, WinUsbNative.WinUsb_SetPipePolicy);
+
+        internal unsafe void SetPipeTimeoutCore(UsbEndpoint endpoint, uint milliseconds,
+            GetCurrentSetting getCurrentSetting, SetPipePolicyNative setPolicy)
+        {
+            lock (_lifecycleSync)
+            {
+                ValidatePipeEndpointLocked(endpoint, isRead: null, getCurrentSetting);
+                if (!setPolicy(_interfaceHandle, endpoint.PipeId, NativeConstants.PIPE_TRANSFER_TIMEOUT,
+                    sizeof(uint), &milliseconds))
+                    throw new UsbException("WinUsb_SetPipePolicy", Marshal.GetLastPInvokeError(), endpoint.PipeId);
+            }
+        }
+
+        // 管道策略对两个方向都适用，此时 isRead 为 null。
+        private void ValidatePipeEndpointLocked(UsbEndpoint endpoint, bool? isRead,
             GetCurrentSetting getCurrentSetting)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
@@ -331,11 +377,11 @@ namespace UsbSharp
             if (!ReferenceEquals(endpoint.SessionToken, _lifecycleSync))
                 throw new ArgumentException("端点必须来自当前打开会话。", nameof(endpoint));
             if (endpoint.TransferType is not (UsbTransferType.Bulk or UsbTransferType.Interrupt))
-                throw new NotSupportedException("管道读写仅支持 Bulk 和 Interrupt 端点。");
+                throw new NotSupportedException("此管道操作仅支持 Bulk 和 Interrupt 端点。");
             if (endpoint.Number == 0 || (endpoint.PipeId & 0x70) != 0)
                 throw new ArgumentException("非零管道的端点地址无效。", nameof(endpoint));
-            if (endpoint.IsIn != isRead)
-                throw new ArgumentException(isRead ? "读取需要 IN 端点。" : "写入需要 OUT 端点。", nameof(endpoint));
+            if (isRead is bool read && endpoint.IsIn != read)
+                throw new ArgumentException(read ? "读取需要 IN 端点。" : "写入需要 OUT 端点。", nameof(endpoint));
 
             if (!getCurrentSetting(_interfaceHandle, out byte currentSetting))
                 throw new UsbException("WinUsb_GetCurrentAlternateSetting", Marshal.GetLastPInvokeError(), endpoint.PipeId);

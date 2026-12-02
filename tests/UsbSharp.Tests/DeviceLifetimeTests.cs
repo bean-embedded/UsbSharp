@@ -11,6 +11,8 @@ internal static unsafe class DeviceLifetimeTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("Timeout: 定向取消与驱动超时竞争时保留传输错误 121", () => CancelOutcome(0, 121)),
+        ("System: 命名管道等待超时后原请求继续使用缓冲区并收到数据", SystemWaitTimeout),
         ("Cancel: 公开读写接受已取消令牌且不固定缓冲区", PreCanceled),
         ("Cancel: 在 Pin 内取消后不投递", CancelDuringPin),
         ("Cancel: 在投递中取消后仅定向取消一次并等待 995", CancelDuringSubmit),
@@ -576,6 +578,19 @@ internal static unsafe class DeviceLifetimeTests
         request.Task = null;
         return retained;
     }
+
+    private static void SystemWaitTimeout() => WithSystemPipe((fake, server) =>
+    {
+        Request request = fake.Start();
+        Task<int> transfer = request.Task!;
+        Check.True(!transfer.IsCompleted);
+        Check.Throws<TimeoutException>(() => transfer.WaitAsync(TimeSpan.Zero).GetAwaiter().GetResult());
+        Check.True(!transfer.IsCompleted && request.Memory.IsPinned);
+        server.WriteByte(0x5A);
+        Check.Equal(1, request.Result());
+        Check.Equal((byte)0x5A, request.Memory.GetSpan()[0]);
+        Check.Equal(1, request.Memory.UnpinCalls);
+    });
 
     private static void SystemShutdown() => WithSystemPipe((fake, _) =>
     {
