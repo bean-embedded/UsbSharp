@@ -483,12 +483,18 @@ internal static unsafe class AssociatedInterfaceTests
             bool Transfer(nint handle, byte pipe, byte* data, uint length, uint* count, NativeOverlapped* ov)
             {
                 Check.Equal(expected, handle);
-                Check.True(ov == null);
-                *count = length;
+                Check.True(ov != null && count == null);
+                ov->InternalHigh = (nint)length;
                 return true;
             }
-            Check.Equal(1, session.Device.ReadCore(endpoints[0], new byte[1], Current, Transfer));
-            Check.Equal(2, session.Device.WriteCore(endpoints[1], new byte[2], Current, Transfer));
+            bool Result(nint handle, NativeOverlapped* ov, out uint count)
+            {
+                Check.Equal((nint)Session.Initial, handle);
+                count = (uint)ov->InternalHigh;
+                return true;
+            }
+            Check.Equal(1, session.Device.ReadCore(endpoints[0], new byte[1], Current, Transfer, Result));
+            Check.Equal(2, session.Device.WriteCore(endpoints[1], new byte[2], Current, Transfer, Result));
             session.Device.SetPipeTimeoutCore(endpoints[1], 42, Current, (handle, pipe, policy, length, data) =>
             {
                 Check.Equal(expected, handle);

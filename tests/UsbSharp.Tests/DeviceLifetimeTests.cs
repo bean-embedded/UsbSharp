@@ -19,6 +19,8 @@ internal static unsafe class DeviceLifetimeTests
         ("Concurrency: 同一管道的超时设置可在两次请求投递之间执行", PolicyBetweenSubmissions),
         ("Concurrency: 配置 OUT 超时期间 IN 请求可报告失败", CompletionDuringPolicy),
         ("Concurrency: 设备取消尚未返回时请求可完成且文件仍打开", CompletionDuringClose),
+        ("System: 同步 IN 等待期间异步 OUT 命令可提交并收到应答", () => SystemSyncRead(false)),
+        ("System: 关闭取消在途同步 IN 并等待其收尾", () => SystemSyncRead(true)),
         ("System: 同步 OUT 调用等待期间已投递的真实读取可返回", SystemCompletionDuringWrite),
         ("Timeout: 定向取消与驱动超时竞争时保留传输错误 121", () => CancelOutcome(0, 121)),
         ("System: 命名管道等待超时后原请求继续使用缓冲区并收到数据", SystemWaitTimeout),
@@ -460,6 +462,70 @@ internal static unsafe class DeviceLifetimeTests
         Check.Equal(1, fake.FreeCalls);
     }
 
+    private static void SystemSyncRead(bool closeDuringRead) => WithSystemPipe((fake, server) =>
+    {
+        using var waiting = new ManualResetEventSlim();
+        using var cancelled = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        byte[] reply = new byte[8];
+        Task<int> read = Task.Run(() => fake.Device.ReadCore(fake.Input, reply, fake.GetCurrent,
+            (h, id, data, length, count, ov) => PipeIo.ReadFile(fake.File, data, length, count, ov), WaitForRead));
+        Task? close = null;
+        try
+        {
+            Check.True(waiting.Wait(TimeSpan.FromSeconds(5)), "同步读取未进入完成等待。");
+            if (closeDuringRead)
+            {
+                close = Task.Run(() => fake.Device.DisposeAsync().AsTask());
+                Check.True(cancelled.Wait(TimeSpan.FromSeconds(5)), "关闭未中止挂起读取。");
+                Check.True(fake.Device.IsDisposed && !close.IsCompleted);
+                fake.CheckLive();
+                Check.Throws<ObjectDisposedException>(() => fake.Device.Write(fake.Output, [1]));
+                release.Set();
+                var error = Check.Throws<UsbException>(() => Finish(read));
+                Check.Equal(995, error.NativeErrorCode);
+                Check.Equal((byte?)0x81, error.PipeId);
+                Finish(close);
+                Check.True(fake.File.IsClosed);
+                return;
+            }
+
+            Task<int> write = Task.Run(() => fake.Device.TransferAsyncCore(fake.Output, new byte[] { 0x42 },
+                false, fake.GetCurrent, (h, id, data, length, count, ov) => PipeIo.WriteFile(fake.File, data, length, count, ov),
+                (nint h, NativeOverlapped* ov, out uint count) => PipeIo.GetOverlappedResult(fake.File, ov, out count, false)));
+            byte[] command = new byte[1];
+            Check.Equal(1, server.ReadAsync(command.AsMemory()).AsTask().WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult());
+            Finish(write);
+            Check.Equal(1, write.Result);
+            Check.Equal((byte)0x42, command[0]);
+            server.WriteByte(0xa5);
+            Finish(read);
+            Check.Equal(1, read.Result);
+            Check.Equal((byte)0xa5, reply[0]);
+        }
+        finally
+        {
+            release.Set();
+            server.Dispose(); // 即使断言失败也让系统结束读取，并在信号释放前等工作线程退出。
+            try { Finish(read); } catch (UsbException) { }
+            if (close is not null) Finish(close);
+        }
+
+        bool WaitForRead(nint handle, NativeOverlapped* ov, out uint count)
+        {
+            waiting.Set();
+            bool ok = PipeIo.GetOverlappedResult(fake.File, ov, out count, true);
+            int error = ok ? 0 : Marshal.GetLastPInvokeError();
+            if (closeDuringRead && error == 995)
+            {
+                cancelled.Set();
+                Check.True(release.Wait(TimeSpan.FromSeconds(5)));
+            }
+            Marshal.SetLastPInvokeError(error);
+            return ok;
+        }
+    });
+
     private static void SystemCompletionDuringWrite() => WithSystemPipe((fake, server) =>
     {
         Request input = fake.Start();
@@ -467,7 +533,8 @@ internal static unsafe class DeviceLifetimeTests
         bool completed = CompletesDuringCall(input.Task, () => server.WriteByte(0xA5), block =>
         {
             int sent = fake.Device.WriteCore(fake.Output, new byte[1], fake.GetCurrent,
-                (handle, pipe, data, length, count, overlapped) => { block(); *count = length; return true; });
+                (handle, pipe, data, length, count, overlapped) => { block(); return true; },
+                (nint handle, NativeOverlapped* ov, out uint count) => { count = 1; return true; });
             Check.Equal(1, sent);
         });
         Check.Equal(1, input.Result());
@@ -1070,6 +1137,11 @@ internal static unsafe class DeviceLifetimeTests
 
     private static class PipeIo
     {
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool WriteFile(SafeFileHandle handle, byte* buffer, uint length,
+            uint* count, NativeOverlapped* overlapped);
+
         [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool ReadFile(SafeFileHandle handle, byte* buffer, uint length,

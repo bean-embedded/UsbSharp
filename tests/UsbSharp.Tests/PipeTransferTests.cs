@@ -22,6 +22,7 @@ internal static unsafe class PipeTransferTests
         ("Pipes: Bulk/Interrupt OUT 接受只读发送区", Send),
         ("Pipes: 读写只访问切片范围", Slices),
         ("Pipes: 支持超过 4096 且不按包长取整的缓冲区", LargeBuffer),
+        ("Pipes: 同步并发请求独占事件，复用前清除完成信号", SyncEventReuse),
         ("Pipes: 空读取校验端点后不提交读请求", EmptyRead),
         ("Pipes: 空写入仍提交原生零长度请求", EmptyWrite),
         ("Pipes: 成功零字节读取忽略残留错误码", ZeroRead),
@@ -345,6 +346,47 @@ internal static unsafe class PipeTransferTests
         Check.Equal(2, fake.TransferCalls);
     }
 
+    private static void SyncEventReuse()
+    {
+        using var fake = new FakeTransfer();
+        using var waiting = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        nint first = 0, second = 0;
+        nint Run(bool hold)
+        {
+            nint observed = 0;
+            fake.Device.ReadCore(fake.Input, new byte[1], fake.GetCurrent, (h, id, data, length, count, ov) =>
+            {
+                observed = ov->EventHandle & ~(nint)1;
+                using var borrowed = new EventWaitHandle(false, EventResetMode.ManualReset);
+                borrowed.SafeWaitHandle = new SafeWaitHandle(observed, ownsHandle: false);
+                Check.True(!borrowed.WaitOne(0), "提交时保留了上笔完成信号。");
+                borrowed.Set();
+                return true;
+            }, (nint handle, NativeOverlapped* ov, out uint count) =>
+            {
+                if (hold)
+                {
+                    first = observed;
+                    waiting.Set();
+                    Check.True(release.Wait(TimeSpan.FromSeconds(5)));
+                }
+                count = 0;
+                return true;
+            });
+            return observed;
+        }
+        Task pending = Task.Run(() => Run(true));
+        try
+        {
+            Check.True(waiting.Wait(TimeSpan.FromSeconds(5)));
+            second = Run(false);
+            Check.True(first != second);
+            Check.Equal(second, Run(false));
+        }
+        finally { release.Set(); pending.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult(); }
+    }
+
     private static void EmptyRead()
     {
         using var fake = new FakeTransfer();
@@ -469,7 +511,7 @@ internal static unsafe class PipeTransferTests
 
     private static void NativeFailure()
     {
-        foreach (int code in new[] { 5, 995, 997, 121 })
+        foreach (int code in new[] { 5, 995, 121 })
         {
             using var fake = new FakeTransfer { Error = code, ReportedCount = uint.MaxValue };
             var readError = Check.Throws<UsbException>(() => fake.Read(new byte[16]));
@@ -596,7 +638,7 @@ internal static unsafe class PipeTransferTests
         {
             Device = UsbDevice.OpenCore("pipe-test", _ => File,
                 (SafeFileHandle file, out nint handle) => { handle = 456; return true; },
-                _ => { Interlocked.Increment(ref FreeCalls); return true; }, getReadPolicy: getReadPolicy ?? Check.RawIoDisabled);
+                _ => { Interlocked.Increment(ref FreeCalls); return true; }, cancelIo: _ => true, getReadPolicy: getReadPolicy ?? Check.RawIoDisabled);
             var endpoints = Device.QueryEndpointsCore(2,
                 (nint handle, byte index, out UsbInterfaceDescriptor descriptor) =>
                 {
@@ -619,9 +661,9 @@ internal static unsafe class PipeTransferTests
         internal int Read(Span<byte> buffer) => ReadFrom(Input, buffer);
         internal int Write(ReadOnlySpan<byte> buffer) => WriteTo(Output, buffer);
         internal int ReadFrom(UsbEndpoint endpoint, Span<byte> buffer) =>
-            Device.ReadCore(endpoint, buffer, GetCurrent, TransferNative);
+            Device.ReadCore(endpoint, buffer, GetCurrent, TransferNative, GetResult);
         internal int WriteTo(UsbEndpoint endpoint, ReadOnlySpan<byte> buffer) =>
-            Device.WriteCore(endpoint, buffer, GetCurrent, TransferNative);
+            Device.WriteCore(endpoint, buffer, GetCurrent, TransferNative, GetResult);
 
         internal bool GetCurrent(nint handle, out byte setting)
         {
@@ -638,7 +680,7 @@ internal static unsafe class PipeTransferTests
             uint* transferred, NativeOverlapped* overlapped)
         {
             Check.Equal((nint)456, handle);
-            Check.True(!File.IsClosed && buffer != null && transferred != null && overlapped == null);
+            Check.True(!File.IsClosed && buffer != null && transferred == null && overlapped != null && overlapped->EventHandle != 0);
             Check.True(pipeId == Input.PipeId || pipeId == Output.PipeId);
             TransferCalls++;
             BufferLength = length;
@@ -649,9 +691,15 @@ internal static unsafe class PipeTransferTests
                 if ((pipeId & 0x80) != 0) Data.AsSpan().CopyTo(span);
                 else Check.True(span.SequenceEqual(Data));
             }
-            *transferred = ReportedCount ?? (uint)Data.Length;
             Marshal.SetLastPInvokeError(Error ?? 5);
             return Error is null;
+        }
+
+        private bool GetResult(nint handle, NativeOverlapped* overlapped, out uint count)
+        {
+            Check.Equal((nint)456, handle);
+            count = ReportedCount ?? (uint)Data.Length;
+            return true;
         }
 
         public void Dispose() => Device.Dispose();
