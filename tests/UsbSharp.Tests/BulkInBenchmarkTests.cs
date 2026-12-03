@@ -2,7 +2,6 @@ using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using UsbSharp;
 using UsbSharp.Benchmarks;
-using UsbSharp.Discovery;
 using UsbSharp.Samples;
 
 internal static class BulkInBenchmarkTests
@@ -75,9 +74,7 @@ internal static class BulkInBenchmarkTests
     // 显式板卡用例，只发一次 GET_VERSION。在同一会话中给基准提供可以核对的真实短包。
     internal static async Task CheckBoardAsync(bool stream)
     {
-        var paths = UsbDeviceEnumerator.Enumerate(new Guid("1d4b2365-4749-48ea-b38a-7c6fdddd7e26"));
-        if (paths.Count != 1) throw new IOException("本用例需要一台 USB2CANFD-S。");
-        await using var device = UsbDevice.Open(paths[0].DevicePath);
+        await using var device = UsbDevice.Open(Usb2CanFdBoard.FindSingle().DevicePath);
         byte[] descriptor = new byte[18];
         if (device.ReadDescriptor(1, 0, 0, descriptor) != 18 ||
             BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(8)) != 0x34B7 ||

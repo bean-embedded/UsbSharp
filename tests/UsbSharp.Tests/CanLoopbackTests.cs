@@ -15,6 +15,7 @@ internal static class CanLoopbackTests
         ("长稳：恢复完成才结束本轮，丢帧时保留已完成记录", SoakReportIntegrity),
         ("长稳：取消后等待清理，报告可在运行中读取", SoakCancellation),
         ("Loopback: 实机 0x83 长度冲突时保留证据，不应用尾部额度或推进序号", InvalidStatusLength),
+        ("Loopback: AUS 2.0.2 额度超限时保留报文和原额度", ExcessCredit),
         ("Loopback: 仅应用当前会话增量，支持跳号与序列回绕", CreditSequence),
     ];
 
@@ -189,6 +190,26 @@ internal static class CanLoopbackTests
             Check.Equal(96, credits.Available);
             Check.Throws<InvalidDataException>(() => credits.Accept([0x44]));
         }
+    }
+
+    private static void ExcessCredit()
+    {
+        const string captured = "444302011600AA67AD1C2B4892010100040008000000";
+        byte[] packet = Convert.FromHexString(captured);
+        // 构造与故障时相同的会话、下一序号及 89/96 可用额度。
+        var sync = Convert.FromHexString("AA67AD1C0C48920101006000000000006000");
+        var credits = CanCredits.FromReply(sync, 0x1CAD67AA);
+        credits.Reserve(7);
+        var error = Check.Throws<InvalidDataException>(() => credits.Accept(packet));
+        Check.True(error.Message.Contains(captured));
+        Check.True(error.Message.Contains("可用 89，回补 8，容量 96"));
+        Check.Equal(89, credits.Available);
+
+        // 同一序号、回补 7 的合法对照包应当只应用一次。
+        BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(18), 7);
+        credits.Accept(packet);
+        credits.Accept(packet);
+        Check.Equal(96, credits.Available);
     }
 
     private static void CreditSequence()
