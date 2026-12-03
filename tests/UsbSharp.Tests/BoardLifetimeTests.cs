@@ -48,20 +48,14 @@ internal static class BoardLifetimeTests
             for (round = 1; round <= CloseRounds; round++)
             {
                 await Task.Delay(reopenDelayMs);
-                await CloseWithPendingReadsAsync(path);
+                await CloseWithPendingReadsAsync(UsbDevice.Open(path));
             }
             Console.WriteLine($"PASS {CloseRounds} 次关闭，每次排空 {Depth} 笔在途读取。");
 
             phase = "复核版本";
             round = 1;
             await Task.Delay(reopenDelayMs);
-            var reopened = UsbDevice.Open(path);
-            try
-            {
-                var pipes = BulkInBenchmarkTests.GetBoardPipes(reopened);
-                Check.Equal(firmware, await ReadVersionAsync(reopened, pipes.Input, pipes.Output));
-            }
-            finally { await reopened.DisposeAsync().AsTask().WaitAsync(Deadline); }
+            Check.Equal(firmware, await ReadBoardVersionAsync(path));
             Console.WriteLine($"PASS 重开后 GET_VERSION 一致。总用时 {timer.Elapsed.TotalSeconds:F2} 秒。");
         }
         catch (Exception error)
@@ -70,9 +64,21 @@ internal static class BoardLifetimeTests
         }
     }
 
-    private static async Task CloseWithPendingReadsAsync(string path)
+    internal static async Task<string> ReadBoardVersionAsync(string path)
     {
         var device = UsbDevice.Open(path);
+        try
+        {
+            var pipes = BulkInBenchmarkTests.GetBoardPipes(device);
+            return await ReadVersionAsync(device, pipes.Input, pipes.Output);
+        }
+        finally { await device.DisposeAsync().AsTask().WaitAsync(Deadline); }
+    }
+
+    // 接管已打开的会话。先记录关闭返回时刻，再逐笔核对读取终态。
+    internal static async Task<long> CloseWithPendingReadsAsync(UsbDevice device)
+    {
+        long closed;
         var buffers = new TrackedBuffer[Depth];
         var reads = new Task<int>[Depth];
         try
@@ -86,7 +92,11 @@ internal static class BoardLifetimeTests
             for (int i = 0; i < Depth; i++)
                 Check.True(!reads[i].IsCompleted && buffers[i].IsPinned, $"关闭前槽 {i} 应在途且缓冲区已固定。");
         }
-        finally { await device.DisposeAsync().AsTask().WaitAsync(Deadline); }
+        finally
+        {
+            await device.DisposeAsync().AsTask().WaitAsync(Deadline);
+            closed = Stopwatch.GetTimestamp();
+        }
 
         for (int i = 0; i < Depth; i++)
         {
@@ -98,6 +108,7 @@ internal static class BoardLifetimeTests
             }
             catch (UsbException error) when (error.NativeErrorCode == NativeConstants.ERROR_OPERATION_ABORTED && error.PipeId == 0x82) { }
         }
+        return closed;
     }
 
     private static async Task<string> ReadVersionAsync(UsbDevice device, UsbEndpoint input, UsbEndpoint output)

@@ -118,7 +118,7 @@ namespace UsbSharp
             }
         }
 
-        private static SafeFileHandle CreateDeviceFile(string devicePath)
+        internal static SafeFileHandle CreateDeviceFile(string devicePath)
         {
             return Kernel32Native.CreateFile(devicePath,
                 NativeConstants.GENERIC_READ | NativeConstants.GENERIC_WRITE,
