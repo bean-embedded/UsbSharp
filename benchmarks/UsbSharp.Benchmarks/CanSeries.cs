@@ -10,6 +10,7 @@ internal sealed record CanRun(string Backend, bool RawIo, int Seconds, int Windo
     int RxLatencySamples, double? RxMeanMilliseconds, double? RxP50Milliseconds, double? RxP95Milliseconds,
     double? RxP99Milliseconds, double ProcessCpuMilliseconds, long ProcessAllocatedBytes, double DrainMilliseconds)
 {
+    public int WindowTransfers { get; init; }
     public int Missing => TxConfirmed - RxVerified;
     public double FramesPerSecond => WindowFrames / ElapsedSeconds;
     public double UsbInMiBps => UsbInBytes / (ElapsedSeconds * 1048576);
@@ -84,7 +85,7 @@ internal sealed record CanSeries(int Schema, DateTimeOffset CapturedUtc, string 
 
     internal void Validate()
     {
-        if (Schema != 1 || CapturedUtc == default || string.IsNullOrWhiteSpace(LibraryVersion) || Host.PowerScheme == Guid.Empty ||
+        if (Schema is not (1 or 2) || CapturedUtc == default || string.IsNullOrWhiteSpace(LibraryVersion) || Host.PowerScheme == Guid.Empty ||
             new[] { Host.UsbLocation, Host.Cpu, Host.Architecture, Host.Framework, Host.OS, Host.Build }.Any(string.IsNullOrWhiteSpace))
             throw new InvalidDataException("报告版本或测试环境信息无效。");
         if (Runs.Length != Measurements) throw new InvalidDataException($"需要 {Measurements} 轮正式测量，实际 {Runs.Length} 轮。");
@@ -122,6 +123,7 @@ internal sealed record CanSeries(int Schema, DateTimeOffset CapturedUtc, string 
     {
         baseline.Validate();
         current.Validate();
+        if (baseline.Schema != current.Schema) throw new InvalidDataException("延迟采样口径不同，请重新采集基线。");
         if (baseline.Host != current.Host) throw new InvalidDataException($"测试环境不同。基线 {baseline.Host}；本次 {current.Host}。");
         if (!baseline.Warmup.SameLoad(current.Warmup)) throw new InvalidDataException("固件或负载配置不同，请核对两份报告的 Warmup 字段。");
         double oldFps = baseline.Range(r => r.FramesPerSecond).Median;

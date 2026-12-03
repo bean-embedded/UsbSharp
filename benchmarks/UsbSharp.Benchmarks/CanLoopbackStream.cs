@@ -91,7 +91,7 @@ internal static class CanLoopbackStream
         double cpuMilliseconds = 0, elapsedSeconds = 0;
         var latency = new List<long>(4096);
         using var process = Process.GetCurrentProcess();
-        int framesInWindow = 0, txInWindow = 0;
+        int framesInWindow = 0, txInWindow = 0, windowTransfers = 0;
         bool stopping = false;
         CanCredits.Stats before = default;
         try
@@ -128,6 +128,8 @@ internal static class CanLoopbackStream
             long allocationBaseline = GC.GetTotalAllocatedBytes(precise: true);
             var cpuBaseline = process.TotalProcessorTime;
             BenchmarkEvents.Log.WindowStart();
+            long windowStart = Stopwatch.GetTimestamp();
+            long windowEnd = windowStart + seconds * Stopwatch.Frequency;
             var clock = Stopwatch.StartNew();
             using var timer = CancellationTokenSource.CreateLinkedTokenSource(token);
             Task alarm = Task.Delay(TimeSpan.FromSeconds(seconds), timer.Token);
@@ -153,20 +155,24 @@ internal static class CanLoopbackStream
                 if (read.IsCompleted)
                 {
                     int n = await read;
-                    if (!stopping && n > 0 && latency.Count < latency.Capacity)
-                        latency.Add(Stopwatch.GetTimestamp() - rxStarted);
+                    long observed = Stopwatch.GetTimestamp();
+                    if (observed < windowEnd) windowTransfers++;
+                    if (rxStarted >= windowStart && observed < windowEnd && n > 0 && latency.Count < latency.Capacity)
+                        latency.Add(observed - rxStarted);
                     receiver.Accept(inBuffer.AsSpan(0, n), issued);
                     read = SubmitRead();
                 }
                 if (update.IsCompleted)
                 {
                     int n = await update;
+                    if (Stopwatch.GetTimestamp() < windowEnd) windowTransfers++;
                     if (n > 0) credit.Accept(statusBuffer.AsSpan(0, n));
                     update = bulk(0x83, statusBuffer, stop.Token);
                 }
                 if (write?.IsCompleted == true)
                 {
                     if (await write != batch * TxSize) throw new IOException("0x01 短写，本批发送状态不确定。");
+                    if (Stopwatch.GetTimestamp() < windowEnd) windowTransfers++;
                     confirmed += batch;
                     write = null;
                 }
@@ -206,7 +212,7 @@ internal static class CanLoopbackStream
             credit.Counters.Since(before), confirmed, receiver.Frames, receiver.Duplicates, receiver.Echoes, receiver.TailLength,
             framesInWindow, elapsedSeconds, inWindow, (long)txInWindow * TxSize, latency.Count,
             latency.Count == 0 ? null : latency.Average() * 1000.0 / Stopwatch.Frequency,
-            Percentile(.5), Percentile(.95), Percentile(.99), cpuMilliseconds, allocated, drainMilliseconds);
+            Percentile(.5), Percentile(.95), Percentile(.99), cpuMilliseconds, allocated, drainMilliseconds) { WindowTransfers = windowTransfers };
         Console.WriteLine(JsonSerializer.Serialize(result));
         result.CheckIntegrity();
 #if USBSHARP_CPU_PROFILE

@@ -23,8 +23,7 @@ internal sealed class NativeLibUsb : IDisposable
         Check(libusb_init(out _context), "libusb_init");
         try
         {
-            _device = libusb_open_device_with_vid_pid(_context, 0x34B7, 0x6877);
-            if (_device == 0) throw new IOException("libusb 无法打开 USB2CANFD-S (34B7:6877)。");
+            _device = OpenSingleBoard(_context);
             for (int i = 0; i < 3; i++) Check(libusb_claim_interface(_device, i), $"libusb_claim_interface({i})");
             Check(libusb_endpoint_set_raw_io(_device, 0x81, rawIo ? 1 : 0), "libusb_endpoint_set_raw_io(0x81)");
             _events = new Thread(Pump) { IsBackground = true, Name = "libusb events" };
@@ -37,6 +36,29 @@ internal sealed class NativeLibUsb : IDisposable
             libusb_exit(_context);
             throw;
         }
+    }
+
+    private static unsafe nint OpenSingleBoard(nint context)
+    {
+        nint count = libusb_get_device_list(context, out nint list);
+        if (count < 0) throw new IOException($"libusb_get_device_list 失败，libusb={count}。");
+        try
+        {
+            nint match = 0;
+            byte* descriptor = stackalloc byte[18]; // libusb_device_descriptor，VID/PID 位于偏移 8 和 10。
+            for (nint i = 0; i < count; i++)
+            {
+                nint device = ((nint*)list)[i];
+                Check(libusb_get_device_descriptor(device, descriptor), "libusb_get_device_descriptor");
+                if (*(ushort*)(descriptor + 8) != 0x34b7 || *(ushort*)(descriptor + 10) != 0x6877) continue;
+                if (match != 0) throw new IOException("libusb 找到多台 USB2CANFD-S，请只连接一台测试板。");
+                match = device;
+            }
+            if (match == 0) throw new IOException("libusb 未找到 USB2CANFD-S。");
+            Check(libusb_open(match, out nint handle), "libusb_open");
+            return handle;
+        }
+        finally { libusb_free_device_list(list, 1); }
     }
 
     internal string Version { get; }
@@ -171,7 +193,10 @@ internal sealed class NativeLibUsb : IDisposable
     [DllImport(Library, ExactSpelling = true)] private static extern int libusb_init(out nint ctx);
     [DllImport(Library, ExactSpelling = true)] private static extern void libusb_exit(nint ctx);
     [DllImport(Library, ExactSpelling = true)] private static extern nint libusb_get_version();
-    [DllImport(Library, ExactSpelling = true)] private static extern nint libusb_open_device_with_vid_pid(nint ctx, ushort vid, ushort pid);
+    [DllImport(Library, ExactSpelling = true)] private static extern nint libusb_get_device_list(nint ctx, out nint list);
+    [DllImport(Library, ExactSpelling = true)] private static extern void libusb_free_device_list(nint list, int unref);
+    [DllImport(Library, ExactSpelling = true)] private static extern unsafe int libusb_get_device_descriptor(nint device, byte* descriptor);
+    [DllImport(Library, ExactSpelling = true)] private static extern int libusb_open(nint device, out nint handle);
     [DllImport(Library, ExactSpelling = true)] private static extern int libusb_claim_interface(nint dev, int number);
     [DllImport(Library, ExactSpelling = true)] private static extern void libusb_close(nint dev);
     [DllImport(Library, ExactSpelling = true)] private static extern int libusb_endpoint_set_raw_io(nint dev, byte endpoint, int enable);
