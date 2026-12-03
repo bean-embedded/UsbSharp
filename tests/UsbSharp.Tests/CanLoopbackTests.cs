@@ -44,6 +44,7 @@ internal static class CanLoopbackTests
     {
         var baseline = Series();
         void Reject(CanSeries other) => Check.Throws<InvalidDataException>(() => CanSeries.Compare(baseline, other));
+        Reject(baseline with { Schema = 2 });
         Reject(baseline with { Host = baseline.Host with { UsbLocation = "USB(3)" } });
         Reject(baseline with { Host = baseline.Host with { PowerScheme = Guid.NewGuid() } });
         var load = baseline.Warmup.Workload with { Firmware = "test2" };
