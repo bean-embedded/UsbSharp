@@ -12,6 +12,7 @@ internal static class CanLoopbackTests
             Check.Throws<IOException>(() => NativeLibUsb.SelectSingleBoard([1, 2], _ => false));
             Check.Equal((nint)2, NativeLibUsb.SelectSingleBoard([1, 2], d => d == 2));
         }),
+        ("Loopback: 坏状态包与排空断连同时可追溯", CleanupFailure),
         ("Loopback: 预备阶段投递的回读仍校验，但不计入窗口延迟", () => LatencyWindowTest.RunAsync().GetAwaiter().GetResult()),
         ("Loopback: 分片普通 RX、无载荷 echo 和重复序号", MixedFrames),
         ("回归报告：五轮中位数与边界，排除预热，吞吐下降 10% 时告警", CompareThroughput),
@@ -25,6 +26,30 @@ internal static class CanLoopbackTests
         ("Loopback: AUS 2.0.2 额度超限时保留报文和原额度", ExcessCredit),
         ("Loopback: 仅应用当前会话增量，支持跳号与序列回绕", CreditSequence),
     ];
+
+    private static void CleanupFailure()
+    {
+        const string malformed = "444302000E007B000000010000000100040001000000";
+        byte[] sync = new byte[18];
+        BinaryPrimitives.WriteUInt32LittleEndian(sync, 123);
+        sync[8] = sync[10] = sync[16] = 1;
+        var credit = CanCredits.FromReply(sync, 123);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var failure = Check.Throws<AggregateException>(() => CanLoopbackStream.MeasureAsync(Bulk, "test", false, credit, 1, 1,
+            new("fake", 80_000_000, new string('0', 44)), deadline.Token).GetAwaiter().GetResult());
+        Check.Equal(2, failure.InnerExceptions.Count);
+        Check.True(failure.InnerExceptions[0] is InvalidDataException && failure.InnerExceptions[0].Message.Contains(malformed));
+        Check.True(failure.InnerExceptions[1].InnerException is UsbSharp.UsbException { NativeErrorCode: 1167, PipeId: 0x81 });
+
+        async Task<int> Bulk(byte pipe, Memory<byte> buffer, CancellationToken token)
+        {
+            if (pipe == 0x83) { var bad = Convert.FromHexString(malformed); bad.CopyTo(buffer); return bad.Length; }
+            Check.Equal((byte)0x81, pipe);
+            try { await Task.Delay(Timeout.Infinite, token); }
+            catch (OperationCanceledException) { throw new UsbSharp.UsbException("WinUsb_GetOverlappedResult", 1167, pipe); }
+            return 0;
+        }
+    }
 
     private static CanSeries Series()
     {

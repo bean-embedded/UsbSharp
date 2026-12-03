@@ -101,7 +101,7 @@ try
     return 0;
 }
 catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 130; }
-catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or TimeoutException or BadImageFormatException or DllNotFoundException or EntryPointNotFoundException or JsonException or UnauthorizedAccessException)
+catch (Exception error) when (error is AggregateException or IOException or InvalidDataException or ArgumentException or TimeoutException or BadImageFormatException or DllNotFoundException or EntryPointNotFoundException or JsonException or UnauthorizedAccessException)
 {
     Console.Error.WriteLine(error.Message);
     return 1;

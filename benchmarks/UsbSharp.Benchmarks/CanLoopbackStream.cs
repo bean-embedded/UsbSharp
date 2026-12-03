@@ -94,6 +94,7 @@ internal static class CanLoopbackStream
         int framesInWindow = 0, txInWindow = 0, windowTransfers = 0;
         bool stopping = false;
         CanCredits.Stats before = default;
+        var errors = new CanCleanup();
         try
         {
             read = SubmitRead();
@@ -197,12 +198,15 @@ internal static class CanLoopbackStream
             timer.Cancel();
             await NextReport(confirmed);
         }
+        catch (Exception error) { errors.Primary = error; throw; }
         finally
         {
             drainStarted = Stopwatch.GetTimestamp();
-            await stop.CancelAsync();
-            try { await Task.WhenAll(new[] { read, update, write }.OfType<Task<int>>()); }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            await errors.TryAsync("取消在途传输", stop.CancelAsync);
+            await errors.DrainAsync("0x81", read, stop.Token);
+            await errors.DrainAsync("0x83", update, stop.Token);
+            await errors.DrainAsync("0x01", write, stop.Token);
+            errors.ThrowIfFailed();
         }
         double drainMilliseconds = Stopwatch.GetElapsedTime(drainStarted).TotalMilliseconds;
         latency.Sort();
