@@ -529,6 +529,11 @@ static bool run(libusb_context *ctx, libusb_device_handle *device, int seconds, 
     put16(loop + 13, 3);
     put16(loop + 15, 3);
     printf("AUS %u.%u.%u, CAN data bitrate %" PRIu32 " bit/s\n", version[3], version[4], version[5], le32(module + 3) / 16u);
+    printf("CAN0 original=");
+    for (size_t i = 0; i < sizeof loop; ++i) printf("%02X", (unsigned)original[i]);
+    printf(" workload=");
+    for (size_t i = 0; i < sizeof loop; ++i) printf("%02X", (unsigned)loop[i]);
+    printf(" clock=%" PRIu32 " watchdog=%u\n", le32(module + 3), (unsigned)watchdog[0]);
     if (!usb_ok(libusb_endpoint_set_raw_io(device, CAN_IN, raw_io), "set RAW_IO on 0x81")) return false;
 
     bool ok = false;

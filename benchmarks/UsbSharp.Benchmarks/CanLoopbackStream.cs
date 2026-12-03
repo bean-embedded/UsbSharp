@@ -20,13 +20,13 @@ internal static class CanLoopbackStream
         frame.Slice(16, 56).Fill((byte)(sequence ^ 0xA5));
     }
 
-    internal sealed class Receiver(uint cookie)
+    internal sealed class Receiver(uint cookie, int capacity)
     {
-        private readonly HashSet<int> _seen = new();
+        private readonly byte[] _seen = new byte[(capacity + 7) / 8];
         internal int HighestSequence = -1;
         private readonly byte[] _tail = new byte[RxSize];
         internal int TailLength { get; private set; }
-        internal int Frames => _seen.Count;
+        internal int Frames { get; private set; }
         internal int Duplicates, Echoes;
         internal long WireBytes;
 
@@ -68,24 +68,29 @@ internal static class CanLoopbackStream
                 BinaryPrimitives.ReadUInt32LittleEndian(data[16..]) == cookie)
             {
                 int seq = BinaryPrimitives.ReadInt32LittleEndian(data[20..]);
-                if ((uint)seq >= (uint)issued || BinaryPrimitives.ReadUInt16LittleEndian(data[14..]) != ushort.MaxValue ||
+                if ((uint)seq >= (uint)issued || seq >= capacity || BinaryPrimitives.ReadUInt16LittleEndian(data[14..]) != ushort.MaxValue ||
                     data.Slice(24, 56).ContainsAnyExcept((byte)(seq ^ 0xA5)))
                     throw new InvalidDataException("回环 RX 的序号、echo_id 或载荷不匹配。");
-                if (!_seen.Add(seq)) Duplicates++;
+                byte mask = (byte)(1 << (seq & 7));
+                ref byte bits = ref _seen[seq >> 3];
+                if ((bits & mask) != 0) Duplicates++;
+                else { bits |= mask; Frames++; }
                 HighestSequence = Math.Max(HighestSequence, seq);
             }
         }
     }
 
     internal static async Task<CanRun> MeasureAsync(CanLoopback.BulkTransfer bulk, string backend, bool rawIo,
-        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token)
+        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null)
     {
         byte[] outBuffer = new byte[7 * TxSize], inBuffer = new byte[4096], statusBuffer = new byte[512];
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         // 单个协调循环拥有计数、credit 及三个缓冲区。每条管道最多挂一笔 I/O。
-        Task<int>? read = null, update = null, write = null;
+        using var wakeOnCancel = workers is null ? default : token.UnsafeRegister(static w => ((CanPipeWorkers)w!).Wake(), workers);
+        CanPending read = default, update = default, write = default;
         int issued = 0, confirmed = 0, batch = 0;
-        var receiver = new Receiver(credit.Session);
+        int capacity = checked((seconds + 4) * 16384); // 与 C 基准相同，窗口内不扩容。
+        var receiver = new Receiver(credit.Session, capacity);
         long inWindow = 0, rxStarted = 0;
         long drainStarted = 0, allocated = 0;
         double cpuMilliseconds = 0, elapsedSeconds = 0;
@@ -98,7 +103,7 @@ internal static class CanLoopbackStream
         try
         {
             read = SubmitRead();
-            update = bulk(0x83, statusBuffer, stop.Token);
+            update = Submit(0x83, statusBuffer);
             async Task NextReport(int? expectedTx = null)
             {
                 int previous = credit.Reports;
@@ -111,7 +116,7 @@ internal static class CanLoopbackStream
                     catch (OperationCanceledException) when (!token.IsCancellationRequested)
                     { throw new TimeoutException("等待周期统计超时。"); }
                     if (count > 0) credit.Accept(statusBuffer.AsSpan(0, count));
-                    update = bulk(0x83, statusBuffer, stop.Token);
+                    update = Submit(0x83, statusBuffer);
                     if (credit.Reports == previous) continue;
                     if (!expectedTx.HasValue) return;
                     // 排空期间可能已有一个较早的快照等待消费。固件的最终计数或错误才结束等待。
@@ -131,6 +136,7 @@ internal static class CanLoopbackStream
             BenchmarkEvents.Log.WindowStart();
             long windowStart = Stopwatch.GetTimestamp();
             long windowEnd = windowStart + seconds * Stopwatch.Frequency;
+            long wakeDeadline = windowEnd;
             var clock = Stopwatch.StartNew();
             using var timer = CancellationTokenSource.CreateLinkedTokenSource(token);
             Task alarm = Task.Delay(TimeSpan.FromSeconds(seconds), timer.Token);
@@ -151,11 +157,12 @@ internal static class CanLoopbackStream
                     JetBrains.Profiler.Api.MeasureProfiler.StopCollectingData();
 #endif
                     alarm = Task.Delay(TimeSpan.FromSeconds(3), timer.Token);
+                    wakeDeadline = Stopwatch.GetTimestamp() + 3 * Stopwatch.Frequency;
                 }
-                if (stopping && (write is null && receiver.Frames == issued || alarm.IsCompleted)) break;
+                if (stopping && (!write.Active && receiver.Frames == issued || alarm.IsCompleted)) break;
                 if (read.IsCompleted)
                 {
-                    int n = await read;
+                    int n = read.GetResult();
                     long observed = Stopwatch.GetTimestamp();
                     if (observed < windowEnd) windowTransfers++;
                     if (rxStarted >= windowStart && observed < windowEnd && n > 0 && latency.Count < latency.Capacity)
@@ -165,36 +172,38 @@ internal static class CanLoopbackStream
                 }
                 if (update.IsCompleted)
                 {
-                    int n = await update;
+                    int n = update.GetResult();
                     if (Stopwatch.GetTimestamp() < windowEnd) windowTransfers++;
                     if (n > 0) credit.Accept(statusBuffer.AsSpan(0, n));
-                    update = bulk(0x83, statusBuffer, stop.Token);
+                    update = Submit(0x83, statusBuffer);
                 }
-                if (write?.IsCompleted == true)
+                if (write.Active && write.IsCompleted)
                 {
-                    if (await write != batch * TxSize) throw new IOException("0x01 短写，本批发送状态不确定。");
+                    if (write.GetResult() != batch * TxSize) throw new IOException("0x01 短写，本批发送状态不确定。");
                     if (Stopwatch.GetTimestamp() < windowEnd) windowTransfers++;
                     confirmed += batch;
-                    write = null;
+                    write = default;
                 }
-                if (!stopping && write is null && credit.Available > 0)
+                if (!stopping && !write.Active && credit.Available > 0)
                 {
                     // 第一帧单独确认外部回环正常，然后才开始持续下发。
                     int room = window - (issued - 1 - receiver.HighestSequence);
                     batch = issued == 0 ? 1 : Math.Min(room, Math.Min(7, credit.Available));
                     if (batch > 0 && (issued == 0 || receiver.Frames > 0))
                     {
+                        if (issued > capacity - batch) throw new InvalidDataException("发送帧数超过校验位图容量。");
                         credit.Reserve(batch);
                         for (int i = 0; i < batch; i++) Encode(outBuffer.AsSpan(i * TxSize, TxSize), credit.Session, issued++);
-                        write = bulk(0x01, outBuffer.AsMemory(0, batch * TxSize), stop.Token);
+                        write = Submit(0x01, outBuffer.AsMemory(0, batch * TxSize));
                     }
                 }
-                if (stopping && write is null && receiver.Frames == issued) break;
-                if (write is null) await Task.WhenAny(read, update, alarm);
-                else await Task.WhenAny(read, update, write, alarm);
+                if (stopping && !write.Active && receiver.Frames == issued) break;
+                if (workers is not null) workers.WaitForCompletion(wakeDeadline);
+                else if (!write.Active) await Task.WhenAny(read.Task!, update.Task!, alarm);
+                else await Task.WhenAny(read.Task!, update.Task!, write.Task!, alarm);
             }
             // 等 OUT 终态后再归还缓冲区。超时视为失败，不能将提交数直接当作发送成功数。
-            if (write is not null) throw new TimeoutException("测量结束后 OUT 仍未完成。");
+            if (write.Active) throw new TimeoutException("测量结束后 OUT 仍未完成。");
             timer.Cancel();
             await NextReport(confirmed);
         }
@@ -203,9 +212,10 @@ internal static class CanLoopbackStream
         {
             drainStarted = Stopwatch.GetTimestamp();
             await errors.TryAsync("取消在途传输", stop.CancelAsync);
-            await errors.DrainAsync("0x81", read, stop.Token);
-            await errors.DrainAsync("0x83", update, stop.Token);
-            await errors.DrainAsync("0x01", write, stop.Token);
+            if (workers is not null) await errors.TryAsync("中止同步管道", workers.AbortPendingAsync);
+            await errors.DrainAsync("0x81", read.AsTask(), stop.Token);
+            await errors.DrainAsync("0x83", update.AsTask(), stop.Token);
+            await errors.DrainAsync("0x01", write.AsTask(), stop.Token);
             errors.ThrowIfFailed();
         }
         double drainMilliseconds = Stopwatch.GetElapsedTime(drainStarted).TotalMilliseconds;
@@ -224,10 +234,13 @@ internal static class CanLoopbackStream
 #endif
         return result;
 
-        Task<int> SubmitRead()
+        CanPending Submit(byte address, Memory<byte> buffer) => workers is null
+            ? new CanPending(bulk(address, buffer, stop.Token)) : workers.Submit(address, buffer, stop.Token);
+
+        CanPending SubmitRead()
         {
             rxStarted = Stopwatch.GetTimestamp();
-            return bulk(0x81, inBuffer, stop.Token);
+            return Submit(0x81, inBuffer);
         }
 
     }

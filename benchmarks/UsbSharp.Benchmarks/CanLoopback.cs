@@ -12,12 +12,14 @@ internal sealed class CanLoopback
     private readonly BulkTransfer _bulk;
     private readonly string _backend;
     private readonly bool _rawIo;
+    private readonly Func<CanPipeWorkers>? _createWorkers;
 
-    internal CanLoopback(BulkTransfer bulk, string backend, bool rawIo)
+    internal CanLoopback(BulkTransfer bulk, string backend, bool rawIo, Func<CanPipeWorkers>? createWorkers = null)
     {
         _bulk = bulk;
         _backend = backend;
         _rawIo = rawIo;
+        _createWorkers = createWorkers;
     }
 
     private static UsbEndpoint Pipe(IReadOnlyList<UsbEndpoint> endpoints, int number, byte address) =>
@@ -25,7 +27,7 @@ internal sealed class CanLoopback
             e.PipeId == address && e.TransferType == UsbTransferType.Bulk)
         ?? throw new IOException($"接口 {number} 的 Bulk 端点 0x{address:X2} 未找到。");
 
-    internal static async Task<CanRun> RunAsync(int seconds, int window, bool? rawIoOverride, string? nativeDll, CancellationToken token)
+    internal static async Task<CanRun> RunAsync(int seconds, int window, bool? rawIoOverride, string? nativeDll, CancellationToken token, bool useWorkers = false)
     {
         var deviceInfo = Usb2CanFdBoard.FindSingle();
         if (nativeDll is not null)
@@ -38,11 +40,11 @@ internal sealed class CanLoopback
         }
 
         var device = UsbDevice.Open(deviceInfo.DevicePath);
-        return await CanCleanup.RunAsync(() => RunUsbSharpAsync(device, seconds, window, rawIoOverride, token),
+        return await CanCleanup.RunAsync(() => RunUsbSharpAsync(device, seconds, window, rawIoOverride, token, useWorkers),
             errors => errors.TryAsync("关闭 WinUSB", () => device.DisposeAsync().AsTask()));
     }
 
-    private static async Task<CanRun> RunUsbSharpAsync(UsbDevice device, int seconds, int window, bool? rawIoOverride, CancellationToken token)
+    private static async Task<CanRun> RunUsbSharpAsync(UsbDevice device, int seconds, int window, bool? rawIoOverride, CancellationToken token, bool useWorkers)
     {
         byte[] descriptor = new byte[18];
         if (device.ReadDescriptor(1, 0, 0, descriptor) != 18 ||
@@ -60,7 +62,9 @@ internal sealed class CanLoopback
         bool previous = device.GetPipePolicy(rx, UsbBooleanPipePolicy.RawIo);
         bool rawIo = rawIoOverride ?? previous;
         if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, rawIo);
-        return await CanCleanup.RunAsync(() => new CanLoopback(Transfer, "UsbSharp", rawIo).RunBoardAsync(seconds, window, token),
+        var loopback = new CanLoopback(Transfer, useWorkers ? "UsbSharp synchronous workers" : "UsbSharp", rawIo,
+            useWorkers ? () => CanPipeWorkers.Open(device, pipes) : null);
+        return await CanCleanup.RunAsync(() => loopback.RunBoardAsync(seconds, window, token),
             errors => errors.TryAsync("恢复 RAW_IO", () =>
             {
                 if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, previous);
@@ -174,7 +178,16 @@ internal sealed class CanLoopback
             var credit = await Sync();
             await Enable(true);
             var workload = new CanWorkload(firmware, clock, Convert.ToHexString(loop));
-            return await CanLoopbackStream.MeasureAsync(_bulk, _backend, _rawIo, credit, seconds, window, workload, token);
+            if (_createWorkers is null) return await Measure(null);
+            var workers = _createWorkers();
+            return await CanCleanup.RunAsync(() => Measure(workers), errors => errors.TryAsync("恢复管道超时", () =>
+            {
+                workers.Dispose();
+                return Task.CompletedTask;
+            }));
+
+            Task<CanRun> Measure(CanPipeWorkers? mode) => CanLoopbackStream.MeasureAsync(
+                _bulk, _backend, _rawIo, credit, seconds, window, workload, token, mode);
         }, async errors =>
         {
             if (restoreEnabled is bool enabled)
