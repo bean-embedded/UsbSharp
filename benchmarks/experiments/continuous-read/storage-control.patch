@@ -1,0 +1,31 @@
+diff --git a/benchmarks/UsbSharp.Benchmarks/ReusableReadSession.cs b/benchmarks/UsbSharp.Benchmarks/ReusableReadSession.cs
+index 3f791c2..c39f742 100644
+--- a/benchmarks/UsbSharp.Benchmarks/ReusableReadSession.cs
++++ b/benchmarks/UsbSharp.Benchmarks/ReusableReadSession.cs
+@@ -88,2 +88,5 @@ internal sealed class ReusableReadSession : IAsyncDisposable
+         private bool _disposed;
++        // 单因素对照。缓冲区仍归租约所有，只改变固定与 OVERLAPPED 存储的持有时间。
++        private readonly bool _perRead = Environment.GetEnvironmentVariable("USBSHARP_REPIN") == "1";
++        private GCHandle _pin;
+         private NativeOverlapped[] _native = GC.AllocateArray<NativeOverlapped>(1, pinned: true);
+@@ -106,3 +109,3 @@ internal sealed class ReusableReadSession : IAsyncDisposable
+             {
+-                _buffer = GC.AllocateArray<byte>(size, pinned: true);
++                _buffer = GC.AllocateArray<byte>(size, pinned: !_perRead);
+                 if (register) _wait = ThreadPool.UnsafeRegisterWaitForSingleObject(Signal,
+@@ -125,2 +128,7 @@ internal sealed class ReusableReadSession : IAsyncDisposable
+                 _cancelError = null;
++                if (_perRead)
++                {
++                    _native = GC.AllocateArray<NativeOverlapped>(1, pinned: true);
++                    _pin = GCHandle.Alloc(_buffer, GCHandleType.Pinned);
++                }
+                 _native[0] = new() { EventHandle = Signal.SafeWaitHandle.DangerousGetHandle() | 1 };
+@@ -170,2 +178,7 @@ internal sealed class ReusableReadSession : IAsyncDisposable
+         {
++            if (_perRead)
++            {
++                _pin.Free();
++                _native = [];
++            }
+             _state = State.Complete;
