@@ -81,17 +81,25 @@ internal static class CanLoopbackStream
     }
 
     internal static async Task<CanRun> MeasureAsync(CanLoopback.BulkTransfer bulk, string backend, bool rawIo,
-        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null, StopTimeline? timeline = null)
+        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null, StopTimeline? timeline = null, int readDepth = 1)
     {
-        byte[] outBuffer = new byte[7 * TxSize], inBuffer = new byte[4096], statusBuffer = new byte[512];
+        if (readDepth is not (1 or 4) || (workers is not null && readDepth != 1))
+            throw new ArgumentOutOfRangeException(nameof(readDepth));
+        const int blockBytes = 4096;
+        var inBuffers = new byte[readDepth][];
+        var reads = new CanPending[readDepth];
+        var submitted = new long[readDepth];
+        for (int i = 0; i < readDepth; i++) inBuffers[i] = new byte[blockBytes];
+        int head = 0;
+        byte[] outBuffer = new byte[7 * TxSize], statusBuffer = new byte[512];
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
-        // 单个协调循环拥有计数、credit 及三个缓冲区。每条管道最多挂一笔 I/O。
+        // 协调循环按提交顺序消费数据 IN，短读可能只包含一条 CAN 记录的片段。
         using var wakeOnCancel = workers is null ? default : token.UnsafeRegister(static w => ((CanPipeWorkers)w!).Wake(), workers);
-        CanPending read = default, update = default, write = default;
+        CanPending update = default, write = default;
         int issued = 0, confirmed = 0, batch = 0;
         int capacity = checked((seconds + 4) * 16384); // 与 C 基准相同，窗口内不扩容。
         var receiver = new Receiver(credit.Session, capacity);
-        long inWindow = 0, rxStarted = 0;
+        long inWindow = 0;
         long drainStarted = 0, allocated = 0;
         double cpuMilliseconds = 0, elapsedSeconds = 0;
         var latency = new List<long>(4096);
@@ -102,7 +110,7 @@ internal static class CanLoopbackStream
         var errors = new CanCleanup();
         try
         {
-            read = SubmitRead();
+            for (int i = 0; i < readDepth; i++) SubmitRead(i);
             update = Submit(0x83, statusBuffer);
             async Task NextReport(int? expectedTx = null)
             {
@@ -161,15 +169,17 @@ internal static class CanLoopbackStream
                     wakeDeadline = Stopwatch.GetTimestamp() + 3 * Stopwatch.Frequency;
                 }
                 if (stopping && (!write.Active && receiver.Frames == issued || alarm.IsCompleted)) break;
-                if (read.IsCompleted)
+                if (reads[head].IsCompleted)
                 {
-                    int n = read.GetResult();
+                    int n = reads[head].GetResult();
+                    reads[head] = default;
                     long observed = Stopwatch.GetTimestamp();
                     if (observed < windowEnd) windowTransfers++;
-                    if (rxStarted >= windowStart && observed < windowEnd && n > 0 && latency.Count < latency.Capacity)
-                        latency.Add(observed - rxStarted);
-                    receiver.Accept(inBuffer.AsSpan(0, n), issued);
-                    read = SubmitRead();
+                    if (submitted[head] >= windowStart && observed < windowEnd && n > 0 && latency.Count < latency.Capacity)
+                        latency.Add(observed - submitted[head]);
+                    receiver.Accept(inBuffers[head].AsSpan(0, n), issued);
+                    SubmitRead(head);
+                    head = (head + 1) % readDepth;
                 }
                 if (update.IsCompleted)
                 {
@@ -200,8 +210,8 @@ internal static class CanLoopbackStream
                 }
                 if (stopping && !write.Active && receiver.Frames == issued) break;
                 if (workers is not null) workers.WaitForCompletion(wakeDeadline);
-                else if (!write.Active) await Task.WhenAny(read.Task!, update.Task!, alarm);
-                else await Task.WhenAny(read.Task!, update.Task!, write.Task!, alarm);
+                else if (!write.Active) await Task.WhenAny(reads[head].Task!, update.Task!, alarm);
+                else await Task.WhenAny(reads[head].Task!, update.Task!, write.Task!, alarm);
             }
             // 等 OUT 终态后再归还缓冲区。超时视为失败，不能将提交数直接当作发送成功数。
             if (write.Active) throw new TimeoutException("测量结束后 OUT 仍未完成。");
@@ -221,7 +231,7 @@ internal static class CanLoopbackStream
                 await errors.TryAsync("中止同步管道", workers.AbortPendingAsync);
                 if (timeline is not null) timeline.AbortReturned = Stopwatch.GetTimestamp();
             }
-            await errors.DrainAsync("0x81", read.AsTask(), stop.Token);
+            foreach (var read in reads) await errors.DrainAsync("0x81", read.AsTask(), stop.Token);
             await errors.DrainAsync("0x83", update.AsTask(), stop.Token);
             await errors.DrainAsync("0x01", write.AsTask(), stop.Token);
             errors.ThrowIfFailed();
@@ -232,7 +242,7 @@ internal static class CanLoopbackStream
         latency.Sort();
         double? Percentile(double p) => latency.Count == 0 ? null :
             latency[(int)Math.Ceiling(p * latency.Count) - 1] * 1000.0 / Stopwatch.Frequency;
-        var result = new CanRun(backend, rawIo, seconds, window, workload, inBuffer.Length, 1, outBuffer.Length / TxSize,
+        var result = new CanRun(backend, rawIo, seconds, window, workload, blockBytes, readDepth, outBuffer.Length / TxSize,
             credit.Counters.Since(before), confirmed, receiver.Frames, receiver.Duplicates, receiver.Echoes, receiver.TailLength,
             framesInWindow, elapsedSeconds, inWindow, (long)txInWindow * TxSize, latency.Count,
             latency.Count == 0 ? null : latency.Average() * 1000.0 / Stopwatch.Frequency,
@@ -247,10 +257,10 @@ internal static class CanLoopbackStream
         CanPending Submit(byte address, Memory<byte> buffer) => workers is null
             ? new CanPending(bulk(address, buffer, stop.Token)) : workers.Submit(address, buffer, stop.Token);
 
-        CanPending SubmitRead()
+        void SubmitRead(int slot)
         {
-            rxStarted = Stopwatch.GetTimestamp();
-            return Submit(0x81, inBuffer);
+            submitted[slot] = Stopwatch.GetTimestamp();
+            reads[slot] = Submit(0x81, inBuffers[slot]);
         }
 
     }
