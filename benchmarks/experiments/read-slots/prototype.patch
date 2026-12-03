@@ -1,0 +1,131 @@
+diff --git a/benchmarks/UsbSharp.Benchmarks/CanLoopback.cs b/benchmarks/UsbSharp.Benchmarks/CanLoopback.cs
+index dde7a87..8716886 100644
+--- a/benchmarks/UsbSharp.Benchmarks/CanLoopback.cs
++++ b/benchmarks/UsbSharp.Benchmarks/CanLoopback.cs
+@@ -49,10 +49,12 @@ internal sealed class CanLoopback
+             [0x02] = Pipe(control, 1, 0x02), [0x82] = Pipe(control, 1, 0x82),
+             [0x01] = Pipe(data, 2, 0x01), [0x81] = rx, [0x83] = Pipe(device.QueryEndpoints(), 0, 0x83)
+         };
++        using var slots = Environment.GetEnvironmentVariable("USBSHARP_REUSE_READ_SLOTS") == "1"
++            ? new UsbSharp.Transfers.OverlappedRequest.ReadSlots() : null;
+         bool previous = device.GetPipePolicy(rx, UsbBooleanPipePolicy.RawIo);
+         bool rawIo = rawIoOverride ?? previous;
+         if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, rawIo);
+-        try { return await new CanLoopback(Transfer, "UsbSharp", rawIo).RunBoardAsync(seconds, window, token); }
++        try { return await new CanLoopback(Transfer, slots is null ? "UsbSharp" : "UsbSharp + read slots", rawIo).RunBoardAsync(seconds, window, token); }
+         finally { if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, previous); }
+
+         Task<int> Transfer(byte address, Memory<byte> buffer, CancellationToken cancellationToken)
+diff --git a/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.cs b/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.cs
+index fc814f4..2307503 100644
+--- a/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.cs
++++ b/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.cs
+@@ -13,6 +13,43 @@ internal sealed unsafe class OverlappedRequest : IDisposable
+
+     internal delegate bool CancelNative(NativeOverlapped* overlapped);
+
++    // 实验进程只打开一台板卡，每个 IN 地址最多保留一个已完成请求的存储。
++    internal sealed class ReadSlots : IDisposable
++    {
++        internal sealed class Slot : IDisposable
++        {
++            internal readonly ManualResetEvent Event = new(false);
++            internal readonly NativeOverlapped* Pointer = (NativeOverlapped*)NativeMemory.AllocZeroed((nuint)sizeof(NativeOverlapped) + 1);
++            public void Dispose() { NativeMemory.Free(Pointer); Event.Dispose(); }
++        }
++        private readonly Slot?[] _slots = new Slot?[128];
++        private static ReadSlots? s_active;
++        internal static ReadSlots? Active => s_active;
++        internal ReadSlots()
++        {
++            if (Interlocked.CompareExchange(ref s_active, this, null) is not null)
++                throw new InvalidOperationException("读取槽对照只允许一个测量会话。");
++        }
++        internal Slot Rent(byte address)
++        {
++            var slot = Interlocked.Exchange(ref _slots[address & 127], null) ?? new Slot();
++            slot.Event.Reset();
++            *slot.Pointer = default;
++            return slot;
++        }
++        internal void Return(byte address, Slot slot)
++        {
++            if (Interlocked.CompareExchange(ref _slots[address & 127], slot, null) is not null) slot.Dispose();
++        }
++        public void Dispose()
++        {
++            Interlocked.Exchange(ref s_active, null);
++            foreach (var slot in _slots) slot?.Dispose();
++        }
++    }
++    private readonly ReadSlots? _readSlots;
++    private readonly ReadSlots.Slot? _slot;
++
+     private enum State { Created, Submitting, Pending, Completed }
+
+     private readonly object _sync = new();
+@@ -39,9 +76,11 @@ internal sealed unsafe class OverlappedRequest : IDisposable
+         {
+             if (_length != 0 && pin.Pointer == null)
+                 throw new InvalidOperationException("非空缓冲区的 Pin 未返回有效地址。");
+-            createdEvent = new ManualResetEvent(false);
++            _readSlots = pipeId is >= 0x80 ? ReadSlots.Active : null;
++            _slot = _readSlots?.Rent(pipeId!.Value);
++            createdEvent = _slot?.Event ?? new ManualResetEvent(false);
+             // 尾部 1 字节仅为空传输提供有效地址，不计入 BufferLength。
+-            allocated = (NativeOverlapped*)NativeMemory.AllocZeroed((nuint)sizeof(NativeOverlapped) + 1);
++            allocated = _slot is not null ? _slot.Pointer : (NativeOverlapped*)NativeMemory.AllocZeroed((nuint)sizeof(NativeOverlapped) + 1);
+             // 此组件走事件通知；最低位置 1，禁止该次 I/O 再向已绑定的 IOCP 投递指针。
+             allocated->EventHandle = createdEvent.SafeWaitHandle.DangerousGetHandle() | 1;
+             _event = createdEvent;
+@@ -50,8 +89,11 @@ internal sealed unsafe class OverlappedRequest : IDisposable
+         }
+         catch
+         {
+-            NativeMemory.Free(allocated);
+-            try { createdEvent?.Dispose(); }
++            try
++            {
++                if (_slot is not null) _slot.Dispose();
++                else { NativeMemory.Free(allocated); createdEvent?.Dispose(); }
++            }
+             finally { pin.Dispose(); }
+             throw;
+         }
+@@ -157,12 +199,16 @@ internal sealed unsafe class OverlappedRequest : IDisposable
+
+     private void ReleaseResources()
+     {
+-        NativeMemory.Free(_overlapped);
++        if (_slot is null) NativeMemory.Free(_overlapped);
+         _overlapped = null;
+         MemoryHandle pin = _pin;
+         _pin = default;
+         try { pin.Dispose(); }
+-        finally { _event.Dispose(); }
++        finally
++        {
++            if (_slot is null) _event.Dispose();
++            else _readSlots!.Return(_pipeId!.Value, _slot);
++        }
+     }
+
+     public void Dispose()
+diff --git a/src/UsbSharp/UsbSharp/UsbSharp.csproj b/src/UsbSharp/UsbSharp/UsbSharp.csproj
+index c0ed5f2..82c774e 100644
+--- a/src/UsbSharp/UsbSharp/UsbSharp.csproj
++++ b/src/UsbSharp/UsbSharp/UsbSharp.csproj
+@@ -1,4 +1,4 @@
+-﻿<Project Sdk="Microsoft.NET.Sdk">
++<Project Sdk="Microsoft.NET.Sdk">
+
+   <PropertyGroup>
+     <TargetFramework>net11.0-windows</TargetFramework>
+@@ -9,6 +9,7 @@
+
+   <ItemGroup>
+     <InternalsVisibleTo Include="UsbSharp.Tests" />
++    <InternalsVisibleTo Include="UsbSharp.Benchmarks" />
+   </ItemGroup>
+
+ </Project>
