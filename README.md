@@ -47,7 +47,7 @@ Console.WriteLine(Convert.ToHexString(status[..actual]));
 
 `requestType` 的 bit 7 决定方向：1 为 IN，系统向缓冲区写入；0 为 OUT，系统读取缓冲区发送。`wLength` 自动取缓冲区长度，最多 4096 字节；没有数据阶段时传 `Span<byte>.Empty`。返回值是实际传输长度，调用方无需使用 unsafe。本方法使用初始接口句柄，接口请求的 wIndex 低字节由 WinUSB 按句柄设置，其他字段应按设备协议提供。
 
-调用同步阻塞，与同一会话的其他同步操作串行；关闭等待调用返回。控制传输的异步、取消和超时控制将在后续阶段增加。更多参数解释、OUT 示例和测试范围见 [开发进度](docs/开发进度.md#阶段-03-第三批同步控制传输)。
+控制传输会阻塞调用线程，关闭和其他操作的投递需要等这笔控制传输返回。控制传输的异步、取消和超时控制将在后续阶段增加。更多参数解释、OUT 示例和测试范围见 [开发进度](docs/开发进度.md#阶段-03-第三批同步控制传输)。
 
 参考：[WinUsb_ControlTransfer](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_controltransfer)、[WINUSB_SETUP_PACKET](https://learn.microsoft.com/en-us/windows/win32/api/winusb/ns-winusb-winusb_setup_packet)。
 
@@ -98,7 +98,7 @@ Console.WriteLine(Convert.ToHexString(reply[..received]));
 
 `Read` 使用可写 Span，`Write` 使用 ReadOnlySpan，返回实际字节数。仅支持当前打开会话、当前激活设置的 Bulk/Interrupt 端点；端点快照不能跨设备、跨打开会话复用。每次读写校验当前设置值，不会因为查询了其他设置就将其激活。
 
-空读取校验后直接返回 0；空写入仍提交零长度写请求。传输缓冲区不受控制传输的 4096 字节限制，封装不自动填满、不补发，也不改变管道策略。当前同步操作串行并会阻塞调用线程，可在提交读写前设置管道超时。详细行为和错误类型见 [开发进度](docs/开发进度.md#阶段-03-第四批同步管道读写)。
+空读取校验后直接返回 0；空写入仍提交零长度写请求。传输缓冲区不受控制传输的 4096 字节限制，封装不自动填满、不补发，也不改变管道策略。同步读写会阻塞调用线程。在同一会话里，一个线程可以等待 IN 应答，另一个线程可以向 OUT 提交命令。关闭会取消仍在途的管道请求。可在提交读写前设置管道超时。详细行为和错误类型见 [开发进度](docs/开发进度.md#阶段-03-第四批同步管道读写)。
 
 参考：[WinUsb_ReadPipe](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_readpipe)、[WinUsb_WritePipe](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_writepipe)、[WinUsb_GetCurrentAlternateSetting](https://learn.microsoft.com/en-us/windows/win32/api/winusb/nf-winusb-winusb_getcurrentalternatesetting)。
 
@@ -164,11 +164,11 @@ uint current = device.GetPipeTimeoutMilliseconds(input);
 
 ## 关闭设备
 
-`UsbDevice` 支持 `IDisposable` 和 `IAsyncDisposable`，可以使用 `using` 或 `await using`。关闭顺序为：停止接纳 → 对本会话文件调用 CancelIoEx → 等待全部请求及其资源收尾 → WinUsb_Free → 关闭文件。同步操作仍与关闭共用生命周期锁，关闭会先等待已有同步调用返回。
+`UsbDevice` 支持 `IDisposable` 和 `IAsyncDisposable`，可以使用 `using` 或 `await using`。关闭顺序为：停止接纳 → 对本会话文件调用 CancelIoEx → 等待全部请求及其资源收尾 → WinUsb_Free → 关闭文件。同步和异步管道读写都参与排空。同步调用者也应处理关闭中止读取或写入时返回的 `UsbException`（Win32 错误 995）。
 
 `IsDisposed` 为 true 表示已经停止接纳新操作；`Dispose` 返回或 `DisposeAsync` 完成才表示关闭流程结束。并发和重复关闭共用一次收尾；关闭错误也由后续调用继续观察。请求自己的传输错误由请求 Task 报告，不会仅因请求被取消而使设备关闭失败。
 
-取消未找到在途 I/O（ERROR_NOT_FOUND）时仍等待收尾；其他取消错误在排空和释放后报告。若驱动一直不结束请求，关闭也会持续等待，以保留原生仍可能访问的内存和句柄。`DisposeAsync` 异步等待排空，但获取生命周期锁仍可能等待同步操作。
+取消未找到在途 I/O（ERROR_NOT_FOUND）时仍等待收尾；其他取消错误在排空和释放后报告。若驱动一直不结束请求，关闭也会持续等待，以保留原生仍可能访问的内存和句柄。`DisposeAsync` 异步等待排空，但获取生命周期锁仍可能等待同步控制传输或描述符查询完成。
 
 参考：[CancelIoEx 的取消及完成约定](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex)、[实现异步释放和 await using](https://learn.microsoft.com/en-us/dotnet/standard/garbage-collection/implementing-disposeasync)。内部对接示例及无硬件测试见 [开发进度](docs/开发进度.md#阶段-04-第三批设备请求接纳与关闭排空)。
 

@@ -44,6 +44,8 @@ namespace UsbSharp
 
         // 登记和开始关闭时先持有 _lifecycleSync。请求完成只需这把计数锁。
         private readonly object _requestSync = new();
+        // 每个会话最多保留一个空闲事件，并发的同步请求各自独占事件。
+        private ManualResetEvent? _idleSyncPipeEvent;
         private int _activeRequests;
         private TaskCompletionSource? _requestsDrained;
 
@@ -351,7 +353,7 @@ namespace UsbSharp
         /// <param name="endpoint">由本会话的初始接口或关联接口查询到的端点。</param>
         /// <param name="buffer">接收区；空缓冲区通过端点校验后直接返回 0。</param>
         /// <returns>实际接收字节数；只应读取 buffer 的这一部分。</returns>
-        /// <remarks>不保证填满缓冲区；同步调用与 Dispose 共用生命周期锁。</remarks>
+        /// <remarks>等待期间可在其他管道提交传输。关闭会取消在途读取，并等待其收尾。</remarks>
         public unsafe int Read(UsbEndpoint endpoint, Span<byte> buffer)
         {
             return ReadCore(endpoint, buffer, WinUsbNative.WinUsb_GetCurrentAlternateSetting,
@@ -359,18 +361,8 @@ namespace UsbSharp
         }
 
         internal unsafe int ReadCore(UsbEndpoint endpoint, Span<byte> buffer,
-            GetCurrentSetting getCurrentSetting, PipeTransferNative transfer)
-        {
-            lock (_lifecycleSync)
-            {
-                var state = ValidatePipeEndpointLocked(endpoint, isRead: true, getCurrentSetting);
-                if (buffer.IsEmpty)
-                    return 0;
-                ValidateRawReadLocked(state, endpoint, buffer.Length);
-                fixed (byte* data = buffer)
-                    return TransferPipeLocked(state.Handle, endpoint.PipeId, data, buffer.Length, "WinUsb_ReadPipe", transfer);
-            }
-        }
+            GetCurrentSetting getCurrentSetting, PipeTransferNative transfer, QueryOverlappedNative? waitForResult = null)
+            => TransferPipeSync(endpoint, buffer, true, getCurrentSetting, transfer, waitForResult ?? WaitForPipeResult);
 
         /// <summary>向本会话当前设置的 Bulk/Interrupt OUT 端点同步写入。</summary>
         /// <param name="endpoint">由本会话的初始接口或关联接口查询到的端点。</param>
@@ -384,20 +376,8 @@ namespace UsbSharp
         }
 
         internal unsafe int WriteCore(UsbEndpoint endpoint, ReadOnlySpan<byte> buffer,
-            GetCurrentSetting getCurrentSetting, PipeTransferNative transfer)
-        {
-            lock (_lifecycleSync)
-            {
-                nint handle = ValidatePipeEndpointLocked(endpoint, isRead: false, getCurrentSetting).Handle;
-                fixed (byte* data = buffer)
-                {
-                    // 零长度写也必须进入 native；提供有效地址，但 BufferLength 仍为 0。
-                    byte empty = 0;
-                    return TransferPipeLocked(handle, endpoint.PipeId, buffer.IsEmpty ? &empty : data,
-                        buffer.Length, "WinUsb_WritePipe", transfer);
-                }
-            }
-        }
+            GetCurrentSetting getCurrentSetting, PipeTransferNative transfer, QueryOverlappedNative? waitForResult = null)
+            => TransferPipeSync(endpoint, buffer, false, getCurrentSetting, transfer, waitForResult ?? WaitForPipeResult);
 
         /// <summary>读取指定 Bulk/Interrupt 管道的驱动传输超时，单位为毫秒。</summary>
         /// <returns>当前的 PIPE_TRANSFER_TIMEOUT 值。0 表示该管道禁用驱动传输超时。</returns>
@@ -473,16 +453,63 @@ namespace UsbSharp
             return state;
         }
 
-        private static unsafe int TransferPipeLocked(nint handle, byte pipeId, byte* buffer, int length,
-            string operation, PipeTransferNative transfer)
+        private static unsafe bool WaitForPipeResult(nint handle, NativeOverlapped* overlapped, out uint count)
+            => WinUsbNative.WinUsb_GetOverlappedResult(handle, overlapped, out count, wait: true);
+
+        private unsafe int TransferPipeSync(UsbEndpoint endpoint, ReadOnlySpan<byte> buffer, bool isRead,
+            GetCurrentSetting getCurrentSetting, PipeTransferNative transfer, QueryOverlappedNative waitForResult)
         {
-            uint count = 0;
-            // 同步路径必须提供 LengthTransferred，OVERLAPPED 为 null。
-            if (!transfer(handle, pipeId, buffer, (uint)length, &count, null))
-                throw new UsbException(operation, Marshal.GetLastPInvokeError(), pipeId);
-            if (count > (uint)length)
-                throw new InvalidDataException("WinUSB 返回的管道传输长度超过缓冲区。");
-            return (int)count;
+            string operation = isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe";
+            InterfaceState? admitted = null;
+            ManualResetEvent? completed = null;
+            NativeOverlapped overlapped = default;
+            byte empty = 0;
+            try
+            {
+                // 同步调用一直保有调用栈和 fixed 区域，直到驱动返回终态。
+                fixed (byte* data = buffer)
+                {
+                    lock (_lifecycleSync)
+                    {
+                        var state = ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting);
+                        if (isRead && buffer.IsEmpty) return 0;
+                        if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);
+                        completed = Interlocked.Exchange(ref _idleSyncPipeEvent, null);
+                        if (completed is null) completed = new ManualResetEvent(false);
+                        else completed.Reset();
+                        overlapped.EventHandle = completed.SafeWaitHandle.DangerousGetHandle() | 1;
+                        RegisterPipeRequest(state, endpoint.PipeId);
+                        admitted = state;
+                        if (!transfer(state.Handle, endpoint.PipeId, buffer.IsEmpty ? &empty : data,
+                            (uint)buffer.Length, null, &overlapped))
+                        {
+                            int error = Marshal.GetLastPInvokeError();
+                            if (error != NativeConstants.ERROR_IO_PENDING)
+                                throw new UsbException(operation, error, endpoint.PipeId);
+                        }
+                    }
+
+                    // 关联接口也用初始句柄查完成结果。关闭和管道维护都要等本请求退出。
+                    uint count;
+                    while (!waitForResult(_interfaceHandle, &overlapped, out count))
+                    {
+                        int error = Marshal.GetLastPInvokeError();
+                        if (error is not (NativeConstants.ERROR_IO_INCOMPLETE or NativeConstants.ERROR_IO_PENDING))
+                            throw new UsbException(operation, error, endpoint.PipeId);
+                    }
+                    if (count > (uint)buffer.Length)
+                        throw new InvalidDataException("WinUSB 返回的管道传输长度超过缓冲区。");
+                    return (int)count;
+                }
+            }
+            finally
+            {
+                // 先归还事件再退出在途计数，关闭排空后就可以释放最后一个空闲事件。
+                if (completed is not null && (admitted is null ||
+                    Interlocked.CompareExchange(ref _idleSyncPipeEvent, completed, null) is not null))
+                    completed.Dispose();
+                if (admitted is not null) ReleasePipeRequest(admitted, endpoint.PipeId);
+            }
         }
 
         /// <summary>从本会话当前设置的 Bulk/Interrupt IN 端点异步读取。</summary>
@@ -565,11 +592,7 @@ namespace UsbSharp
                             throw new InvalidOperationException("准备传输期间管道已执行维护，请重新提交。");
                         if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);
                         cancellationToken.ThrowIfCancellationRequested();
-                        lock (_requestSync)
-                        {
-                            state.ActivePipes[pipeId] = state.ActivePipes.GetValueOrDefault(pipeId) + 1;
-                            _activeRequests++;
-                        }
+                        RegisterPipeRequest(state, pipeId);
                         admitted = true;
                         submitted = transfer(state.Handle, pipeId, data, length, null, overlapped);
                         error = submitted ? 0 : Marshal.GetLastPInvokeError();
@@ -589,26 +612,37 @@ namespace UsbSharp
         private async Task<int> CompleteRequestAsync(Task<int> request, InterfaceState state, byte pipeId)
         {
             try { return await request.ConfigureAwait(false); }
-            finally
+            finally { ReleasePipeRequest(state, pipeId); }
+        }
+
+        // 调用方持有 _lifecycleSync，登记和原生投递完成后才允许开始取消。
+        private void RegisterPipeRequest(InterfaceState state, byte pipeId)
+        {
+            lock (_requestSync)
             {
-                // 协调器 Task 已完成：固定内存、OVERLAPPED 和等待均已收尾。
-                lock (_requestSync)
-                {
-                    if (--state.ActivePipes[pipeId] == 0)
-                    {
-                        state.ActivePipes.Remove(pipeId);
-                        if (state.Recoveries.TryGetValue(pipeId, out var recovery))
-                            recovery.Drained?.TrySetResult();
-                    }
-                    if (state.ActivePipes.Count == 0)
-                        state.Drained?.TrySetResult();
-                    _activeRequests--;
-                    SignalDeviceDrainedLocked();
-                }
+                state.ActivePipes[pipeId] = state.ActivePipes.GetValueOrDefault(pipeId) + 1;
+                _activeRequests++;
             }
         }
 
-        /// <summary>停止接纳，取消并等待在途异步请求，最后释放接口和文件。</summary>
+        private void ReleasePipeRequest(InterfaceState state, byte pipeId)
+        {
+            lock (_requestSync)
+            {
+                if (--state.ActivePipes[pipeId] == 0)
+                {
+                    state.ActivePipes.Remove(pipeId);
+                    if (state.Recoveries.TryGetValue(pipeId, out var recovery))
+                        recovery.Drained?.TrySetResult();
+                }
+                if (state.ActivePipes.Count == 0)
+                    state.Drained?.TrySetResult();
+                _activeRequests--;
+                SignalDeviceDrainedLocked();
+            }
+        }
+
+        /// <summary>停止接纳，取消并等待在途管道请求，最后释放接口和文件。</summary>
         /// <remarks>会阻塞调用线程；重复或并发关闭等待同一次收尾并观察同一关闭错误。</remarks>
         public void Dispose()
         {
@@ -626,7 +660,7 @@ namespace UsbSharp
         /// <remarks>
         /// IsDisposed 表示已停止接纳；返回的 ValueTask 完成才表示句柄已释放。
         /// 取消失败也继续等待原生终态；驱动一直不完成时，关闭也不会提前返回。
-        /// 获取生命周期锁仍可能等待已有同步操作返回。
+        /// 获取生命周期锁仍可能等待同步控制传输等操作返回。
         /// </remarks>
         public async ValueTask DisposeAsync()
         {
@@ -694,7 +728,11 @@ namespace UsbSharp
                     if (interfaceHandle != 0)
                         FreeInterfaceHandle(interfaceHandle);
                 }
-                finally { _file?.Dispose(); }
+                finally
+                {
+                    Interlocked.Exchange(ref _idleSyncPipeEvent, null)?.Dispose();
+                    _file?.Dispose();
+                }
             }
             catch (Exception exception) { failure ??= exception; }
             if (failure is null) completion.TrySetResult();
