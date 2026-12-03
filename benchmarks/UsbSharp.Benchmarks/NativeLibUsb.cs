@@ -44,21 +44,30 @@ internal sealed class NativeLibUsb : IDisposable
         if (count < 0) throw new IOException($"libusb_get_device_list 失败，libusb={count}。");
         try
         {
-            nint match = 0;
-            byte* descriptor = stackalloc byte[18]; // libusb_device_descriptor，VID/PID 位于偏移 8 和 10。
-            for (nint i = 0; i < count; i++)
-            {
-                nint device = ((nint*)list)[i];
-                Check(libusb_get_device_descriptor(device, descriptor), "libusb_get_device_descriptor");
-                if (*(ushort*)(descriptor + 8) != 0x34b7 || *(ushort*)(descriptor + 10) != 0x6877) continue;
-                if (match != 0) throw new IOException("libusb 找到多台 USB2CANFD-S，请只连接一台测试板。");
-                match = device;
-            }
-            if (match == 0) throw new IOException("libusb 未找到 USB2CANFD-S。");
+            nint match = SelectSingleBoard(new ReadOnlySpan<nint>((void*)list, checked((int)count)), IsBoard);
             Check(libusb_open(match, out nint handle), "libusb_open");
             return handle;
         }
         finally { libusb_free_device_list(list, 1); }
+    }
+
+    private static unsafe bool IsBoard(nint device)
+    {
+        byte* descriptor = stackalloc byte[18]; // libusb_device_descriptor 的 VID/PID 位于偏移 8 和 10。
+        Check(libusb_get_device_descriptor(device, descriptor), "libusb_get_device_descriptor");
+        return *(ushort*)(descriptor + 8) == 0x34b7 && *(ushort*)(descriptor + 10) == 0x6877;
+    }
+
+    internal static nint SelectSingleBoard(ReadOnlySpan<nint> devices, Func<nint, bool> isBoard)
+    {
+        nint match = 0;
+        foreach (nint device in devices)
+        {
+            if (!isBoard(device)) continue;
+            if (match != 0) throw new IOException("libusb 找到多台 USB2CANFD-S，请只连接一台测试板。");
+            match = device;
+        }
+        return match != 0 ? match : throw new IOException("libusb 未找到 USB2CANFD-S。");
     }
 
     internal string Version { get; }

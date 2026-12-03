@@ -22,4 +22,6 @@ $exe = Join-Path $output 'usb2canfd-libusb-c.exe'
 & $gcc -std=c11 -O2 -Wall -Wextra -Werror -I $includes (Join-Path $PSScriptRoot 'loopback.c') $importLibrary -o $exe
 if ($LASTEXITCODE -ne 0) { throw 'C 基准编译失败。' }
 Copy-Item -LiteralPath $dll -Destination $output
+& $exe --check-accounting
+if ($LASTEXITCODE -ne 0) { throw 'C 基准的板卡计数回归失败。' }
 Write-Output $exe

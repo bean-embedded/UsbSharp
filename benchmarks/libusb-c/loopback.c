@@ -132,6 +132,27 @@ static bool wait_idle(libusb_device_handle *device)
 }
 
 enum { ADMITTED, COMPLETED, TX_DROPPED, TX_FAILED, RECEIVED, RX_DROPPED, COUNTERS };
+// Work in unsigned deltas so a wrapping cumulative counter still compares correctly.
+static bool board_matches(const uint32_t *before, const uint32_t *after, uint32_t tx, uint32_t rx)
+{
+    return after[ADMITTED] - before[ADMITTED] == tx && after[COMPLETED] - before[COMPLETED] == tx &&
+           after[RECEIVED] - before[RECEIVED] == rx && after[TX_DROPPED] == before[TX_DROPPED] &&
+           after[TX_FAILED] == before[TX_FAILED] && after[RX_DROPPED] == before[RX_DROPPED];
+}
+
+static bool check_accounting(void)
+{
+    uint32_t before[COUNTERS] = {UINT32_MAX, UINT32_MAX, 7, 8, UINT32_MAX, 9};
+    uint32_t after[COUNTERS] = {1, 1, 7, 8, 1, 9};
+    if (!board_matches(before, after, 2, 2)) return false;
+    for (int i = 0; i < COUNTERS; i++) {
+        after[i]++;
+        if (board_matches(before, after, 2, 2)) return false;
+        after[i]--;
+    }
+    return true;
+}
+
 struct credit {
     uint32_t session, next_sequence, counters[COUNTERS];
     int available, capacity, enabled, reports;
@@ -486,11 +507,7 @@ done:;
                (double)window_rx / seconds, (double)window_bytes / (seconds * 1048576.0),
                (double)window_tx * TX_SIZE / (seconds * 1048576.0), samples, p50, p99, cpu_window, drain_ms);
         ok = rx.count > 0 && rx.count == confirmed && rx.duplicates == 0 && rx.tail_size == 0 &&
-            credit->counters[ADMITTED] - before[ADMITTED] == (uint32_t)confirmed &&
-            credit->counters[COMPLETED] - before[COMPLETED] == (uint32_t)confirmed &&
-            credit->counters[RECEIVED] - before[RECEIVED] == (uint32_t)rx.count &&
-            credit->counters[TX_DROPPED] == before[TX_DROPPED] && credit->counters[TX_FAILED] == before[TX_FAILED] &&
-            credit->counters[RX_DROPPED] == before[RX_DROPPED];
+            board_matches(before, credit->counters, (uint32_t)confirmed, (uint32_t)rx.count);
         if (!ok) fprintf(stderr, "CAN loopback accounting mismatch\n");
     }
     for (int i = 0; i < SLOTS; i++) if (slots[i].transfer) libusb_free_transfer(slots[i].transfer);
@@ -568,6 +585,7 @@ static bool read_int(const char *argument, int max, int *result)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--check-accounting") == 0) return check_accounting() ? 0 : 1;
     int seconds, window;
     if ((argc != 4 && argc != 5) || (argc == 5 && strcmp(argv[4], "trace-status") != 0) ||
         !read_int(argv[1], 300, &seconds) || !read_int(argv[2], 96, &window) ||
