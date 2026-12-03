@@ -1,9 +1,27 @@
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using LibUsbDotNet;
 using LibUsbDotNet.LibUsb;
 using LibUsbDotNet.Main;
 using UsbSharp.Benchmarks;
+
+if (args is ["--identity"])
+{
+    var library = typeof(UsbSharp.UsbDevice).Assembly;
+    using var file = File.OpenRead(library.Location);
+    Console.WriteLine(JsonSerializer.Serialize(new
+    {
+        UsbSharpVersion = library.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion,
+        UsbSharpSha256 = Convert.ToHexString(SHA256.HashData(file)),
+        Framework = RuntimeInformation.FrameworkDescription,
+        Architecture = RuntimeInformation.ProcessArchitecture.ToString(),
+        BenchmarkVersion = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+    }));
+    return 0;
+}
 
 if (args.Length is < 2 or > 3 || !int.TryParse(args[1], out int seconds) || seconds is < 1 or > 300 ||
     !(args is ["usbsharp", _] or ["libusbdotnet", _, _]))

@@ -24,3 +24,38 @@
 ```powershell
 ./scripts/compare-libusbdotnet.ps1 -LibUsbDll artifacts/libusb-c/libusb-1.0.dll -Report artifacts/comparison-01.jsonl
 ```
+
+## 异步传输的托管分配栈
+
+2026-12-03 使用同一块 AUS 2.0.3 板卡和上述回环负载，交替采集三对 10 秒的 `gc-verbose` 跟踪。两边分别校验 206,052 和 205,452 帧，六轮的主机与板卡计数一致，CAN0 均已恢复。报告保存被测程序集的 `AssemblyInformationalVersion`、UsbSharp DLL 的 SHA-256、运行时和进程架构，便于对照后续构建。本次使用 .NET 11.0.0 x64，程序集版本对应提交 `090566a`。[逐轮指标与分配分组](allocation-profile.jsonl)
+
+进程实际分配量除以窗口内的 USB 完成数，三轮中位数分别是 UsbSharp **1,617 B/笔**、LibUsbDotNet **763 B/笔**。下表按 `GCAllocationTick` 栈估算 UsbSharp 各部分的分配量。每个样本只归入一组，各组按轮独立归一化并取中位数。
+
+| UsbSharp 分配来源 | 估算 B/笔 |
+|---|---:|
+| 请求对象、事件、托管句柄、请求结果任务等存储 | 300 |
+| `UsbDevice` 投递及查询所用的闭包和委托 | 275 |
+| `EventCompletionCoordinator.RunAsync` 异步状态机 | 224 |
+| 线程池等待注册 | 158 |
+| 等待信号对象及其任务 | 123 |
+| `UsbDevice.CompleteRequestAsync` 收尾状态机 | 123 |
+| 支持取消的等待任务 | 89 |
+| 回环基准自身 | 245 |
+
+LibUsbDotNet 路径里，库内部约 360 B/笔，对照程序的异步适配器约 156 B/笔，回环基准自身约 254 B/笔。类型名可能随运行时和 JIT 内联变化，逐轮报告保留了无法归因的样本。下一项可以单独比较 `TransferAsyncCore` 的闭包与委托分配，再核对取消、关闭排空、CPU 和 P99。表中数值是采样估算，实际可节省的字节数需要改动前后实测。
+
+从仓库根目录运行以下命令采集一对。`--detail` 按最近的库或基准栈帧及分配类型归类，脚本只统计回环测量窗口内的事件。
+
+```powershell
+dotnet build benchmarks/UsbSharp.LibUsbDotNetComparison -c Release
+$app = 'benchmarks/UsbSharp.LibUsbDotNetComparison/bin/Release/net11.0-windows/UsbSharp.LibUsbDotNetComparison.dll'
+dotnet $app --identity
+foreach ($mode in 'usbsharp','libusbdotnet') {
+    $runArgs = @($app, $mode, '10')
+    if ($mode -eq 'libusbdotnet') { $runArgs += 'artifacts/libusb-c/libusb-1.0.dll' }
+    $trace = "artifacts/$mode-alloc.nettrace"
+    ./artifacts/profile-tools/dotnet-trace.exe collect --profile gc-verbose --providers 'UsbSharp-Benchmark:0xFFFFFFFFFFFFFFFF:4' --output $trace --show-child-io -- dotnet @runArgs
+    if ($LASTEXITCODE) { throw "$mode 采集失败" }
+    dotnet run --file scripts/report-event-profile.cs -- $trace --detail
+}
+```
