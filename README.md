@@ -164,6 +164,8 @@ uint current = device.GetPipeTimeoutMilliseconds(input);
 
 ## 关闭设备
 
+使用自定义 `MemoryManager<byte>` 时，`Unpin()` 返回后，请求才能退出排空计数。在回调内直接调用所属设备的 `Dispose()` 会抛出 `InvalidOperationException`。需要关闭设备时可以在回调内发起 `DisposeAsync()`，将返回值交给回调外的调用者等待。
+
 `UsbDevice` 支持 `IDisposable` 和 `IAsyncDisposable`，可以使用 `using` 或 `await using`。关闭顺序为：停止接纳 → 对本会话文件调用 CancelIoEx → 等待全部请求及其资源收尾 → WinUsb_Free → 关闭文件。同步和异步管道读写都参与排空。同步调用者也应处理关闭中止读取或写入时返回的 `UsbException`（Win32 错误 995）。
 
 `IsDisposed` 为 true 表示已经停止接纳新操作；`Dispose` 返回或 `DisposeAsync` 完成才表示关闭流程结束。并发和重复关闭共用一次收尾；关闭错误也由后续调用继续观察。请求自己的传输错误由请求 Task 报告，不会仅因请求被取消而使设备关闭失败。

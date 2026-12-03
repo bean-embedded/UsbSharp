@@ -39,6 +39,7 @@ internal static unsafe class DeviceLifetimeTests
         ("AsyncPipes: 挂起读取写入指定切片并返回短读长度", ReadSlice),
         ("AsyncPipes: 写入只读切片并报告短写，不补发", WriteSlice),
         ("AsyncPipes: Pin 内关闭会话时不再投递已准备请求", CloseDuringPin),
+        ("Lifetime: 在立即及挂起完成的 Unpin 中拒绝同步关闭并允许发起异步关闭", UnpinClose),
         ("Lifetime: 空闲异步关闭不调用取消", Idle),
         ("Lifetime: 取消返回后保留内存和两个句柄直到请求收尾", ShutdownOrder),
         ("Lifetime: 同步 Dispose 等待原生请求结束", SynchronousClose),
@@ -772,6 +773,34 @@ internal static unsafe class DeviceLifetimeTests
         Check.Equal(0, request.Result());
     }
 
+    private static void UnpinClose()
+    {
+        foreach (bool immediate in new[] { true, false })
+        {
+            using var fake = new FakeDevice();
+            Request request = fake.CreateRequest();
+            request.Immediate = immediate;
+            if (immediate) request.CompletionError = 0;
+            Task? close = null;
+            request.Memory.BeforeUnpin = () =>
+            {
+                Check.Throws<InvalidOperationException>(fake.Device.Dispose);
+                close = fake.Device.DisposeAsync().AsTask();
+                Check.True(!close.IsCompleted);
+            };
+            var transfer = Task.Run(() => request.Start());
+            if (!immediate)
+            {
+                Check.True(SpinWait.SpinUntil(() => Volatile.Read(ref request.Task) is not null, 5000));
+                request.Complete();
+            }
+            Finish(transfer);
+            Finish(close!);
+            Check.Equal(1, request.Memory.UnpinCalls);
+            Check.Equal(1, fake.FreeCalls);
+        }
+    }
+
     private static void Context()
     {
         using var fake = new FakeDevice();
@@ -1108,7 +1137,7 @@ internal static unsafe class DeviceLifetimeTests
         private GCHandle _pin;
         internal int PinCalls, UnpinCalls;
         internal bool ThrowPin, NativeSubmissionStarted;
-        internal Action? BeforePin;
+        internal Action? BeforePin, BeforeUnpin;
         internal bool IsPinned => _pin.IsAllocated;
         public override Span<byte> GetSpan() => _data;
         public override MemoryHandle Pin(int elementIndex = 0)
@@ -1121,6 +1150,7 @@ internal static unsafe class DeviceLifetimeTests
         }
         public override void Unpin()
         {
+            BeforeUnpin?.Invoke();
             if (NativeSubmissionStarted)
                 owner.CheckLive();
             _pin.Free();

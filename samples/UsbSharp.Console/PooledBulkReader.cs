@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Buffers;
 
 namespace UsbSharp.Samples;
@@ -22,6 +23,7 @@ internal static class PooledBulkReader
         var pending = new Task<int>?[depth];
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         Exception? failure = null;
+        ExceptionDispatchInfo? readFailure = null;
         try
         {
             for (int slot = 0; slot < depth; slot++)
@@ -35,8 +37,6 @@ internal static class PooledBulkReader
                 stop.Token.ThrowIfCancellationRequested();
                 int count = await pending[current]!.ConfigureAwait(false);
                 pending[current] = null;
-                if ((uint)count > (uint)blockSize)
-                    throw new InvalidDataException($"读取返回 {count} B，请求长度为 {blockSize} B。");
                 stop.Token.ThrowIfCancellationRequested();
                 if (count > 0)
                     await consume(buffers[current].AsMemory(0, count), stop.Token).ConfigureAwait(false);
@@ -48,6 +48,11 @@ internal static class PooledBulkReader
         catch (Exception error)
         {
             failure = error;
+            if (error is OperationCanceledException && Volatile.Read(ref readFailure) is { } original)
+            {
+                failure = original.SourceException;
+                original.Throw();
+            }
             throw;
         }
         finally
@@ -70,7 +75,24 @@ internal static class PooledBulkReader
         {
             stop.Token.ThrowIfCancellationRequested();
             // ArrayPool 的数组可能比请求大。只把本次 I/O 的范围交给库。
-            pending[slot] = read(buffers[slot].AsMemory(0, blockSize), stop.Token);
+            pending[slot] = ReadSlotAsync(buffers[slot].AsMemory(0, blockSize));
+        }
+
+        async Task<int> ReadSlotAsync(Memory<byte> buffer)
+        {
+            try
+            {
+                int count = await read(buffer, stop.Token).ConfigureAwait(false);
+                if ((uint)count > (uint)blockSize)
+                    throw new InvalidDataException($"读取返回 {count} B，请求长度为 {blockSize} B。");
+                return count;
+            }
+            catch (Exception error) when (!stop.IsCancellationRequested)
+            {
+                Interlocked.CompareExchange(ref readFailure, ExceptionDispatchInfo.Capture(error), null);
+                await stop.CancelAsync().ConfigureAwait(false);
+                throw;
+            }
         }
     }
 }
