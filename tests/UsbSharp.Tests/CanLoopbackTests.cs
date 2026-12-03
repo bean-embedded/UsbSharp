@@ -6,6 +6,13 @@ internal static class CanLoopbackTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("libusb: 在打开设备前拒绝零个或多个匹配项", () =>
+        {
+            Check.Throws<IOException>(() => NativeLibUsb.SelectSingleBoard([1, 2], _ => true));
+            Check.Throws<IOException>(() => NativeLibUsb.SelectSingleBoard([1, 2], _ => false));
+            Check.Equal((nint)2, NativeLibUsb.SelectSingleBoard([1, 2], d => d == 2));
+        }),
+        ("Loopback: 预备阶段投递的回读仍校验，但不计入窗口延迟", () => LatencyWindowTest.RunAsync().GetAwaiter().GetResult()),
         ("Loopback: 分片普通 RX、无载荷 echo 和重复序号", MixedFrames),
         ("回归报告：五轮中位数与边界，排除预热，吞吐下降 10% 时告警", CompareThroughput),
         ("回归报告：固件、位置、电源计划或单轮负载变化时拒绝比较", RejectDifferentConfig),
