@@ -14,6 +14,7 @@ internal static class CanLoopbackTests
         ("长稳：比较非重叠的关闭后样本，排除初始化和单次尖峰", SoakResourceChange),
         ("长稳：恢复完成才结束本轮，丢帧时保留已完成记录", SoakReportIntegrity),
         ("长稳：取消后等待清理，报告可在运行中读取", SoakCancellation),
+        ("Loopback: 实机 0x83 长度冲突时保留证据，不应用尾部额度或推进序号", InvalidStatusLength),
         ("Loopback: 仅应用当前会话增量，支持跳号与序列回绕", CreditSequence),
     ];
 
@@ -162,6 +163,27 @@ internal static class CanLoopbackTests
         Check.Equal(176L, receiver.WireBytes);
         rx[^1]++;
         Check.Throws<InvalidDataException>(() => receiver.Accept(rx, 4));
+    }
+
+    private static void InvalidStatusLength()
+    {
+        // 第 28 轮的原始 22 B。头部声明包长 14 B、零条记录，末尾却有一条完整的 credit 记录。
+        const string captured = "444302000E001BD64B431FD2AF190100040001000000";
+        byte[] packet = Convert.FromHexString(captured);
+        byte[] sync = Convert.FromHexString("1BD64B431FD2AF1901006000000000006000");
+        var credits = CanCredits.FromReply(sync, 0x434BD61B);
+        credits.Reserve(1);
+        var error = Check.Throws<InvalidDataException>(() => credits.Accept(packet));
+        Check.True(error.Message.Contains(captured));
+        Check.Equal(95, credits.Available);
+
+        // 同一序号的合法包仍可接纳一次。若坏包已推进序号，这里就收不到额度。
+        packet[3] = 1;
+        BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(4), (ushort)packet.Length);
+        credits.Accept(packet);
+        credits.Accept(packet);
+        Check.Equal(96, credits.Available);
+        Check.Throws<InvalidDataException>(() => credits.Accept([0x44]));
     }
 
     private static void CreditSequence()

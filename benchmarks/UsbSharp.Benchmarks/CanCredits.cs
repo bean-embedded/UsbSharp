@@ -38,7 +38,11 @@ internal sealed class CanCredits
     internal void Accept(ReadOnlySpan<byte> data)
     {
         if (data.Length < 14 || U16(data) != 0x4344 || data[2] != 2 || U16(data[4..]) != data.Length)
-            throw new InvalidDataException("0x83 状态包头或长度无效。");
+        {
+            string declared = data.Length >= 6 ? U16(data[4..]).ToString() : "未知";
+            throw new InvalidDataException($"0x83 状态包头或长度无效，实收 {data.Length} B，声明 {declared} B。" +
+                $"当前会话 0x{Session:X8}，下一序号 0x{_nextSequence:X8}，数据 {Convert.ToHexString(data)}。");
+        }
         uint sequence = U32(data[10..]);
         if (U32(data[6..]) != Session || unchecked((int)(sequence - _nextSequence)) < 0) return;
         int records = data[3], delta = 0;
