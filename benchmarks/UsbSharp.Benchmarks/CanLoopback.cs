@@ -1,7 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Security.Cryptography;
-using UsbSharp.Discovery;
 
 namespace UsbSharp.Benchmarks;
 
@@ -28,8 +27,7 @@ internal sealed class CanLoopback
 
     internal static async Task<CanRun> RunAsync(int seconds, int window, bool? rawIoOverride, string? nativeDll, CancellationToken token)
     {
-        var devices = UsbDeviceEnumerator.Enumerate(new Guid("1d4b2365-4749-48ea-b38a-7c6fdddd7e26"));
-        if (devices.Count != 1) throw new IOException($"需要一台 USB2CANFD-S，当前找到 {devices.Count} 台。");
+        var deviceInfo = Usb2CanFdBoard.FindSingle();
         if (nativeDll is not null)
         {
             bool nativeRawIo = rawIoOverride ?? false;
@@ -37,7 +35,7 @@ internal sealed class CanLoopback
             return await new CanLoopback(native.BulkAsync, $"libusb {native.Version}", nativeRawIo).RunBoardAsync(seconds, window, token);
         }
 
-        await using var device = UsbDevice.Open(devices[0].DevicePath);
+        await using var device = UsbDevice.Open(deviceInfo.DevicePath);
         byte[] descriptor = new byte[18];
         if (device.ReadDescriptor(1, 0, 0, descriptor) != 18 ||
             BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(8)) != 0x34B7 ||

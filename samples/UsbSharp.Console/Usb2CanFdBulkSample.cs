@@ -1,28 +1,16 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using UsbSharp;
-using UsbSharp.Discovery;
 
 internal static class Usb2CanFdBulkSample
 {
     // 单路 App 在 Windows 上注册的 Vendor 设备接口类，可用 enumerate 列出实例。
-    internal static readonly Guid InterfaceClass = new("1d4b2365-4749-48ea-b38a-7c6fdddd7e26");
     private const int TimeoutMs = 3000;
 
     internal static async Task RunAsync(string? path)
     {
-        await using var device = UsbDevice.Open(path ?? FindSinglePath());
+        await using var device = UsbDevice.Open(path ?? Usb2CanFdBoard.FindSingle().DevicePath);
         await VerifyAsync(device);
-    }
-
-    internal static string FindSinglePath()
-    {
-        var devices = UsbDeviceEnumerator.Enumerate(InterfaceClass);
-        if (devices.Count == 0)
-            throw new IOException("未找到 USB2CANFD-S 的 WinUSB 接口。可在监听命令中指定已知设备路径等候接入。");
-        if (devices.Count > 1)
-            throw new IOException($"发现多个候选接口。请用 enumerate {InterfaceClass} 列出路径，再指定一台设备。");
-        return devices[0].DevicePath;
     }
 
     internal static async Task<UsbEndpoint> VerifyAsync(UsbDevice device)

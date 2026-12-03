@@ -5,7 +5,23 @@ internal static class Usb2CanFdWatchSample
 {
     internal static async Task RunAsync(string? path, CancellationToken stop)
     {
-        var target = new UsbDeviceInfo(path ?? Usb2CanFdBulkSample.FindSinglePath(), Usb2CanFdBulkSample.InterfaceClass);
+        if (path is null)
+        {
+            await WatchTargetAsync(Usb2CanFdBoard.FindSingle(), stop);
+            return;
+        }
+
+        // 指定的路径可能尚未接入。按两版接口类监听，只有路径匹配时才打开设备。
+        using var listening = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        var current = WatchTargetAsync(new UsbDeviceInfo(path, Usb2CanFdBoard.CurrentClass), listening.Token);
+        var legacy = WatchTargetAsync(new UsbDeviceInfo(path, Usb2CanFdBoard.LegacyClass), listening.Token);
+        await Task.WhenAny(current, legacy);
+        await listening.CancelAsync();
+        await Task.WhenAll(current, legacy);
+    }
+
+    private static async Task WatchTargetAsync(UsbDeviceInfo target, CancellationToken stop)
+    {
         var connection = new UsbDeviceConnection(target);
         Task<int>? waiting = null;
         long readGeneration = 0;

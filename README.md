@@ -200,7 +200,7 @@ dotnet run --project samples/UsbSharp.Console -- open '实际设备接口路径'
 `watch <设备接口类 GUID> [秒]` 启动时列出已连接的设备，随后打印每次变化和连接编号。省略秒数时可按 Ctrl+C 结束。用 DM-USB2CANFD-S 验证启动与退出可以直接执行以下命令，板卡保持连接即可。
 
 ```powershell
-dotnet run -c Release --project samples/UsbSharp.Console -- watch 1d4b2365-4749-48ea-b38a-7c6fdddd7e26 5
+dotnet run -c Release --project samples/UsbSharp.Console -- watch cdb3b5ad-293b-4663-aa36-1aae46463776 5
 ```
 
 库调用入口是 `UsbDeviceWatcher.WatchAsync`。首次发现的板卡显示 `Present #1`，移除后显示 `Removed #1`，重新插入时显示带新编号的 `Arrived`。[事件与重扫约定](docs/开发进度.md#阶段-07-第一批无窗口设备接口监听)
@@ -221,7 +221,7 @@ dotnet run -c Release --project samples/UsbSharp.Console -- usb2canfd-watch 5
 dotnet run -c Release --project samples/UsbSharp.Console -- usb2canfd-bulk
 ```
 
-接入多台时，先用 `enumerate 1d4b2365-4749-48ea-b38a-7c6fdddd7e26` 列出路径，再将选中的完整路径作为 `usb2canfd-bulk` 的第二个参数，用单引号包住。
+板卡命令自动查找新旧两种接口。接入多台时，用 `enumerate <接口类 GUID>` 列出路径，再将选中的完整路径传给 `usb2canfd-bulk`。本机 AUS 2.0.2 的接口类为 `cdb3b5ad-293b-4663-aa36-1aae46463776`，AUS 2.0.0 为 `1d4b2365-4749-48ea-b38a-7c6fdddd7e26`。
 
 示例在关联接口 1 的 `0x02` 发一条查询，在 `0x82` 收到并校验对应应答后才发下一条。每笔查询限时 3 秒。`PASS` 表示已核对实际收发长度、帧头尾、命令号、ACK、CRC 和业务载荷。两笔均通过时退出码为 `0`。
 
@@ -243,7 +243,7 @@ dotnet run -c Release --project samples/UsbSharp.Console -- usb2canfd-bulk
 下面用 DM-USB2CANFD-S 的 `0x83` 状态端点运行 5 秒。前一条命令列出板卡接口路径，将它填入第二条命令。板卡只有在已建立固件状态会话时才会上报数据，端点空闲时命令会在到期后正常退出。
 
 ```powershell
-dotnet run -c Release --project samples/UsbSharp.Console -- enumerate 1d4b2365-4749-48ea-b38a-7c6fdddd7e26
+dotnet run -c Release --project samples/UsbSharp.Console -- enumerate cdb3b5ad-293b-4663-aa36-1aae46463776
 dotnet run -c Release --project samples/UsbSharp.Console -- stream-in '实际设备接口路径' initial 83 512 4 5
 ```
 
