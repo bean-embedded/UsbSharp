@@ -35,13 +35,19 @@ if (args.Length > 0 && args[0] == "--usb2canfd-reopen")
     return await BoardReopenTests.RunAsync(args[1], rounds, args.Length == 4);
 }
 
+if (args is ["--usb2canfd-read-session", "registered" or "batch", var count] && int.TryParse(count, out int reopenCount) && reopenCount > 0)
+{
+    await ReadSessionTests.ReopenAsync(args[1] == "batch", reopenCount);
+    return 0;
+}
+
 var tests = NativeTests.Cases.Concat(DiscoveryTests.Cases).Concat(DeviceTests.Cases)
     .Concat(EndpointTests.Cases).Concat(DescriptorTests.Cases)
     .Concat(ControlTransferTests.Cases).Concat(PipeTransferTests.Cases)
     .Concat(OverlappedRequestTests.Cases).Concat(EventCompletionTests.Cases)
     .Concat(DeviceLifetimeTests.Cases).Concat(AssociatedInterfaceTests.Cases)
     .Concat(Usb2CanFdProtocolTests.Cases).Concat(DeviceWatcherTests.Cases)
-    .Concat(BulkInBenchmarkTests.Cases).Concat(CanLoopbackTests.Cases).Concat(PooledBulkReaderTests.Cases).ToArray();
+    .Concat(BulkInBenchmarkTests.Cases).Concat(CanLoopbackTests.Cases).Concat(PooledBulkReaderTests.Cases).Concat(ReadSessionTests.Cases).ToArray();
 int failures = 0;
 foreach (var test in tests)
 {
