@@ -31,11 +31,19 @@ internal sealed class CanLoopback
         if (nativeDll is not null)
         {
             bool nativeRawIo = rawIoOverride ?? false;
-            using var native = new NativeLibUsb(nativeDll, nativeRawIo);
-            return await new CanLoopback(native.BulkAsync, $"libusb {native.Version}", nativeRawIo).RunBoardAsync(seconds, window, token);
+            var native = new NativeLibUsb(nativeDll, nativeRawIo);
+            return await CanCleanup.RunAsync(() => new CanLoopback(native.BulkAsync, $"libusb {native.Version}", nativeRawIo)
+                .RunBoardAsync(seconds, window, token), errors => errors.TryAsync("关闭 libusb", () =>
+                { native.Dispose(); return Task.CompletedTask; }));
         }
 
-        await using var device = UsbDevice.Open(deviceInfo.DevicePath);
+        var device = UsbDevice.Open(deviceInfo.DevicePath);
+        return await CanCleanup.RunAsync(() => RunUsbSharpAsync(device, seconds, window, rawIoOverride, token),
+            errors => errors.TryAsync("关闭 WinUSB", () => device.DisposeAsync().AsTask()));
+    }
+
+    private static async Task<CanRun> RunUsbSharpAsync(UsbDevice device, int seconds, int window, bool? rawIoOverride, CancellationToken token)
+    {
         byte[] descriptor = new byte[18];
         if (device.ReadDescriptor(1, 0, 0, descriptor) != 18 ||
             BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(8)) != 0x34B7 ||
@@ -52,8 +60,12 @@ internal sealed class CanLoopback
         bool previous = device.GetPipePolicy(rx, UsbBooleanPipePolicy.RawIo);
         bool rawIo = rawIoOverride ?? previous;
         if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, rawIo);
-        try { return await new CanLoopback(Transfer, "UsbSharp", rawIo).RunBoardAsync(seconds, window, token); }
-        finally { if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, previous); }
+        return await CanCleanup.RunAsync(() => new CanLoopback(Transfer, "UsbSharp", rawIo).RunBoardAsync(seconds, window, token),
+            errors => errors.TryAsync("恢复 RAW_IO", () =>
+            {
+                if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, previous);
+                return Task.CompletedTask;
+            }));
 
         Task<int> Transfer(byte address, Memory<byte> buffer, CancellationToken cancellationToken)
         {
@@ -149,37 +161,38 @@ internal sealed class CanLoopback
         byte[] watchdog = await Command(23, [], 5);
         token.ThrowIfCancellationRequested();
         await WaitIdle();
-        try
+        bool? restoreEnabled = null;
+        return await CanCleanup.RunAsync(async () =>
         {
             if (watchdog[0] != 0) await Command(23, new byte[5], 0);
             bool enabled = await ReadEnabled(token);
             Console.WriteLine($"CAN0 原配置={Convert.ToHexString(original)}，enabled={enabled}，watchdog={watchdog[0]}，测试数据段={clock / 16} bit/s。");
             token.ThrowIfCancellationRequested();
-            try
+            restoreEnabled = enabled;
+            await Enable(false);
+            await Configure(loop);
+            var credit = await Sync();
+            await Enable(true);
+            var workload = new CanWorkload(firmware, clock, Convert.ToHexString(loop));
+            return await CanLoopbackStream.MeasureAsync(_bulk, _backend, _rawIo, credit, seconds, window, workload, token);
+        }, async errors =>
+        {
+            if (restoreEnabled is bool enabled)
             {
-                await Enable(false);
-                await Configure(loop);
-                var credit = await Sync();
-                await Enable(true);
-                var workload = new CanWorkload(firmware, clock, Convert.ToHexString(loop));
-                return await CanLoopbackStream.MeasureAsync(_bulk, _backend, _rawIo, credit, seconds, window, workload, token);
-            }
-            finally
-            {
-                try
+                await errors.TryAsync("停止 CAN0 并等待空闲", async () =>
                 {
                     await Enable(false);
                     try { await WaitIdle(); }
                     catch (TimeoutException) { await Command(15, [0], 0); }
-                }
-                finally
+                });
+                await errors.TryAsync("恢复 CAN0 位定时和使能状态", async () =>
                 {
                     await Configure(original);
                     await Enable(enabled);
-                }
-                Console.WriteLine($"CAN0 原位定时及模式已读回，使能状态已恢复为 {enabled}。");
+                    Console.WriteLine($"CAN0 原位定时及模式已读回，使能状态已恢复为 {enabled}。");
+                });
             }
-        }
-        finally { if (watchdog[0] != 0) await Command(23, watchdog, 0); }
+            if (watchdog[0] != 0) await errors.TryAsync("恢复看门狗", () => Command(23, watchdog, 0));
+        });
     }
 }
