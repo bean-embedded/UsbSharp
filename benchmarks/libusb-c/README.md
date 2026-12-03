@@ -26,3 +26,5 @@ $bench = ./benchmarks/libusb-c/build.ps1 -LibUsbRoot 'artifacts/libusb-1.0.30'
 上一轮 .NET P/Invoke 调用同一 DLL 的 CPU 时间为 3.73–4.39 s（开）和 4.08–4.34 s（关）。两者吞吐接近。C 版同时改变了 transfer 复用和完成调度，CPU 差值反映两套基准的整体开销。上一轮结果见 [PR #25](https://github.com/bean-embedded/UsbSharp/pull/25)。
 
 原生接口参考 [libusb 异步 I/O](https://libusb.sourceforge.io/api-1.0/group__libusb__asyncio.html) 和 [v1.0.30 头文件](https://github.com/libusb/libusb/blob/v1.0.30/libusb/libusb.h)。
+
+诊断 `0x83` 状态包时，在上述命令末尾加 `trace-status`，例如 `& $bench 60 14 raw-off trace-status`。程序在每次向 libusb 提交 `0x83` 读取前用 `A5` 填满接收区，收到完成通知后按实际长度解析。遇到无效包会输出长度、当前会话、下一序号及原始字节，排空并恢复 CAN0。异步缓冲区从提交至回调返回的所有权规则见 [libusb 异步 I/O 文档](https://libusb.sourceforge.io/api-1.0/group__libusb__asyncio.html)。
