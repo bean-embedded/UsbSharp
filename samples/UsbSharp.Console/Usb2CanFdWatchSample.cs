@@ -23,7 +23,7 @@ internal static class Usb2CanFdWatchSample
     private static async Task WatchTargetAsync(UsbDeviceInfo target, CancellationToken stop)
     {
         var connection = new UsbDeviceConnection(target);
-        Task<int>? waiting = null;
+        Task waiting = Task.CompletedTask;
         long readGeneration = 0;
         try
         {
@@ -41,9 +41,8 @@ internal static class Usb2CanFdWatchSample
                     }
                     if (change.Generation >= readGeneration)
                     {
-                        var previous = waiting;
-                        waiting = null;
-                        await ObserveReadAsync(previous);
+                        await waiting;
+                        waiting = Task.CompletedTask;
                     }
                     continue;
                 }
@@ -53,18 +52,14 @@ internal static class Usb2CanFdWatchSample
                     var device = await connection.ApplyAsync(change);
                     if (device is null) continue;
                     // 若直接收到更高编号的到达，ApplyAsync 也已排空上一代。
-                    if (waiting is not null)
-                    {
-                        var previous = waiting;
-                        waiting = null;
-                        await ObserveReadAsync(previous);
-                    }
+                    await waiting;
                     var input = await Usb2CanFdBulkSample.VerifyAsync(device);
                     // 两条应答已收齐。没有下一条命令时，0x82 上的读取通常会一直挂起。
                     device.SetPipeTimeoutMilliseconds(input, 0);
                     readGeneration = change.Generation;
-                    waiting = device.ReadAsync(input, new byte[Usb2CanFdProtocol.MaxReplySize]);
-                    Console.WriteLine(waiting.IsCompleted ? "0x82 读取已结束。" : "0x82 读取已挂起。");
+                    var read = device.ReadAsync(input, new byte[Usb2CanFdProtocol.MaxReplySize]);
+                    if (!read.IsCompleted) Console.WriteLine($"连接 #{readGeneration} 的 0x82 读取已挂起。");
+                    waiting = ObserveReadAsync(read, readGeneration, Console.Out, Console.Error);
                 }
                 catch (UsbException error) when (IsDisconnectError(error))
                 {
@@ -76,20 +71,23 @@ internal static class Usb2CanFdWatchSample
         finally
         {
             try { await connection.DisposeAsync(); }
-            finally { await ObserveReadAsync(waiting); }
+            finally { await waiting; }
         }
     }
 
     // 路径消失、设备故障/断连或请求被中止都可能先于 PnP 移除通知到达。
     private static bool IsDisconnectError(UsbException error) => error.NativeErrorCode is 2 or 31 or 433 or 995 or 1167;
 
-    private static async Task ObserveReadAsync(Task<int>? waiting)
+    // 读取完成即报告。设备通知仍由原来的 await foreach 顺序消费。
+    internal static async Task ObserveReadAsync(Task<int> read, long generation, TextWriter output, TextWriter errors)
     {
-        if (waiting is null) return;
-        try { Console.WriteLine($"0x82 读取已收尾，返回 {await waiting} B。"); }
-        catch (UsbException error) when (IsDisconnectError(error))
+        int count;
+        try { count = await read.ConfigureAwait(false); }
+        catch (Exception error)
         {
-            Console.WriteLine($"0x82 读取已收尾，{error.Message}");
+            errors.WriteLine($"连接 #{generation} 的 0x82 读取结束，{error.Message}");
+            return;
         }
+        output.WriteLine($"连接 #{generation} 的 0x82 读取结束，返回 {count} B。");
     }
 }

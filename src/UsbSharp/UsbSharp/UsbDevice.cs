@@ -314,6 +314,8 @@ namespace UsbSharp
                 ObjectDisposedException.ThrowIf(IsDisposed, this);
                 if (value > byte.MaxValue || index > byte.MaxValue || !buffer.IsEmpty)
                     throw new ArgumentException("SET_INTERFACE 需要单字节设置值、接口号及空数据阶段。");
+                if (s_unpinOwners?.Contains(this) == true)
+                    throw new InvalidOperationException("Unpin 回调内不能同步切换所属设备的接口。请在回调返回后切换。");
                 SetAlternateSettingCore(null, (byte)value, setSetting ?? WinUsbNative.WinUsb_SetCurrentAlternateSetting,
                     abortPipe ?? WinUsbNative.WinUsb_AbortPipe).GetAwaiter().GetResult();
                 return 0;

@@ -8,6 +8,8 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../samples/UsbSharp.Console/Usb2CanFdWatchSample.cs" Link="Usb2CanFdWatchSample.cs" />
+    <Compile Include="../../samples/UsbSharp.Console/Usb2CanFdBulkSample.cs" Link="Usb2CanFdBulkSample.cs" />
     <Compile Include="../../samples/UsbSharp.Console/PooledBulkReader.cs" Link="PooledBulkReader.cs" />
     <ProjectReference Include="../../benchmarks/UsbSharp.Benchmarks/UsbSharp.Benchmarks.csproj" />
     <ProjectReference Include="../../src/UsbSharp/UsbSharp/UsbSharp.csproj" />

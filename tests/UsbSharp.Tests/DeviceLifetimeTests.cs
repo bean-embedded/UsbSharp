@@ -785,6 +785,8 @@ internal static unsafe class DeviceLifetimeTests
             request.Memory.BeforeUnpin = () =>
             {
                 Check.Throws<InvalidOperationException>(fake.Device.Dispose);
+                // 在关闭开始前尝试同步 SET_INTERFACE，必须在启动管道中止或设置切换前返回。
+                Check.Throws<InvalidOperationException>(() => fake.Device.ControlTransfer(0x01, 0x0B, 1, 0, Span<byte>.Empty));
                 close = fake.Device.DisposeAsync().AsTask();
                 Check.True(!close.IsCompleted);
             };
