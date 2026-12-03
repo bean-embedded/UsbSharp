@@ -21,17 +21,20 @@ internal sealed unsafe class OverlappedRequest : IDisposable
     private readonly int _length;
     private readonly string _operation;
     private readonly byte? _pipeId;
+    private readonly UsbDevice? _unpinOwner;
     private MemoryHandle _pin;
     private NativeOverlapped* _overlapped;
     private State _state;
 
-    internal OverlappedRequest(ReadOnlyMemory<byte> buffer, string operation, byte? pipeId = null)
+    internal OverlappedRequest(ReadOnlyMemory<byte> buffer, string operation, byte? pipeId = null, UsbDevice? owner = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(operation);
         _length = buffer.Length;
         _operation = operation;
         _pipeId = pipeId;
 
+        if (owner is not null && MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(buffer, out _))
+            _unpinOwner = owner;
         MemoryHandle pin = buffer.Pin();
         ManualResetEvent? createdEvent = null;
         NativeOverlapped* allocated = null;
@@ -52,7 +55,7 @@ internal sealed unsafe class OverlappedRequest : IDisposable
         {
             NativeMemory.Free(allocated);
             try { createdEvent?.Dispose(); }
-            finally { pin.Dispose(); }
+            finally { Unpin(pin); }
             throw;
         }
     }
@@ -161,8 +164,14 @@ internal sealed unsafe class OverlappedRequest : IDisposable
         _overlapped = null;
         MemoryHandle pin = _pin;
         _pin = default;
-        try { pin.Dispose(); }
+        try { Unpin(pin); }
         finally { _event.Dispose(); }
+    }
+
+    private void Unpin(MemoryHandle pin)
+    {
+        if (_unpinOwner is null) pin.Dispose();
+        else _unpinOwner.UnpinCustomBuffer(pin);
     }
 
     public void Dispose()

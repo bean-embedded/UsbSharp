@@ -604,7 +604,7 @@ namespace UsbSharp
                 },
                 // WinUsb_GetOverlappedResult 使用 WinUsb_Initialize 返回的初始接口，直到请求收尾都有效。
                 (NativeOverlapped* overlapped, out uint count) => query(_interfaceHandle, overlapped, out count),
-                pipeId, registerWait, cancellationToken, cancel);
+                pipeId, registerWait, cancellationToken, cancel, this);
             // 协调器在第一次异步等待前已尝试投递，因此可在此读取接纳结果。
             return admitted ? CompleteRequestAsync(request, state, pipeId) : request;
         }
@@ -642,10 +642,22 @@ namespace UsbSharp
             }
         }
 
+        [ThreadStatic] private static Stack<UsbDevice>? s_unpinOwners;
+
+        internal void UnpinCustomBuffer(MemoryHandle pin)
+        {
+            var owners = s_unpinOwners ??= new();
+            owners.Push(this);
+            try { pin.Dispose(); }
+            finally { owners.Pop(); }
+        }
+
         /// <summary>停止接纳，取消并等待在途管道请求，最后释放接口和文件。</summary>
         /// <remarks>会阻塞调用线程；重复或并发关闭等待同一次收尾并观察同一关闭错误。</remarks>
         public void Dispose()
         {
+            if (s_unpinOwners?.Contains(this) == true)
+                throw new InvalidOperationException("Unpin 回调内不能同步关闭所属设备。可以发起 DisposeAsync，在回调返回后等待。");
             try
             {
                 BeginClose().GetAwaiter().GetResult();

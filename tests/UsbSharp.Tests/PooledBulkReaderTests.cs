@@ -6,9 +6,37 @@ internal static class PooledBulkReaderTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("Streaming: 后槽失败取消首槽并保留原异常", () => LaterSlotFailure().GetAwaiter().GetResult()),
         ("Streaming: 按投递顺序消费短块，归还前保持缓冲区有效", () => OrderedBackpressure().GetAwaiter().GetResult()),
         ("Streaming: 消费失败后等待挂起读取结束，再归还所有槽", () => ConsumerFailure().GetAwaiter().GetResult()),
     ];
+
+    private static async Task LaterSlotFailure()
+    {
+        var pool = new TrackingPool();
+        var failure = new IOException("第二槽读取失败");
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int submitted = 0;
+        async Task<int> Read(Memory<byte> buffer, CancellationToken token)
+        {
+            if (++submitted == 2) throw failure;
+            using var registration = token.Register(() => cancelled.SetResult());
+            await drained.Task;
+            token.ThrowIfCancellationRequested();
+            return 0;
+        }
+        var run = PooledBulkReader.RunAsync(8, 2, Read, (_, _) => ValueTask.CompletedTask, default, pool);
+        try
+        {
+            await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Check.True(!run.IsCompleted && pool.Returned == 0);
+        }
+        finally { drained.SetResult(); }
+        try { await run.WaitAsync(TimeSpan.FromSeconds(5)); throw new Exception("应返回读取错误"); }
+        catch (IOException e) { Check.True(ReferenceEquals(failure, e)); }
+        Check.Equal(2, pool.Returned);
+    }
 
     private static async Task OrderedBackpressure()
     {

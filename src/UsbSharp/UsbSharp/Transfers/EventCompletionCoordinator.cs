@@ -12,7 +12,7 @@ internal static class EventCompletionCoordinator
     internal static async Task<int> RunAsync(ReadOnlyMemory<byte> buffer, string operation,
         OverlappedRequest.SubmitNative submit, OverlappedRequest.QueryNative query,
         byte? pipeId = null, RegisterWait? registerWait = null,
-        CancellationToken cancellationToken = default, OverlappedRequest.CancelNative? cancel = null)
+        CancellationToken cancellationToken = default, OverlappedRequest.CancelNative? cancel = null, UsbDevice? owner = null)
     {
         ArgumentNullException.ThrowIfNull(submit);
         ArgumentNullException.ThrowIfNull(query);
@@ -20,7 +20,7 @@ internal static class EventCompletionCoordinator
             ArgumentNullException.ThrowIfNull(cancel);
         cancellationToken.ThrowIfCancellationRequested();
         registerWait ??= Register;
-        var request = new OverlappedRequest(buffer, operation, pipeId);
+        var request = new OverlappedRequest(buffer, operation, pipeId, owner);
         SignalWait? wait = null;
         Exception? coordinationFailure = null;
         CancellationToken waitToken = cancellationToken;
