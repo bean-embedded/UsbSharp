@@ -1,0 +1,113 @@
+diff --git a/benchmarks/UsbSharp.Benchmarks/CanLoopback.cs b/benchmarks/UsbSharp.Benchmarks/CanLoopback.cs
+index 4c5f584..47a3a76 100644
+--- a/benchmarks/UsbSharp.Benchmarks/CanLoopback.cs
++++ b/benchmarks/UsbSharp.Benchmarks/CanLoopback.cs
+@@ -51,6 +51,7 @@ internal sealed class CanLoopback
+             }));
+         run = run with { StopTimingMilliseconds = timeline.GetTiming(useWorkers) };
+         Console.WriteLine(JsonSerializer.Serialize(run));
++        UsbSharp.Transfers.DrainProbe.Print();
+         return run;
+     }
+
+diff --git a/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs b/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs
+index 513b0a9..02838de 100644
+--- a/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs
++++ b/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs
+@@ -213,6 +213,7 @@ internal static class CanLoopbackStream
+         finally
+         {
+             drainStarted = Stopwatch.GetTimestamp();
++            UsbSharp.Transfers.DrainProbe.Begin(drainStarted);
+             if (timeline is not null) timeline.CancelStarted = drainStarted;
+             await errors.TryAsync("取消在途传输", stop.CancelAsync);
+             if (timeline is not null) timeline.StopNotified = Stopwatch.GetTimestamp();
+@@ -224,6 +225,7 @@ internal static class CanLoopbackStream
+             await errors.DrainAsync("0x81", read.AsTask(), stop.Token);
+             await errors.DrainAsync("0x83", update.AsTask(), stop.Token);
+             await errors.DrainAsync("0x01", write.AsTask(), stop.Token);
++            UsbSharp.Transfers.DrainProbe.End();
+             errors.ThrowIfFailed();
+         }
+         long drained = Stopwatch.GetTimestamp();
+diff --git a/benchmarks/UsbSharp.Benchmarks/CanPipeWorkers.cs b/benchmarks/UsbSharp.Benchmarks/CanPipeWorkers.cs
+index 1e52fe3..7886cdf 100644
+--- a/benchmarks/UsbSharp.Benchmarks/CanPipeWorkers.cs
++++ b/benchmarks/UsbSharp.Benchmarks/CanPipeWorkers.cs
+@@ -1,5 +1,6 @@
+ using System.Runtime.ExceptionServices;
+ using System.Diagnostics;
++using UsbSharp.Transfers;
+
+ namespace UsbSharp.Benchmarks;
+
+@@ -24,7 +25,7 @@ internal sealed class CanPipeWorkers : IDisposable
+                 device.SetPipeTimeoutMilliseconds(endpoint, endpoint.IsIn ? 250u : 3000u);
+                 workers._restore.Add(() => device.SetPipeTimeoutMilliseconds(endpoint, original));
+                 var pipe = new Pipe(address, (buffer, stop) =>
+-                    device.TransferWhileRunning(endpoint, buffer.Span, stop), workers.Wake);
++                    device.TransferWhileRunning(endpoint, buffer.Span, stop), workers.Wake, endpoint);
+                 workers._pipes.Add(address, pipe);
+                 workers._abort.Add(() => pipe.IsCompleted ? Task.CompletedTask : device.AbortPipeAsync(endpoint));
+             }
+@@ -79,7 +80,7 @@ internal sealed class CanPipeWorkers : IDisposable
+         private volatile bool _closing;
+         internal bool IsCompleted => _done.IsSet;
+
+-        internal Pipe(byte address, Func<Memory<byte>, CancellationToken, int> transfer, Action wake)
++        internal Pipe(byte address, Func<Memory<byte>, CancellationToken, int> transfer, Action wake, UsbEndpoint? endpoint = null)
+         {
+             _thread = new Thread(Run) { IsBackground = true, Name = $"CAN Bulk 0x{address:X2}" };
+             _thread.Start();
+@@ -103,6 +104,8 @@ internal sealed class CanPipeWorkers : IDisposable
+                     }
+                     catch (Exception ex) { _error = ExceptionDispatchInfo.Capture(ex); }
+                     _done.Set();
++                    if (endpoint is not null && _stop.IsCancellationRequested)
++                        DrainProbe.Mark(endpoint.PipeId, endpoint, DrainProbe.Point.Published);
+                     wake();
+                 }
+             }
+diff --git a/src/UsbSharp/UsbSharp/UsbDevice.PipeRecovery.cs b/src/UsbSharp/UsbSharp/UsbDevice.PipeRecovery.cs
+index 3307ba1..1d7eea6 100644
+--- a/src/UsbSharp/UsbSharp/UsbDevice.PipeRecovery.cs
++++ b/src/UsbSharp/UsbSharp/UsbDevice.PipeRecovery.cs
+@@ -1,6 +1,7 @@
+ using System.Runtime.ExceptionServices;
+ using System.Runtime.InteropServices;
+ using UsbSharp.Interop;
++using UsbSharp.Transfers;
+
+ namespace UsbSharp;
+
+@@ -73,8 +74,11 @@ public sealed partial class UsbDevice
+
+         void Run(AbortPipeNative operation, string name)
+         {
+-            if (!operation(state.Handle, endpoint.PipeId))
+-                throw new UsbException(name, Marshal.GetLastPInvokeError(), endpoint.PipeId);
++            DrainProbe.Mark(endpoint.PipeId, endpoint, DrainProbe.Point.NativeEnter);
++            bool success = operation(state.Handle, endpoint.PipeId);
++            int error = success ? 0 : Marshal.GetLastPInvokeError();
++            DrainProbe.Mark(endpoint.PipeId, endpoint, DrainProbe.Point.NativeReturn);
++            if (!success) throw new UsbException(name, error, endpoint.PipeId);
+         }
+
+         void RunWhileOpen(AbortPipeNative operation, string name)
+diff --git a/src/UsbSharp/UsbSharp/UsbDevice.cs b/src/UsbSharp/UsbSharp/UsbDevice.cs
+index 3b18f60..b7122bf 100644
+--- a/src/UsbSharp/UsbSharp/UsbDevice.cs
++++ b/src/UsbSharp/UsbSharp/UsbDevice.cs
+@@ -512,8 +512,12 @@ namespace UsbSharp
+                     {
+                         int error = Marshal.GetLastPInvokeError();
+                         if (error is not (NativeConstants.ERROR_IO_INCOMPLETE or NativeConstants.ERROR_IO_PENDING))
++                        {
++                            DrainProbe.Mark(endpoint.PipeId, endpoint, DrainProbe.Point.Terminal);
+                             throw new UsbException(operation, error, endpoint.PipeId);
++                        }
+                     }
++                    DrainProbe.Mark(endpoint.PipeId, endpoint, DrainProbe.Point.Terminal);
+                     if (count > (uint)buffer.Length)
+                         throw new InvalidDataException("WinUSB 返回的管道传输长度超过缓冲区。");
+                     return (int)count;

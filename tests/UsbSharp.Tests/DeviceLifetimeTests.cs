@@ -34,6 +34,8 @@ internal static unsafe class DeviceLifetimeTests
         ("Cancel: 最终传输失败优先于取消入口失败", () => CancelOutcome(5, 31)),
         ("Cancel: 定向取消与设备关闭并发时保留句柄直到收尾", CloseDuringTargetedCancel),
         ("Cancel: 取消已完成请求不再访问原生指针", LateCancellation),
+        ("System: 真实立即读取的事件复用后，过期通知不能结束新读取", SystemPoolReuse),
+        ("System: 池化读取定向取消后，关闭会话排空其余真实 I/O", SystemPoolCancelAndClose),
         ("System: 同一命名管道的两次真实读取仅取消指定请求", SystemTargetedCancel),
         ("AsyncPipes: 公开读写拒绝无效端点和已关闭会话", PublicValidation),
         ("AsyncPipes: 挂起读取写入指定切片并返回短读长度", ReadSlice),
@@ -968,11 +970,62 @@ internal static unsafe class DeviceLifetimeTests
         Check.Equal((byte)0xA5, first.Memory.GetSpan()[0]);
     });
 
-    private static void WithSystemPipe(Action<FakeDevice, NamedPipeServerStream> run)
+    private static void SystemPoolReuse() => WithSystemPipe((fake, server) =>
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        server.WriteAsync(new byte[] { 0x41 }, deadline.Token).AsTask().GetAwaiter().GetResult();
+        var first = fake.CreateRequest();
+        first.Start(pooled: true);
+        Check.True(first.CompletedInline, "已缓冲的数据应走 ReadFile 立即完成路径。");
+        Check.Equal(1, first.Result());
+        Check.Equal((byte)0x41, first.Memory.GetSpan()[0]);
+
+        using var query = new ManualResetEventSlim();
+        var next = fake.CreateRequest();
+        next.AfterIncompleteQuery = query.Set;
+        var read = next.Start(pooled: true);
+        Check.Equal(first.SignalHandle, next.SignalHandle);
+        Check.True(!next.CompletedInline && next.Memory.IsPinned);
+        // 让上一笔的通知迟到，实际查询必须仍向 Windows 得到未完成。
+        Check.True(Kernel32Native.SetEvent(first.SignalHandle));
+        Check.True(query.Wait(TimeSpan.FromSeconds(5)));
+        Check.True(!read.IsCompleted && next.Memory.IsPinned);
+        server.WriteByte(0x42);
+        Check.Equal(1, next.Result());
+        Check.Equal((byte)0x42, next.Memory.GetSpan()[0]);
+        Check.Equal(1, first.Memory.UnpinCalls);
+        Check.Equal(1, next.Memory.UnpinCalls);
+    }, bufferSize: 4096);
+
+    private static void SystemPoolCancelAndClose() => WithSystemPipe((fake, _) =>
+    {
+        using var stop = new CancellationTokenSource();
+        var keep = fake.CreateRequest();
+        var other = fake.CreateRequest();
+        var keepRead = keep.Start(pooled: true);
+        var target = other.Start(token: stop.Token, pooled: true);
+        Check.True(!keepRead.IsCompleted && !target.IsCompleted && keep.SignalHandle != other.SignalHandle);
+        stop.Cancel();
+        AssertCanceled(target, stop.Token);
+        Check.Equal(1, other.Memory.UnpinCalls);
+        Check.True(!keepRead.IsCompleted && keep.Memory.IsPinned);
+
+        var reused = fake.CreateRequest();
+        reused.Start(pooled: true);
+        Check.Equal(other.SignalHandle, reused.SignalHandle);
+        Finish(fake.Device.DisposeAsync().AsTask());
+        Check.Equal(995, Check.Throws<UsbException>(() => keep.Result()).NativeErrorCode);
+        Check.Equal(995, Check.Throws<UsbException>(() => reused.Result()).NativeErrorCode);
+        Check.Equal(1, keep.Memory.UnpinCalls);
+        Check.Equal(1, reused.Memory.UnpinCalls);
+        Check.True(fake.File.IsClosed);
+    });
+
+    private static void WithSystemPipe(Action<FakeDevice, NamedPipeServerStream> run, int bufferSize = 0)
     {
         string name = $"UsbSharp-shutdown-{Guid.NewGuid():N}";
         using var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1,
-            PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous, bufferSize, bufferSize);
         Task connect = server.WaitForConnectionAsync();
         using SafeFileHandle file = Kernel32Native.CreateFile($@"\\.\pipe\{name}",
             NativeConstants.GENERIC_READ | NativeConstants.GENERIC_WRITE, 0, 0,
@@ -1084,14 +1137,16 @@ internal static unsafe class DeviceLifetimeTests
         internal InspectData? OnSuccessfulQuery;
         private byte* _buffer;
         internal bool Immediate, FailRegistration, ThrowSubmit;
-        internal Action? BeforeSubmitReturn, BeforeQueryReturn;
+        internal Action? BeforeSubmitReturn, BeforeQueryReturn, AfterIncompleteQuery;
         private nint _eventHandle;
+        internal nint SignalHandle => _eventHandle;
+        internal bool CompletedInline;
         private int _completionSent;
 
         internal Task<int> Start(bool empty = false, bool isRead = true, UsbEndpoint? endpoint = null,
-            ReadOnlyMemory<byte>? buffer = null, CancellationToken token = default, OverlappedRequest.CancelNative? cancel = null)
+            ReadOnlyMemory<byte>? buffer = null, CancellationToken token = default, OverlappedRequest.CancelNative? cancel = null, bool pooled = false)
             => Task = owner.Device.TransferAsyncCore(endpoint ?? (isRead ? owner.Input : owner.Output),
-                buffer ?? (empty ? Memory.Memory[..0] : Memory.Memory), isRead, owner.GetCurrent, Submit, Query, Register, token, cancel);
+                buffer ?? (empty ? Memory.Memory[..0] : Memory.Memory), isRead, owner.GetCurrent, Submit, Query, pooled ? null : Register, token, cancel);
 
         private RegisteredWaitHandle Register(WaitHandle handle, WaitOrTimerCallback callback, object state)
         {
@@ -1113,7 +1168,7 @@ internal static unsafe class DeviceLifetimeTests
             _eventHandle = overlapped->EventHandle & ~((nint)1);
             if (ThrowSubmit) throw new InvalidOperationException("模拟投递入口异常。");
             BeforeSubmitReturn?.Invoke();
-            if (owner.SystemIo) return PipeIo.ReadFile(owner.File, buffer, length, null, overlapped);
+            if (owner.SystemIo) return CompletedInline = PipeIo.ReadFile(owner.File, buffer, length, null, overlapped);
             Marshal.SetLastPInvokeError(Immediate ? 5 : SubmitError);
             return Immediate;
         }
@@ -1123,7 +1178,17 @@ internal static unsafe class DeviceLifetimeTests
             owner.CheckLive(); Check.Equal((nint)456, handle);
             Check.Equal(0, Memory.UnpinCalls);
             BeforeQueryReturn?.Invoke();
-            if (owner.SystemIo) return PipeIo.GetOverlappedResult(owner.File, overlapped, out count, false);
+            if (owner.SystemIo)
+            {
+                bool success = PipeIo.GetOverlappedResult(owner.File, overlapped, out count, false);
+                if (!success && AfterIncompleteQuery is not null)
+                {
+                    int lastError = Marshal.GetLastPInvokeError();
+                    if (lastError == NativeConstants.ERROR_IO_INCOMPLETE) AfterIncompleteQuery();
+                    Marshal.SetLastPInvokeError(lastError);
+                }
+                return success;
+            }
             count = Math.Min(3u, SubmitLength);
             int error = Volatile.Read(ref CompletionError);
             if (error == 0)

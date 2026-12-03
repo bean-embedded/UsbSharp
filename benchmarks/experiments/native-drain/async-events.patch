@@ -1,0 +1,157 @@
+diff --git a/benchmarks/UsbSharp.Benchmarks/CanLoopback.cs b/benchmarks/UsbSharp.Benchmarks/CanLoopback.cs
+index 837ea96..649e9a9 100644
+--- a/benchmarks/UsbSharp.Benchmarks/CanLoopback.cs
++++ b/benchmarks/UsbSharp.Benchmarks/CanLoopback.cs
+@@ -40,8 +40,10 @@ internal sealed class CanLoopback
+         }
+
+         var device = UsbDevice.Open(deviceInfo.DevicePath);
+-        return await CanCleanup.RunAsync(() => RunUsbSharpAsync(device, seconds, window, rawIoOverride, token, useWorkers, useEvents),
++        var run = await CanCleanup.RunAsync(() => RunUsbSharpAsync(device, seconds, window, rawIoOverride, token, useWorkers, useEvents),
+             errors => errors.TryAsync("关闭 WinUSB", () => device.DisposeAsync().AsTask()));
++        UsbSharp.Transfers.DrainProbe.Print();
++        return run;
+     }
+
+     private static async Task<CanRun> RunUsbSharpAsync(UsbDevice device, int seconds, int window, bool? rawIoOverride, CancellationToken token, bool useWorkers, bool useEvents)
+diff --git a/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs b/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs
+index 5e437f6..cd5c380 100644
+--- a/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs
++++ b/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs
+@@ -213,11 +213,13 @@ internal static class CanLoopbackStream
+         finally
+         {
+             drainStarted = Stopwatch.GetTimestamp();
++            UsbSharp.Transfers.DrainProbe.Begin(drainStarted);
+             await errors.TryAsync("取消在途传输", stop.CancelAsync);
+             if (workers is not null) await errors.TryAsync("中止同步管道", workers.AbortPendingAsync);
+             await errors.DrainAsync("0x81", read.AsTask(), stop.Token);
+             await errors.DrainAsync("0x83", update.AsTask(), stop.Token);
+             await errors.DrainAsync("0x01", write.AsTask(), stop.Token);
++            UsbSharp.Transfers.DrainProbe.End();
+             errors.ThrowIfFailed();
+         }
+         double drainMilliseconds = Stopwatch.GetElapsedTime(drainStarted).TotalMilliseconds;
+diff --git a/benchmarks/UsbSharp.Benchmarks/CanPipeWorkers.cs b/benchmarks/UsbSharp.Benchmarks/CanPipeWorkers.cs
+index 9845345..78d701f 100644
+--- a/benchmarks/UsbSharp.Benchmarks/CanPipeWorkers.cs
++++ b/benchmarks/UsbSharp.Benchmarks/CanPipeWorkers.cs
+@@ -155,6 +155,7 @@ internal sealed class CanPipeWorkers : IDisposable
+ // 普通模式保存独立 Task，工作线程模式借用端点槽，调用方在再次投递前消费结果。
+ internal interface ICanPending
+ {
++    void MarkPublished() { }
+     bool IsCompleted { get; }
+     int Result(CancellationToken token = default);
+ }
+@@ -177,7 +178,11 @@ internal readonly struct CanPending
+         if (_pipe is null) return Task;
+         try { return System.Threading.Tasks.Task.FromResult(_pipe.Result(token)); }
+         catch (OperationCanceledException ex) when (ex.CancellationToken.IsCancellationRequested)
+-        { return System.Threading.Tasks.Task.FromCanceled<int>(ex.CancellationToken); }
++        {
++            var canceled = System.Threading.Tasks.Task.FromCanceled<int>(ex.CancellationToken);
++            _pipe.MarkPublished();
++            return canceled;
++        }
+         catch (Exception ex) { return System.Threading.Tasks.Task.FromException<int>(ex); }
+     }
+ }
+diff --git a/benchmarks/UsbSharp.Benchmarks/WinUsbWaitSet.cs b/benchmarks/UsbSharp.Benchmarks/WinUsbWaitSet.cs
+index d93f9f0..ef0b13c 100644
+--- a/benchmarks/UsbSharp.Benchmarks/WinUsbWaitSet.cs
++++ b/benchmarks/UsbSharp.Benchmarks/WinUsbWaitSet.cs
+@@ -126,6 +126,7 @@ internal sealed class WinUsbWaitSet : IDisposable
+                     int error = ok ? 0 : Marshal.GetLastPInvokeError();
+                     _immediate = _observed = false;
+                     if (error is NativeConstants.ERROR_IO_PENDING or NativeConstants.ERROR_IO_INCOMPLETE) continue;
++                    DrainProbe.Mark(endpoint.PipeId, this, DrainProbe.Point.Terminal);
+                     _pending = false;
+                     release();
+                     _count = (int)count;
+@@ -144,12 +145,17 @@ internal sealed class WinUsbWaitSet : IDisposable
+             if (!_pending || _cancelAccepted) return;
+             fixed (NativeOverlapped* ov = _overlapped)
+             {
++                DrainProbe.Mark(endpoint.PipeId, this, DrainProbe.Point.NativeEnter);
+                 _cancelAccepted = Kernel32Native.CancelIoEx(file, ov);
+-                if (!_cancelAccepted && Marshal.GetLastPInvokeError() is int error && error != NativeConstants.ERROR_NOT_FOUND)
++                int error = _cancelAccepted ? 0 : Marshal.GetLastPInvokeError();
++                DrainProbe.Mark(endpoint.PipeId, this, DrainProbe.Point.NativeReturn);
++                if (!_cancelAccepted && error != NativeConstants.ERROR_NOT_FOUND)
+                     throw new UsbException("CancelIoEx", error, endpoint.PipeId);
+             }
+         }
+
++        public void MarkPublished() => DrainProbe.Mark(endpoint.PipeId, this, DrainProbe.Point.Published);
++
+         public void Dispose()
+         {
+             if (_pending)
+diff --git a/benchmarks/UsbSharp.LibUsbDotNetComparison/Program.cs b/benchmarks/UsbSharp.LibUsbDotNetComparison/Program.cs
+index 86849db..c132ecc 100644
+--- a/benchmarks/UsbSharp.LibUsbDotNetComparison/Program.cs
++++ b/benchmarks/UsbSharp.LibUsbDotNetComparison/Program.cs
+@@ -38,7 +38,8 @@ try
+     int window = Environment.GetEnvironmentVariable("USBSHARP_EXPERIMENT_WINDOW") switch
+     { null or "14" => 14, "7" => 7, _ => throw new ArgumentException("实验窗口支持 7 或 14 帧。") };
+     if (args[0] is "usbsharp" or "usbsharp-workers" or "usbsharp-events")
+-        await CanLoopback.RunAsync(seconds, window, false, null, stop.Token, useWorkers: args[0] != "usbsharp", useEvents: args[0] == "usbsharp-events");
++        for (int round = 0; round < 3; round++)
++            await CanLoopback.RunAsync(seconds, window, false, null, stop.Token, useWorkers: args[0] != "usbsharp", useEvents: args[0] == "usbsharp-events");
+     else
+         await RunLibUsbDotNetAsync(Path.GetFullPath(args[2]), seconds, stop.Token);
+     return 0;
+diff --git a/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.Events.cs b/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.Events.cs
+index 6e86226..7fdf637 100644
+--- a/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.Events.cs
++++ b/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.Events.cs
+@@ -40,8 +40,11 @@ internal unsafe partial class OverlappedRequest
+                 token.ThrowIfCancellationRequested();
+                 if (token.CanBeCanceled)
+                     _cancellation = token.UnsafeRegister(static state =>
+-                        ThreadPool.UnsafeQueueUserWorkItem(static request => request.CancelPending(),
+-                            (OverlappedRequest)state!, preferLocal: false), this);
++                    {
++                        var request = (OverlappedRequest)state!;
++                        DrainProbe.Mark(request._pipeId, request, DrainProbe.Point.Callback);
++                        ThreadPool.UnsafeQueueUserWorkItem(static r => r.CancelPending(), request, preferLocal: false);
++                    }, this);
+                 Start(state, submit, query);
+             }
+             catch (Exception ex)
+diff --git a/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.cs b/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.cs
+index 83e8530..fd09967 100644
+--- a/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.cs
++++ b/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.cs
+@@ -120,9 +120,11 @@ internal unsafe partial class OverlappedRequest : IDisposable
+         {
+             if (_state != State.Pending)
+                 return false;
+-            if (cancel(_overlapped))
+-                return true;
+-            int error = Marshal.GetLastPInvokeError();
++            DrainProbe.Mark(_pipeId, this, DrainProbe.Point.NativeEnter);
++            bool accepted = cancel(_overlapped);
++            int error = accepted ? 0 : Marshal.GetLastPInvokeError();
++            DrainProbe.Mark(_pipeId, this, DrainProbe.Point.NativeReturn);
++            if (accepted) return true;
+             if (error == NativeConstants.ERROR_NOT_FOUND)
+                 return false;
+             throw new UsbException("CancelIoEx", error, _pipeId);
+@@ -151,6 +153,7 @@ internal unsafe partial class OverlappedRequest : IDisposable
+             if (!success && error is NativeConstants.ERROR_IO_INCOMPLETE or NativeConstants.ERROR_IO_PENDING)
+                 return false;
+
++            DrainProbe.Mark(_pipeId, this, DrainProbe.Point.Terminal);
+             Exception? failure = !success
+                 ? new UsbException("WinUsb_GetOverlappedResult", error, _pipeId)
+                 : count > (uint)_length ? new InvalidDataException("异步传输完成长度超过缓冲区。") : null;
+@@ -172,6 +175,7 @@ internal unsafe partial class OverlappedRequest : IDisposable
+         if (failure is OperationCanceledException) _completion.SetFromTask(FailedTask(failure));
+         else if (failure is null) _completion.SetResult((int)count);
+         else _completion.SetException(failure);
++        if (_cancelAccepted) DrainProbe.Mark(_pipeId, this, DrainProbe.Point.Published);
+     }
+
+     // 与 async 方法相同：取消任务保留原异常、令牌以及原生错误的 InnerException。
