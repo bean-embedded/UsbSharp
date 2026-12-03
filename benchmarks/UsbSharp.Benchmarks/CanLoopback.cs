@@ -13,7 +13,7 @@ internal sealed class CanLoopback
     private readonly string _backend;
     private readonly bool _rawIo;
 
-    private CanLoopback(BulkTransfer bulk, string backend, bool rawIo)
+    internal CanLoopback(BulkTransfer bulk, string backend, bool rawIo)
     {
         _bulk = bulk;
         _backend = backend;
@@ -132,7 +132,7 @@ internal sealed class CanLoopback
         return credit.Enabled.Value;
     }
 
-    private async Task<CanRun> RunBoardAsync(int seconds, int window, CancellationToken token)
+    internal async Task<CanRun> RunBoardAsync(int seconds, int window, CancellationToken token)
     {
         string firmware = Usb2CanFdProtocol.DescribeVersion(await Command(6, []));
         Console.WriteLine(firmware);
