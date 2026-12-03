@@ -4,10 +4,11 @@ using Microsoft.Diagnostics.Tracing.Etlx;
 using Microsoft.Diagnostics.Tracing.Parsers.Clr;
 using System.Text.Json;
 
-bool detailed = args is [_, "--detail"];
+bool types = args is [_, "--types"];
+bool detailed = types || args is [_, "--detail"];
 if ((args.Length != 1 && !detailed) || !File.Exists(args[0]))
 {
-    Console.Error.WriteLine("用法：dotnet run --file scripts/report-event-profile.cs -- <单次回环.nettrace> [--detail]");
+    Console.Error.WriteLine("用法：dotnet run --file scripts/report-event-profile.cs -- <单次回环.nettrace> [--detail|--types]");
     return 2;
 }
 
@@ -60,6 +61,11 @@ try
             if (name.StartsWith("UsbSharp.Transfers.EventCompletionCoordinator", StringComparison.Ordinal)) { group = "EventCompletionCoordinator"; break; }
             if (name.StartsWith("UsbSharp.UsbDevice", StringComparison.Ordinal)) { group = "UsbDevice"; break; }
             if (name.StartsWith("UsbSharp.Benchmarks.", StringComparison.Ordinal)) { group = "Benchmark"; break; }
+        }
+        if (types)
+        {
+            if (tick.TypeName == "PipeSubmission") group = "RequestState";
+            group += " | " + tick.TypeName;
         }
         var previous = groups.GetValueOrDefault(group);
         groups[group] = (previous.Bytes + tick.AllocationAmount64, previous.Ticks + 1);

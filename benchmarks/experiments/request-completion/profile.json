@@ -1,0 +1,376 @@
+{
+  "Base": "b07c708",
+  "Depth": 4,
+  "Allocation": {
+    "SampledBytes": 17546632,
+    "Groups": [
+      {
+        "Group": "RequestState | PipeSubmission",
+        "Bytes": 7445184,
+        "Ticks": 70,
+        "Percent": 42.4
+      },
+      {
+        "Group": "RequestStorage | System.Threading.Tasks.Task`1[System.Int32]",
+        "Bytes": 2234248,
+        "Ticks": 21,
+        "Percent": 12.7
+      },
+      {
+        "Group": "Benchmark | CompleteOnInvokePromise`1[System.Threading.Tasks.Task]",
+        "Bytes": 2234160,
+        "Ticks": 21,
+        "Percent": 12.7
+      },
+      {
+        "Group": "Benchmark | System.Threading.Tasks.Task[]",
+        "Bytes": 2128160,
+        "Ticks": 20,
+        "Percent": 12.1
+      },
+      {
+        "Group": "Benchmark | System.Object[]",
+        "Bytes": 1170040,
+        "Ticks": 11,
+        "Percent": 6.7
+      },
+      {
+        "Group": "Other | System.Threading.CompleteWaitThreadPoolWorkItem",
+        "Bytes": 1060464,
+        "Ticks": 10,
+        "Percent": 6
+      },
+      {
+        "Group": "RequestStorage | System.Threading.Tasks.CompletionActionInvoker",
+        "Bytes": 532408,
+        "Ticks": 5,
+        "Percent": 3
+      },
+      {
+        "Group": "RequestStorage | System.Threading.Tasks.TaskCompletionSource`1[System.Int32]",
+        "Bytes": 529280,
+        "Ticks": 5,
+        "Percent": 3
+      },
+      {
+        "Group": "Benchmark | System.Collections.Generic.List`1[System.Object]",
+        "Bytes": 212688,
+        "Ticks": 2,
+        "Percent": 1.2
+      }
+    ]
+  },
+  "ThreadCycleTime": {
+    "OwnMilliseconds": 4102.7,
+    "Functions": [
+      {
+        "Method": "System.Threading.LowLevelLifoSemaphore.Block",
+        "OwnMs": 2619.0
+      },
+      {
+        "Method": "System.Threading.LowLevelLifoSemaphore.WaitSlow",
+        "OwnMs": 386.0
+      },
+      {
+        "Method": "[Native or optimized code]",
+        "OwnMs": 338.0
+      },
+      {
+        "Method": "System.Threading.LowLevelThreadBlocker.TimedWait",
+        "OwnMs": 257.0
+      },
+      {
+        "Method": "System.Threading.WaitHandle.WaitAnyMultiple",
+        "OwnMs": 200.0
+      },
+      {
+        "Method": "UsbSharp.Interop.WinUsbNative.WinUsb_GetCurrentAlternateSetting",
+        "OwnMs": 51.0
+      },
+      {
+        "Method": "System.Threading.WaitHandle.WaitForMultipleObjectsIgnoringSyncContext",
+        "OwnMs": 48.0
+      },
+      {
+        "Method": "UsbSharp.Interop.WinUsbNative.WinUsb_WritePipe",
+        "OwnMs": 43.0
+      },
+      {
+        "Method": "UsbSharp.Interop.WinUsbNative.WinUsb_ReadPipe",
+        "OwnMs": 33.0
+      },
+      {
+        "Method": "System.Threading.Backoff.Exponential",
+        "OwnMs": 26.0
+      },
+      {
+        "Method": "System.Threading.LowLevelLifoSemaphore.MaybeWakeWaiterSlow",
+        "OwnMs": 18.0
+      },
+      {
+        "Method": "System.Reflection.PseudoCustomAttribute..cctor",
+        "OwnMs": 6.7
+      },
+      {
+        "Method": "Interop+Kernel32.<SetThreadPriorityBoost>g____PInvoke|284_0",
+        "OwnMs": 5.9
+      },
+      {
+        "Method": "System.Threading.ObjectHeader.GetLockObject",
+        "OwnMs": 5.3
+      },
+      {
+        "Method": "UsbSharp.Transfers.OverlappedRequest.Finish",
+        "OwnMs": 4.6
+      },
+      {
+        "Method": "System.Threading.LowLevelLifoSemaphore.WaitAsWaiter",
+        "OwnMs": 4.3
+      },
+      {
+        "Method": "Interop+Ucrtbase.calloc",
+        "OwnMs": 3.7
+      },
+      {
+        "Method": "System.Threading.Tasks.TaskFactory+CompleteOnInvokePromise`1.Invoke",
+        "OwnMs": 3.6
+      },
+      {
+        "Method": "System.Threading.LowLevelLifoSemaphore.WakeOneCore",
+        "OwnMs": 3.2
+      },
+      {
+        "Method": "Interop+Ucrtbase.free",
+        "OwnMs": 3.2
+      },
+      {
+        "Method": "System.Threading.Tasks.AwaitTaskContinuation.RunOrScheduleAction",
+        "OwnMs": 2.5
+      },
+      {
+        "Method": "UsbSharp.Transfers.OverlappedRequest..ctor",
+        "OwnMs": 2.3
+      },
+      {
+        "Method": "System.Threading.Tasks.Task.RunContinuations",
+        "OwnMs": 2.3
+      },
+      {
+        "Method": "System.Runtime.CompilerServices.GenericsHelpers.MethodWithSlotAndModule",
+        "OwnMs": 2.2
+      },
+      {
+        "Method": "System.Threading.ThreadPoolWorkQueue.Dispatch",
+        "OwnMs": 2.0
+      },
+      {
+        "Method": "System.Threading.Tasks.TaskFactory.CommonCWAnyLogic",
+        "OwnMs": 2.0
+      },
+      {
+        "Method": "UsbSharp.UsbDevice.GetInterfaceStateLocked",
+        "OwnMs": 1.8
+      },
+      {
+        "Method": "System.Collections.Generic.List`1.IndexOf",
+        "OwnMs": 1.8
+      },
+      {
+        "Method": "UsbSharp.Transfers.PipeEventPool.Return",
+        "OwnMs": 1.7
+      },
+      {
+        "Method": "System.Threading.PortableThreadPool+WorkerThread.MaybeAddWorkingWorker",
+        "OwnMs": 1.7
+      },
+      {
+        "Method": "System.Threading.Monitor.Enter",
+        "OwnMs": 1.7
+      },
+      {
+        "Method": "System.Threading.CancellationTokenRegistration.Unregister",
+        "OwnMs": 1.7
+      },
+      {
+        "Method": "[Garbage collection]",
+        "OwnMs": 1.6
+      },
+      {
+        "Method": "[Unsafe stack walking]",
+        "OwnMs": 1.5
+      },
+      {
+        "Method": "UsbSharp.Interop.WinUsbNative.WinUsb_GetOverlappedResult",
+        "OwnMs": 1.5
+      },
+      {
+        "Method": "System.Runtime.CompilerServices.CastHelpers.IsInstanceOfClass",
+        "OwnMs": 1.5
+      },
+      {
+        "Method": "UsbSharp.Benchmarks.CanLoopbackStream+<MeasureAsync>d__7.MoveNext",
+        "OwnMs": 1.4
+      },
+      {
+        "Method": "System.Threading.Tasks.Task.WhenAnyCore",
+        "OwnMs": 1.4
+      },
+      {
+        "Method": "System.Threading.Lock.Enter",
+        "OwnMs": 1.4
+      },
+      {
+        "Method": "System.Runtime.CompilerServices.CastHelpers.IsInstanceOfInterface",
+        "OwnMs": 1.4
+      },
+      {
+        "Method": "System.GC.GetTotalAllocatedBytes",
+        "OwnMs": 1.4
+      },
+      {
+        "Method": "Interop+Kernel32.CreateEventEx",
+        "OwnMs": 1.4
+      },
+      {
+        "Method": "System.Collections.Generic.CollectionExtensions.GetValueOrDefault",
+        "OwnMs": 1.3
+      },
+      {
+        "Method": "Interop+Kernel32.GetCurrentThread",
+        "OwnMs": 1.1
+      },
+      {
+        "Method": "System.Threading.ObjectHeader.<GetLockObject>g__GetLockObjectFallback|11_0",
+        "OwnMs": 0.9
+      },
+      {
+        "Method": "System.Collections.Generic.Dictionary`2.Remove",
+        "OwnMs": 0.9
+      },
+      {
+        "Method": "System.Runtime.CompilerServices.GenericsHelpers.ClassWithSlotAndModule",
+        "OwnMs": 0.3
+      },
+      {
+        "Method": "System.Collections.Generic.Dictionary`2.FindValue",
+        "OwnMs": 0.3
+      },
+      {
+        "Method": "System.Environment.get_TickCount64",
+        "OwnMs": 0.2
+      }
+    ]
+  },
+  "TracedRuns": {
+    "Alloc": {
+      "Backend": "UsbSharp",
+      "RawIo": false,
+      "Seconds": 8,
+      "Window": 14,
+      "Workload": {
+        "Firmware": "AUS 2.0.3 (386297c Dec  3 2026 10:50:42)",
+        "CanClockHz": 80000000,
+        "ChannelTiming": "2902001D000A00020001000C00030003000000000000"
+      },
+      "RxBlockBytes": 4096,
+      "RxDepth": 4,
+      "MaxTxBatchFrames": 7,
+      "Board": {
+        "Admitted": 54915,
+        "Completed": 54915,
+        "TxDropped": 0,
+        "Failed": 0,
+        "Received": 54915,
+        "RxDropped": 0
+      },
+      "TxConfirmed": 54915,
+      "RxVerified": 54915,
+      "Duplicates": 0,
+      "Echoes": 0,
+      "TailBytes": 0,
+      "WindowFrames": 54901,
+      "ElapsedSeconds": 8.0000009,
+      "UsbInBytes": 4392080,
+      "UsbOutBytes": 3953880,
+      "RxLatencySamples": 4096,
+      "RxMeanMilliseconds": 2.8982406494140625,
+      "RxP50Milliseconds": 2.8696,
+      "RxP95Milliseconds": 2.9927,
+      "RxP99Milliseconds": 3.0493,
+      "ProcessCpuMilliseconds": 4375,
+      "ProcessAllocatedBytes": 17468456,
+      "DrainMilliseconds": 6.7568,
+      "WindowTransfers": 29760,
+      "StopTimingMilliseconds": {
+        "TailFrames": 1.8588,
+        "FinalBoardReport": 882.2148,
+        "NotifyCancellation": 1.414,
+        "AbortPipes": null,
+        "CollectResults": 5.3428,
+        "PostDrainCleanup": 1316.7182,
+        "DeviceClose": 6.8376,
+        "Total": 2214.3862
+      },
+      "Missing": 0,
+      "FramesPerSecond": 6862.624227954774,
+      "UsbInMiBps": 0.5235766775478191,
+      "UsbOutMiBps": 0.47133917274338605,
+      "CanPayloadMiBps": 0.41886134203825526
+    },
+    "Cpu": {
+      "Backend": "UsbSharp",
+      "RawIo": false,
+      "Seconds": 8,
+      "Window": 14,
+      "Workload": {
+        "Firmware": "AUS 2.0.3 (386297c Dec  3 2026 10:50:42)",
+        "CanClockHz": 80000000,
+        "ChannelTiming": "2902001D000A00020001000C00030003000000000000"
+      },
+      "RxBlockBytes": 4096,
+      "RxDepth": 4,
+      "MaxTxBatchFrames": 7,
+      "Board": {
+        "Admitted": 55429,
+        "Completed": 55429,
+        "TxDropped": 0,
+        "Failed": 0,
+        "Received": 55429,
+        "RxDropped": 0
+      },
+      "TxConfirmed": 55429,
+      "RxVerified": 55429,
+      "Duplicates": 0,
+      "Echoes": 0,
+      "TailBytes": 0,
+      "WindowFrames": 55415,
+      "ElapsedSeconds": 8.0000012,
+      "UsbInBytes": 4433200,
+      "UsbOutBytes": 3990888,
+      "RxLatencySamples": 4096,
+      "RxMeanMilliseconds": 2.878263134765625,
+      "RxP50Milliseconds": 2.8647,
+      "RxP95Milliseconds": 2.983,
+      "RxP99Milliseconds": 3.0353,
+      "ProcessCpuMilliseconds": 4406.25,
+      "ProcessAllocatedBytes": 18380528,
+      "DrainMilliseconds": 4.455,
+      "WindowTransfers": 30022,
+      "StopTimingMilliseconds": {
+        "TailFrames": 1.7198,
+        "FinalBoardReport": 908.3621,
+        "NotifyCancellation": 1.5704,
+        "AbortPipes": null,
+        "CollectResults": 2.8846,
+        "PostDrainCleanup": 1356.3891,
+        "DeviceClose": 5.9898,
+        "Total": 2276.9158
+      },
+      "Missing": 0,
+      "FramesPerSecond": 6926.873960968906,
+      "UsbInMiBps": 0.528478543164742,
+      "UsbOutMiBps": 0.47575085179411053,
+      "CanPayloadMiBps": 0.4227828345317936
+    }
+  }
+}
