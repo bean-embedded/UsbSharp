@@ -48,6 +48,7 @@ namespace UsbSharp
         private readonly object _requestSync = new();
         // 每个会话最多保留一个空闲事件，并发的同步请求各自独占事件。
         private ManualResetEvent? _idleSyncPipeEvent;
+        private PipeEventPool? _asyncEvents;
         private int _activeRequests;
         private TaskCompletionSource? _requestsDrained;
 
@@ -562,7 +563,7 @@ namespace UsbSharp
 
         internal unsafe Task<int> TransferAsyncCore(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer,
             bool isRead, GetCurrentSetting getCurrentSetting, PipeTransferNative transfer,
-            QueryOverlappedNative? query = null, EventCompletionCoordinator.RegisterWait? registerWait = null,
+            QueryOverlappedNative? query = null, OverlappedRequest.RegisterWait? registerWait = null,
             CancellationToken cancellationToken = default, OverlappedRequest.CancelNative? cancel = null)
         {
             if (cancellationToken.IsCancellationRequested)
@@ -571,6 +572,7 @@ namespace UsbSharp
                 cancel ??= _cancelAsyncRequest;
             InterfaceState state;
             PipeRecovery? lastRecovery;
+            PipeEventPool? pool;
             lock (_lifecycleSync)
             {
                 state = ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting);
@@ -578,15 +580,18 @@ namespace UsbSharp
                 if (isRead && buffer.IsEmpty)
                     return Task.FromResult(0);
                 if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);
+                pool = registerWait is null ? (_asyncEvents ??= new PipeEventPool()) : null;
             }
 
             // Pin 可重入设备，因此提交时再核对端点、策略和关闭状态。
-            var submission = new PipeSubmission(this, state, endpoint, lastRecovery, transfer, cancellationToken);
-            Task<int> request = EventCompletionCoordinator.RunAsync(buffer,
-                isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe", submission, PipeSubmission.Submit,
-                query is null ? _queryAsyncResult : BindQuery(query), endpoint.PipeId, registerWait, cancellationToken, cancel, this);
-            // 首次异步等待前已尝试提交。只对已登记的请求执行排空收尾。
-            return submission.Admitted ? CompleteRequestAsync(request, state, endpoint.PipeId) : request;
+            try
+            {
+                var request = new PipeSubmission(this, state, endpoint, lastRecovery, transfer, cancellationToken,
+                    buffer, isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe", pool);
+                return request.StartWithNotifications(request, PipeSubmission.Submit,
+                    query is null ? _queryAsyncResult : BindQuery(query), registerWait, cancellationToken, cancel);
+            }
+            catch (Exception ex) { return OverlappedRequest.FailedTask(ex); }
         }
 
         // 测试可以按请求替换查询入口，正式读写共用会话创建时绑定的初始接口查询。
@@ -594,9 +599,17 @@ namespace UsbSharp
             => (NativeOverlapped* overlapped, out uint count) => query(_interfaceHandle, overlapped, out count);
 
         private sealed class PipeSubmission(UsbDevice device, InterfaceState state, UsbEndpoint endpoint,
-            PipeRecovery? lastRecovery, PipeTransferNative transfer, CancellationToken token)
+            PipeRecovery? lastRecovery, PipeTransferNative transfer, CancellationToken token,
+            ReadOnlyMemory<byte> buffer, string operation, PipeEventPool? pool)
+            : OverlappedRequest(buffer, operation, endpoint.PipeId, device, pool)
         {
-            internal bool Admitted { get; private set; }
+            private readonly UsbDevice _device = device;
+            private bool _admitted;
+
+            protected override void OnReleased()
+            {
+                if (_admitted) _device.ReleasePipeRequest(state, endpoint.PipeId);
+            }
 
             internal static unsafe bool Submit(PipeSubmission request, byte* data, uint length, NativeOverlapped* overlapped)
                 => request.Submit(data, length, overlapped);
@@ -606,28 +619,22 @@ namespace UsbSharp
                 byte pipeId = endpoint.PipeId;
                 bool submitted;
                 int error;
-                lock (device._lifecycleSync)
+                lock (_device._lifecycleSync)
                 {
-                    ObjectDisposedException.ThrowIf(device.IsDisposed, device);
+                    ObjectDisposedException.ThrowIf(_device.IsDisposed, _device);
                     state.CheckEndpoint(endpoint);
                     if (state.Recoveries.GetValueOrDefault(pipeId) != lastRecovery)
                         throw new InvalidOperationException("准备传输期间管道已执行维护，请重新提交。");
-                    if (endpoint.IsIn) device.ValidateRawReadLocked(state, endpoint, (int)length);
+                    if (endpoint.IsIn) _device.ValidateRawReadLocked(state, endpoint, (int)length);
                     token.ThrowIfCancellationRequested();
-                    device.RegisterPipeRequest(state, pipeId);
-                    Admitted = true;
+                    _device.RegisterPipeRequest(state, pipeId);
+                    _admitted = true;
                     submitted = transfer(state.Handle, pipeId, data, length, null, overlapped);
                     error = submitted ? 0 : Marshal.GetLastPInvokeError();
                 }
                 if (!submitted) Marshal.SetLastPInvokeError(error);
                 return submitted;
             }
-        }
-
-        private async Task<int> CompleteRequestAsync(Task<int> request, InterfaceState state, byte pipeId)
-        {
-            try { return await request.ConfigureAwait(false); }
-            finally { ReleasePipeRequest(state, pipeId); }
         }
 
         // 调用方持有 _lifecycleSync，登记和原生投递完成后才允许开始取消。
@@ -757,6 +764,7 @@ namespace UsbSharp
                 }
                 finally
                 {
+                    _asyncEvents?.Dispose();
                     Interlocked.Exchange(ref _idleSyncPipeEvent, null)?.Dispose();
                     _file?.Dispose();
                 }

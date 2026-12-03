@@ -32,6 +32,9 @@ internal static unsafe class EventCompletionTests
         ("EventWait: 调用方丢弃 Task 后仍持有在途请求", RetainedWithoutCaller),
         ("EventWait: 不依赖调用方同步上下文", SynchronizationContext),
         ("EventWait: 异常完成长度仍清理等待", InvalidCount),
+        ("EventPool: 复用事件收到过期通知时等待新请求的原生终态", ReusedEvent),
+        ("EventPool: 缓存有界，关闭期间仍由在途请求独占事件", ClosePool),
+        ("EventPool: 丢弃会话时常驻等待可被回收", ForgottenPool),
         ("System: 命名管道真实挂起读取由事件完成", SystemPipeRead),
         ("System: 真实 CancelIoEx 后等待原生错误收尾", SystemPipeCancel),
     ];
@@ -286,7 +289,7 @@ internal static unsafe class EventCompletionTests
     private static (WeakReference<Task<int>> Task, nint Event) ForgetTask(CountingMemory memory)
     {
         nint eventHandle = 0;
-        Task<int> task = EventCompletionCoordinator.RunAsync(memory.Memory, "WinUsb_ReadPipe",
+        Task<int> task = OverlappedRequest.RunAsync(memory.Memory, "WinUsb_ReadPipe",
             (data, length, overlapped) =>
             {
                 eventHandle = overlapped->EventHandle & ~((nint)1);
@@ -322,6 +325,78 @@ internal static unsafe class EventCompletionTests
         fake.CheckReleased();
     }
 
+    private static void ReusedEvent()
+    {
+        using var pool = new PipeEventPool();
+        using var memory = new CountingMemory();
+        using var queried = new ManualResetEventSlim();
+        int error = 996;
+        using var first = new OverlappedRequest(memory.Memory, "read", pool: pool);
+        Task<int> done = first.StartWithNotifications(0, static (_, _, _, _) => true,
+            static (NativeOverlapped* _, out uint count) => { count = 3; return true; }, null, default, null);
+        Check.Equal(3, done.GetAwaiter().GetResult());
+
+        using var next = new OverlappedRequest(memory.Memory, "read", pool: pool);
+        Check.True(ReferenceEquals(first.CompletionEvent, next.CompletionEvent));
+        Task<int> pending = next.StartWithNotifications(0, static (_, _, _, _) =>
+        {
+            Marshal.SetLastPInvokeError(997);
+            return false;
+        }, (NativeOverlapped* _, out uint count) =>
+        {
+            int result = Volatile.Read(ref error);
+            count = 1;
+            queried.Set();
+            Marshal.SetLastPInvokeError(result);
+            return result == 0;
+        }, null, default, null);
+        first.OnSignal(); // 上一笔的回调在旧请求上迟到。
+        Check.True(!queried.IsSet);
+        var signal = (EventWaitHandle)next.CompletionEvent;
+        signal.Set(); // 槽收到旧信号，但当前请求尚未结束。
+        Check.True(queried.Wait(TimeSpan.FromSeconds(5)));
+        Check.True(!pending.IsCompleted && memory.UnpinCalls == 1);
+        Volatile.Write(ref error, 0);
+        signal.Set();
+        Check.Equal(1, pending.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult());
+        Check.Equal(2, memory.UnpinCalls);
+    }
+
+    private static void ClosePool()
+    {
+        using var pool = new PipeEventPool();
+        var slots = Enumerable.Range(0, 6).Select(_ => pool.Rent()).ToArray();
+        var handles = slots.Select(slot => slot.Event.SafeWaitHandle).ToArray();
+        Check.Equal(6, handles.Select(h => h.DangerousGetHandle()).Distinct().Count());
+        foreach (var slot in slots.Take(5)) slot.Return();
+        Check.True(SpinWait.SpinUntil(() => handles[4].IsClosed, TimeSpan.FromSeconds(5)));
+        pool.Dispose();
+        Check.Throws<ObjectDisposedException>(() => pool.Rent());
+        Check.True(!handles[5].IsClosed);
+        slots[5].Return();
+        Check.True(SpinWait.SpinUntil(() => handles.All(h => h.IsClosed), TimeSpan.FromSeconds(5)));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Pool, SafeWaitHandle Handle) ForgetIdlePool()
+    {
+        var pool = new PipeEventPool();
+        var slot = pool.Rent();
+        var handle = slot.Event.SafeWaitHandle;
+        slot.Return();
+        return (new WeakReference(pool), handle);
+    }
+
+    private static void ForgottenPool()
+    {
+        var abandoned = ForgetIdlePool();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Check.True(!abandoned.Pool.IsAlive);
+        Check.True(SpinWait.SpinUntil(() => abandoned.Handle.IsClosed, TimeSpan.FromSeconds(5)));
+    }
+
     private static void SystemPipeRead() => WithPipe(cancel: false);
     private static void SystemPipeCancel() => WithPipe(cancel: true);
 
@@ -336,7 +411,7 @@ internal static unsafe class EventCompletionTests
         connect.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
         SafePipeHandle handle = server.SafePipeHandle;
         using var memory = new CountingMemory();
-        Task<int> task = EventCompletionCoordinator.RunAsync(memory.Memory, "ReadFile",
+        Task<int> task = OverlappedRequest.RunAsync(memory.Memory, "ReadFile",
             (data, length, overlapped) => PipeIo.ReadFile(handle, data, length, null, overlapped),
             (NativeOverlapped* overlapped, out uint count) => PipeIo.GetOverlappedResult(handle, overlapped, out count, false));
         try
@@ -387,7 +462,7 @@ internal static unsafe class EventCompletionTests
         internal Action? BeforeSubmitReturn;
         internal Action<int>? AfterQuery;
 
-        internal Task<int> Start() => PendingTask = EventCompletionCoordinator.RunAsync(
+        internal Task<int> Start() => PendingTask = OverlappedRequest.RunAsync(
             Memory.Memory, "WinUsb_ReadPipe", Submit, Query, 0x81, Register);
 
         private RegisteredWaitHandle Register(WaitHandle handle, WaitOrTimerCallback callback, object state)
