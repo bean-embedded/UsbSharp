@@ -13,6 +13,11 @@ internal static class CanLoopbackTests
             Check.Equal((nint)2, NativeLibUsb.SelectSingleBoard([1, 2], d => d == 2));
         }),
         ("Loopback: 同步 IN 在空读后可取消，OUT 超时不重发", WorkerTimeout),
+        ("Loopback: 第三个槽已失败时取消并等待队首", () => NonHeadFailure(immediate: true)),
+        ("Loopback: 非队首异步失败打断统计等待", () => NonHeadFailure()),
+        ("Loopback: 正式窗口等待队首时非队首失败立即收尾", () => NonHeadFailure(inWindow: true)),
+        ("Loopback: 队首成功时仍保留第三个槽的原始错误", () => NonHeadFailure(headSucceeds: true)),
+        ("Loopback: 取消期间其他槽失败时保留两个错误并排空", () => NonHeadFailure(secondary: true)),
         ("Loopback: 深度四的第三笔提交失败后等待前两笔全部排空", PartialReadSubmission),
         ("Loopback: 坏状态包与排空断连同时可追溯", CleanupFailure),
         ("Loopback: 预备阶段投递的回读仍校验，但不计入窗口延迟", () => LatencyWindowTest.RunAsync().GetAwaiter().GetResult()),
@@ -59,6 +64,63 @@ internal static class CanLoopbackTests
         Check.Equal(1, writes);
         output.Submit(new byte[3], default);
         Check.Equal(3, output.Result(deadline.Token));
+    }
+
+    private static void NonHeadFailure(bool immediate = false, bool headSucceeds = false, bool secondary = false, bool inWindow = false)
+    {
+        var reads = Enumerable.Range(0, 4).Select(_ => new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+        var status = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var canceled = new ManualResetEventSlim();
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var primary = new IOException("第三个槽断开");
+        var other = new IOException("取消期间断开");
+        byte[] sync = new byte[18];
+        BinaryPrimitives.WriteUInt32LittleEndian(sync, 123);
+        sync[8] = sync[10] = sync[16] = 1;
+        int count = 0;
+        int reports = 0, writes = 0;
+        if (immediate) reads[2].SetException(primary);
+        var run = CanLoopbackStream.MeasureAsync(Submit, "test", false, CanCredits.FromReply(sync, 123), 1, 14,
+            new("fake", 80_000_000, new string('0', 44)), watchdog.Token, readDepth: 4);
+        try
+        {
+            if (inWindow) Check.Equal(1, writes);
+            if (headSucceeds) reads[0].SetResult(0);
+            if (!immediate) reads[2].SetException(primary);
+            Check.True(canceled.Wait(TimeSpan.FromSeconds(2)), "队首或统计仍挂起时没有发起取消。");
+            if (secondary) reads[1].SetException(other);
+            Check.True(!run.IsCompleted, "未等待其余读取收尾。");
+        }
+        finally
+        {
+            foreach (var read in reads) read.TrySetResult(0);
+            status.TrySetResult(0);
+        }
+        if (secondary)
+        {
+            var error = Check.Throws<AggregateException>(() => run.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult());
+            Check.True(ReferenceEquals(primary, error.InnerExceptions[0]) && ReferenceEquals(other, error.InnerExceptions[1].InnerException));
+        }
+        else Check.True(ReferenceEquals(primary, Check.Throws<IOException>(() => run.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult())));
+
+        Task<int> Submit(byte pipe, Memory<byte> buffer, CancellationToken token)
+        {
+            if (pipe == 0x83)
+            {
+                if (!inWindow || ++reports != 1) return status.Task;
+                var report = buffer.Span[..48];
+                report.Clear();
+                BinaryPrimitives.WriteUInt16LittleEndian(report, 0x4344);
+                report[2] = 2; report[3] = 1; report[4] = 48;
+                BinaryPrimitives.WriteUInt32LittleEndian(report[6..], 123);
+                report[10] = 1; report[14] = 2; report[16] = 30;
+                return Task.FromResult(48);
+            }
+            if (pipe == 0x01) { writes++; return Task.FromResult(buffer.Length); }
+            Check.Equal((byte)0x81, pipe);
+            if (count == 0) token.Register(canceled.Set);
+            return reads[count++].Task;
+        }
     }
 
     private static void PartialReadSubmission()

@@ -90,6 +90,8 @@ internal static class CanLoopbackStream
         var reads = new CanPending[readDepth];
         var submitted = new long[readDepth];
         for (int i = 0; i < readDepth; i++) inBuffers[i] = new byte[blockBytes];
+        // 一个协调循环独占此数组。非队首成功后留在原槽，失败则立即唤醒循环。
+        var waitSet = readDepth > 1 ? new Task[readDepth + 3] : null;
         int head = 0;
         byte[] outBuffer = new byte[7 * TxSize], statusBuffer = new byte[512];
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -120,7 +122,16 @@ internal static class CanLoopbackStream
                 while (true)
                 {
                     int count;
-                    try { count = await update.WaitAsync(timeout.Token); }
+                    try
+                    {
+                        var report = update.WaitAsync(timeout.Token);
+                        if (waitSet is not null)
+                        {
+                            while (!report.IsCompleted) await WaitForReadOrControl(report, includeHead: false);
+                            CheckReadFailures();
+                        }
+                        count = await report;
+                    }
                     catch (OperationCanceledException) when (!token.IsCancellationRequested)
                     { throw new TimeoutException("等待周期统计超时。"); }
                     if (count > 0) credit.Accept(statusBuffer.AsSpan(0, count));
@@ -150,6 +161,7 @@ internal static class CanLoopbackStream
             Task alarm = Task.Delay(TimeSpan.FromSeconds(seconds), timer.Token);
             while (true)
             {
+                if (waitSet is not null) CheckReadFailures();
                 token.ThrowIfCancellationRequested();
                 if (!stopping && clock.Elapsed.TotalSeconds >= seconds)
                 {
@@ -210,6 +222,7 @@ internal static class CanLoopbackStream
                 }
                 if (stopping && !write.Active && receiver.Frames == issued) break;
                 if (workers is not null) workers.WaitForCompletion(wakeDeadline);
+                else if (waitSet is not null) await WaitForReadOrControl(update.Task!, includeHead: true, alarm, write.Task);
                 else if (!write.Active) await Task.WhenAny(reads[head].Task!, update.Task!, alarm);
                 else await Task.WhenAny(reads[head].Task!, update.Task!, write.Task!, alarm);
             }
@@ -261,6 +274,32 @@ internal static class CanLoopbackStream
         {
             submitted[slot] = Stopwatch.GetTimestamp();
             reads[slot] = Submit(0x81, inBuffers[slot]);
+            if (waitSet is not null) ThrowIfFailed(reads[slot].Task!);
+        }
+
+        static void ThrowIfFailed(Task<int> read)
+        {
+            if (read.IsFaulted || read.IsCanceled) read.GetAwaiter().GetResult();
+        }
+
+        void CheckReadFailures()
+        {
+            foreach (var read in reads) ThrowIfFailed(read.Task!);
+        }
+
+        Task<Task> WaitForReadOrControl(Task control, bool includeHead, Task? alarm = null, Task? output = null)
+        {
+            int count = 0;
+            for (int i = 0; i < reads.Length; i++)
+            {
+                Task<int> read = reads[i].Task!;
+                ThrowIfFailed(read);
+                if (!read.IsCompletedSuccessfully || (i == head && includeHead)) waitSet![count++] = read;
+            }
+            waitSet![count++] = control;
+            if (alarm is not null) waitSet[count++] = alarm;
+            if (output is not null) waitSet[count++] = output;
+            return Task.WhenAny(waitSet.AsSpan(0, count));
         }
 
     }
