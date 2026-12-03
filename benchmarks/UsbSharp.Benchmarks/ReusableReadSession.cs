@@ -84,8 +84,9 @@ internal sealed class ReusableReadSession : IAsyncDisposable
         private readonly ReusableReadSession _owner;
         private readonly (OverlappedRequest.SubmitNative Submit, OverlappedRequest.QueryNative Query,
             OverlappedRequest.CancelNative Cancel, Action Release) _io;
-        private readonly byte[] _buffer;
-        private readonly NativeOverlapped[] _native = GC.AllocateArray<NativeOverlapped>(1, pinned: true);
+        private byte[] _buffer;
+        private bool _disposed;
+        private NativeOverlapped[] _native = GC.AllocateArray<NativeOverlapped>(1, pinned: true);
         private readonly RegisteredWaitHandle? _wait;
         internal readonly AutoResetEvent Signal = new(false);
         private ManualResetValueTaskSourceCore<int> _result = new() { RunContinuationsAsynchronously = true };
@@ -212,8 +213,19 @@ internal sealed class ReusableReadSession : IAsyncDisposable
             {
                 if (generation != _generation || _state != State.Consumed) throw new InvalidOperationException("结果未消费或缓冲区已归还。");
                 _state = State.Free;
+                if (_disposed) _buffer = [];
             }
         }
-        public void Dispose() { _wait?.Unregister(null); Signal.Dispose(); }
+        public void Dispose()
+        {
+            lock (this)
+            {
+                _disposed = true;
+                _wait?.Unregister(null);
+                Signal.Dispose();
+                _native = [];
+                if (_state == State.Free) _buffer = [];
+            }
+        }
     }
 }
