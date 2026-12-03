@@ -26,13 +26,13 @@ if (args.Length > 0 && args[0] == "--usb2canfd-lifetime")
 
 if (args.Length > 0 && args[0] == "--usb2canfd-reopen")
 {
-    if (args.Length != 3 || args[1] is not ("native" or "idle" or "pending") ||
+    if (args.Length is < 3 or > 4 || (args.Length == 4 && args[3] != "trace") || args[1] is not ("native" or "idle" or "pending") ||
         !int.TryParse(args[2], out int rounds) || rounds is < 1 or > 100_000)
     {
-        Console.Error.WriteLine("用法：--usb2canfd-reopen <native|idle|pending> <轮数 1～100000>");
+        Console.Error.WriteLine("用法：--usb2canfd-reopen <native|idle|pending> <轮数 1～100000> [trace]");
         return 2;
     }
-    return await BoardReopenTests.RunAsync(args[1], rounds);
+    return await BoardReopenTests.RunAsync(args[1], rounds, args.Length == 4);
 }
 
 var tests = NativeTests.Cases.Concat(DiscoveryTests.Cases).Concat(DeviceTests.Cases)
