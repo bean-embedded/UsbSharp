@@ -81,7 +81,7 @@ internal static class CanLoopbackStream
     }
 
     internal static async Task<CanRun> MeasureAsync(CanLoopback.BulkTransfer bulk, string backend, bool rawIo,
-        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null, StopTimeline? timeline = null, int readDepth = 1)
+        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null, StopTimeline? timeline = null, int readDepth = 1, ReusableReadSession? session = null)
     {
         if (readDepth is not (1 or 4) || (workers is not null && readDepth != 1))
             throw new ArgumentOutOfRangeException(nameof(readDepth));
@@ -89,12 +89,14 @@ internal static class CanLoopbackStream
         var inBuffers = new byte[readDepth][];
         var reads = new CanPending[readDepth];
         var submitted = new long[readDepth];
-        for (int i = 0; i < readDepth; i++) inBuffers[i] = new byte[blockBytes];
+        if (session is null) for (int i = 0; i < readDepth; i++) inBuffers[i] = new byte[blockBytes];
+        var operations = session is null ? null : new ReusableReadSession.Operation?[readDepth];
         // 一个协调循环独占此数组。非队首成功后留在原槽，失败则立即唤醒循环。
         var waitSet = readDepth > 1 ? new Task[readDepth + 3] : null;
         int head = 0;
         byte[] outBuffer = new byte[7 * TxSize], statusBuffer = new byte[512];
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var cancelSession = session is null ? default : stop.Token.UnsafeRegister(static value => ((ReusableReadSession)value!).CancelPending(), session);
         // 协调循环按提交顺序消费数据 IN，短读可能只包含一条 CAN 记录的片段。
         using var wakeOnCancel = workers is null ? default : token.UnsafeRegister(static w => ((CanPipeWorkers)w!).Wake(), workers);
         CanPending update = default, write = default;
@@ -189,7 +191,14 @@ internal static class CanLoopbackStream
                     if (observed < windowEnd) windowTransfers++;
                     if (submitted[head] >= windowStart && observed < windowEnd && n > 0 && latency.Count < latency.Capacity)
                         latency.Add(observed - submitted[head]);
-                    receiver.Accept(inBuffers[head].AsSpan(0, n), issued);
+                    if (operations is null) receiver.Accept(inBuffers[head].AsSpan(0, n), issued);
+                    else
+                    {
+                        var completed = operations[head]!.Value;
+                        receiver.Accept(completed.Data.Span, issued);
+                        completed.Dispose();
+                        operations[head] = null;
+                    }
                     SubmitRead(head);
                     head = (head + 1) % readDepth;
                 }
@@ -245,6 +254,8 @@ internal static class CanLoopbackStream
                 if (timeline is not null) timeline.AbortReturned = Stopwatch.GetTimestamp();
             }
             foreach (var read in reads) await errors.DrainAsync("0x81", read.AsTask(), stop.Token);
+            if (operations is not null)
+                foreach (var operation in operations) operation?.Dispose();
             await errors.DrainAsync("0x83", update.AsTask(), stop.Token);
             await errors.DrainAsync("0x01", write.AsTask(), stop.Token);
             errors.ThrowIfFailed();
@@ -273,7 +284,13 @@ internal static class CanLoopbackStream
         void SubmitRead(int slot)
         {
             submitted[slot] = Stopwatch.GetTimestamp();
-            reads[slot] = Submit(0x81, inBuffers[slot]);
+            if (session is null) reads[slot] = Submit(0x81, inBuffers[slot]);
+            else
+            {
+                var operation = session.Submit(slot);
+                operations![slot] = operation;
+                reads[slot] = new CanPending(operation.Completion.AsTask());
+            }
             if (waitSet is not null) ThrowIfFailed(reads[slot].Task!);
         }
 

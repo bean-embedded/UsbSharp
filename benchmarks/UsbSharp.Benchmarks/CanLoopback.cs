@@ -13,6 +13,7 @@ internal sealed class CanLoopback
     private readonly BulkTransfer _bulk;
     private readonly string _backend;
     private readonly bool _rawIo;
+    private ReusableReadSession? _readSession;
     private readonly Func<CanPipeWorkers>? _createWorkers;
 
     internal CanLoopback(BulkTransfer bulk, string backend, bool rawIo, Func<CanPipeWorkers>? createWorkers = null)
@@ -77,6 +78,14 @@ internal sealed class CanLoopback
         if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, rawIo);
         var loopback = new CanLoopback(Transfer, useWorkers ? "UsbSharp synchronous workers" : "UsbSharp", rawIo,
             useWorkers ? () => CanPipeWorkers.Open(device, pipes) : null);
+        string? mode = Environment.GetEnvironmentVariable("USBSHARP_READ_SESSION");
+        await using var session = mode switch
+        {
+            null or "" => null,
+            "registered" or "batch" when !useWorkers => new ReusableReadSession(device, rx, readDepth, 4096, mode == "batch"),
+            _ => throw new ArgumentException("读取会话实验支持 registered 或 batch 异步模式。")
+        };
+        loopback._readSession = session;
         return await CanCleanup.RunAsync(() => loopback.RunBoardAsync(seconds, window, token, timeline, readDepth),
             errors => errors.TryAsync("恢复 RAW_IO", () =>
             {
@@ -200,7 +209,7 @@ internal sealed class CanLoopback
             }));
 
             Task<CanRun> Measure(CanPipeWorkers? mode) => CanLoopbackStream.MeasureAsync(
-                _bulk, _backend, _rawIo, credit, seconds, window, workload, token, mode, timeline, readDepth);
+                _bulk, _backend, _rawIo, credit, seconds, window, workload, token, mode, timeline, readDepth, _readSession);
         }, async errors =>
         {
             if (restoreEnabled is bool enabled)
