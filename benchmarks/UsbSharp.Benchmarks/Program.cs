@@ -51,7 +51,7 @@ try
             Console.WriteLine($"测量 {i + 1}/{runs.Length}");
             runs[i] = await Run();
         }
-        var report = new CanSeries(1, captured, version, host, warmup, runs);
+        var report = new CanSeries(2, captured, version, host, warmup, runs);
         report.Save(path);
         Console.WriteLine($"已保存 {path}，有效帧/s 中位数 {report.Summary["FramesPerSecond"].Median:F1}。");
         return 0;

@@ -388,7 +388,8 @@ static bool measure(libusb_context *ctx, libusb_device_handle *device, struct cr
         if (slots[INPUT].ready) {
             if (!result_ok(&slots[INPUT])) goto done;
             int length = slots[INPUT].length;
-            if (measuring && !finished && length > 0 && samples < SAMPLE_LIMIT)
+            if (measuring && !finished && slots[INPUT].submitted >= deadline - (int64_t)seconds * frequency &&
+                length > 0 && samples < SAMPLE_LIMIT)
                 latency[samples++] = stamp - slots[INPUT].submitted;
             if (!receive(&rx, credit->session, issued, input, length)) {
                 fprintf(stderr, "Invalid CAN RX sequence or payload\n");
@@ -429,8 +430,14 @@ static bool measure(libusb_context *ctx, libusb_device_handle *device, struct cr
             wait_report = stamp + 4 * frequency;
         }
         if (final_report && credit->reports >= final_report) {
-            ok = true;
-            break;
+            uint32_t *after = credit->counters;
+            if (after[TX_DROPPED] != before[TX_DROPPED] || after[TX_FAILED] != before[TX_FAILED] ||
+                after[RX_DROPPED] != before[RX_DROPPED] ||
+                (after[COMPLETED] - before[COMPLETED] >= (uint32_t)confirmed &&
+                 after[RECEIVED] - before[RECEIVED] >= (uint32_t)confirmed)) {
+                ok = true;
+                break;
+            }
         }
         if (final_report && stamp >= wait_report) {
             fprintf(stderr, "Final periodic report timed out\n");
@@ -478,7 +485,12 @@ done:;
                credit->counters[RECEIVED] - before[RECEIVED], credit->counters[RX_DROPPED] - before[RX_DROPPED],
                (double)window_rx / seconds, (double)window_bytes / (seconds * 1048576.0),
                (double)window_tx * TX_SIZE / (seconds * 1048576.0), samples, p50, p99, cpu_window, drain_ms);
-        ok = rx.count > 0 && rx.count == confirmed && rx.duplicates == 0 && rx.tail_size == 0;
+        ok = rx.count > 0 && rx.count == confirmed && rx.duplicates == 0 && rx.tail_size == 0 &&
+            credit->counters[ADMITTED] - before[ADMITTED] == (uint32_t)confirmed &&
+            credit->counters[COMPLETED] - before[COMPLETED] == (uint32_t)confirmed &&
+            credit->counters[RECEIVED] - before[RECEIVED] == (uint32_t)rx.count &&
+            credit->counters[TX_DROPPED] == before[TX_DROPPED] && credit->counters[TX_FAILED] == before[TX_FAILED] &&
+            credit->counters[RX_DROPPED] == before[RX_DROPPED];
         if (!ok) fprintf(stderr, "CAN loopback accounting mismatch\n");
     }
     for (int i = 0; i < SLOTS; i++) if (slots[i].transfer) libusb_free_transfer(slots[i].transfer);
