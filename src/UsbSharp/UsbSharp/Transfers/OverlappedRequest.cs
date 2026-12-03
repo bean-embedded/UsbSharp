@@ -9,6 +9,9 @@ internal sealed unsafe class OverlappedRequest : IDisposable
 {
     // 委托只能包裹一次原生调用；查询必须使用 bWait=false。
     internal delegate bool SubmitNative(byte* buffer, uint length, NativeOverlapped* overlapped);
+    internal delegate bool SubmitNative<in TState>(TState state, byte* buffer, uint length, NativeOverlapped* overlapped);
+    internal static bool InvokeSubmit(SubmitNative submit, byte* buffer, uint length, NativeOverlapped* overlapped)
+        => submit(buffer, length, overlapped);
     internal delegate bool QueryNative(NativeOverlapped* overlapped, out uint transferred);
 
     internal delegate bool CancelNative(NativeOverlapped* overlapped);
@@ -69,6 +72,11 @@ internal sealed unsafe class OverlappedRequest : IDisposable
     internal Task<int> Start(SubmitNative submit, QueryNative query)
     {
         ArgumentNullException.ThrowIfNull(submit);
+        return Start(submit, InvokeSubmit, query);
+    }
+
+    internal Task<int> Start<TState>(TState state, SubmitNative<TState> submit, QueryNative query)
+    {
         ArgumentNullException.ThrowIfNull(query);
         lock (_sync)
         {
@@ -80,7 +88,7 @@ internal sealed unsafe class OverlappedRequest : IDisposable
             try
             {
                 byte* data = _length == 0 ? (byte*)(_overlapped + 1) : (byte*)_pin.Pointer;
-                success = submit(data, (uint)_length, _overlapped);
+                success = submit(state, data, (uint)_length, _overlapped);
                 error = success ? 0 : Marshal.GetLastPInvokeError();
             }
             catch (Exception exception)

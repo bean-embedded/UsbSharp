@@ -91,7 +91,9 @@ static string? AllocationGroup(string frame, string type)
     if (frame.StartsWith("UsbSharp.UsbDevice"))
     {
         if (type.Contains("<CompleteRequestAsync>")) return "DeviceCompletionStateMachine";
-        if (type.Contains("DisplayClass") || type is "SubmitNative" or "QueryNative" or "CancelNative") return "DeviceTransferDelegates";
+        // PipeSubmission 取代旧版提交闭包，仍归入同一组以便比较。
+        if (type.Contains("DisplayClass") || type is "SubmitNative" or "QueryNative" or "CancelNative" or "PipeSubmission" ||
+            type.EndsWith("+PipeSubmission", StringComparison.Ordinal)) return "DeviceTransferDelegates";
         return "OtherDevice";
     }
     if (frame.StartsWith("LibUsbDotNet.")) return "LibUsbDotNet";

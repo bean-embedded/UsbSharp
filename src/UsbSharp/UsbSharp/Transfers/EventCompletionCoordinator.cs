@@ -9,12 +9,20 @@ internal static class EventCompletionCoordinator
     // 仅替换等待注册边界；回调只设置托管信号，不访问请求、事件或原生指针。
     internal delegate RegisteredWaitHandle RegisterWait(WaitHandle handle, WaitOrTimerCallback callback, object state);
 
-    internal static async Task<int> RunAsync(ReadOnlyMemory<byte> buffer, string operation,
+    internal static unsafe Task<int> RunAsync(ReadOnlyMemory<byte> buffer, string operation,
         OverlappedRequest.SubmitNative submit, OverlappedRequest.QueryNative query,
         byte? pipeId = null, RegisterWait? registerWait = null,
         CancellationToken cancellationToken = default, OverlappedRequest.CancelNative? cancel = null, UsbDevice? owner = null)
     {
         ArgumentNullException.ThrowIfNull(submit);
+        return RunAsync(buffer, operation, submit, OverlappedRequest.InvokeSubmit, query, pipeId, registerWait, cancellationToken, cancel, owner);
+    }
+
+    internal static async Task<int> RunAsync<TState>(ReadOnlyMemory<byte> buffer, string operation,
+        TState state, OverlappedRequest.SubmitNative<TState> submit, OverlappedRequest.QueryNative query,
+        byte? pipeId, RegisterWait? registerWait, CancellationToken cancellationToken,
+        OverlappedRequest.CancelNative? cancel, UsbDevice? owner)
+    {
         ArgumentNullException.ThrowIfNull(query);
         if (cancellationToken.CanBeCanceled)
             ArgumentNullException.ThrowIfNull(cancel);
@@ -29,7 +37,7 @@ internal static class EventCompletionCoordinator
         {
             // 注册失败发生在投递前，此时可以安全释放；快速完成也不会丢失通知。
             wait = new SignalWait(request.CompletionEvent, registerWait);
-            try { _ = request.Start(submit, query); }
+            try { _ = request.Start(state, submit, query); }
             catch (Exception exception)
             {
                 // 立即完成后的查询也可能抛异常；原生已接受，必须继续确认终态。
