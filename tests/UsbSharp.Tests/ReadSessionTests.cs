@@ -25,6 +25,7 @@ internal static class ReadSessionTests
             var first = session.Submit(0);
             Check.Equal(2, first.Completion.GetAwaiter().GetResult());
             Check.Equal((byte)42, first.Data.Span[0]);
+            Check.Throws<InvalidOperationException>(() => { _ = first.Completion; });
             Check.Throws<InvalidOperationException>(() => session.Submit(0));
             first.Dispose();
             var reuse = session.Submit(0);

@@ -23,6 +23,33 @@ internal static class CanLoopbackStream
     internal sealed class Receiver(uint cookie, int capacity)
     {
         private readonly byte[] _seen = new byte[(capacity + 7) / 8];
+        private long[]? _frameStarts, _frameTicks;
+        private long _frameDeadline;
+        private int _frameSamples;
+
+        internal void EnableFrameTiming(long deadline)
+        {
+            _frameStarts = new long[4096];
+            _frameTicks = new long[4096];
+            _frameDeadline = deadline;
+        }
+
+        internal void MarkWrite(int first, int count)
+        {
+            if (_frameStarts is null || first >= _frameStarts.Length) return;
+            long now = Stopwatch.GetTimestamp();
+            Array.Fill(_frameStarts, now, first, Math.Min(count, _frameStarts.Length - first));
+        }
+
+        internal void ReportFrameTiming()
+        {
+            if (_frameTicks is null) return;
+            if (_frameSamples == 0) throw new InvalidDataException("没有完整的单帧时延样本。");
+            Array.Sort(_frameTicks, 0, _frameSamples);
+            double Ms(double p) => _frameTicks[(int)Math.Ceiling(_frameSamples * p) - 1] * 1000.0 / Stopwatch.Frequency;
+            Console.WriteLine("FrameLatency " + JsonSerializer.Serialize(new { Samples = _frameSamples, P50Ms = Ms(.5), P99Ms = Ms(.99) }));
+        }
+
         internal int HighestSequence = -1;
         private readonly byte[] _tail = new byte[RxSize];
         internal int TailLength { get; private set; }
@@ -74,7 +101,16 @@ internal static class CanLoopbackStream
                 byte mask = (byte)(1 << (seq & 7));
                 ref byte bits = ref _seen[seq >> 3];
                 if ((bits & mask) != 0) Duplicates++;
-                else { bits |= mask; Frames++; }
+                else
+                {
+                    bits |= mask;
+                    Frames++;
+                    if (_frameStarts is not null && seq < _frameStarts.Length && _frameStarts[seq] > 0)
+                    {
+                        long now = Stopwatch.GetTimestamp();
+                        if (now < _frameDeadline) _frameTicks![_frameSamples++] = now - _frameStarts[seq];
+                    }
+                }
                 HighestSequence = Math.Max(HighestSequence, seq);
             }
         }
@@ -157,6 +193,7 @@ internal static class CanLoopbackStream
             BenchmarkEvents.Log.WindowStart();
             long windowStart = Stopwatch.GetTimestamp();
             long windowEnd = windowStart + seconds * Stopwatch.Frequency;
+            if (Environment.GetEnvironmentVariable("USBSHARP_FRAME_LATENCY") == "1") receiver.EnableFrameTiming(windowEnd);
             long wakeDeadline = windowEnd;
             var clock = Stopwatch.StartNew();
             using var timer = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -226,6 +263,7 @@ internal static class CanLoopbackStream
                         if (issued > capacity - batch) throw new InvalidDataException("发送帧数超过校验位图容量。");
                         credit.Reserve(batch);
                         for (int i = 0; i < batch; i++) Encode(outBuffer.AsSpan(i * TxSize, TxSize), credit.Session, issued++);
+                        receiver.MarkWrite(issued - batch, batch);
                         write = Submit(0x01, outBuffer.AsMemory(0, batch * TxSize));
                     }
                 }
@@ -272,6 +310,7 @@ internal static class CanLoopbackStream
             latency.Count == 0 ? null : latency.Average() * 1000.0 / Stopwatch.Frequency,
             Percentile(.5), Percentile(.95), Percentile(.99), cpuMilliseconds, allocated, drainMilliseconds) { WindowTransfers = windowTransfers };
         result.CheckIntegrity();
+        receiver.ReportFrameTiming();
         if (timeline is null) Console.WriteLine(JsonSerializer.Serialize(result));
 #if USBSHARP_CPU_PROFILE
         JetBrains.Profiler.Api.MeasureProfiler.SaveData();

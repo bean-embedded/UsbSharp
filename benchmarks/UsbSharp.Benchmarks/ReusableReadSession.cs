@@ -72,7 +72,7 @@ internal sealed class ReusableReadSession : IAsyncDisposable
 
     internal readonly struct Operation(Slot slot, long generation, short version) : IDisposable
     {
-        internal ValueTask<int> Completion => new(slot, version);
+        internal ValueTask<int> Completion => slot.TakeCompletion(generation, version);
         internal ReadOnlyMemory<byte> Data => slot.Data(generation);
         internal void Cancel() => slot.Cancel(generation);
         public void Dispose() => slot.Return(generation);
@@ -93,6 +93,7 @@ internal sealed class ReusableReadSession : IAsyncDisposable
         private State _state;
         private long _generation;
         private int _length;
+        private bool _completionTaken;
         private bool _cancelAccepted;
         private Exception? _cancelError;
         private TaskCompletionSource? _drained;
@@ -119,6 +120,7 @@ internal sealed class ReusableReadSession : IAsyncDisposable
                 _generation++;
                 _result.Reset();
                 _length = 0;
+                _completionTaken = false;
                 _cancelAccepted = false;
                 _cancelError = null;
                 _native[0] = new() { EventHandle = Signal.SafeWaitHandle.DangerousGetHandle() | 1 };
@@ -185,6 +187,16 @@ internal sealed class ReusableReadSession : IAsyncDisposable
         internal Task Drained()
         {
             lock (this) return _state != State.Pending ? Task.CompletedTask : (_drained ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        }
+
+        internal ValueTask<int> TakeCompletion(long generation, short version)
+        {
+            lock (this)
+            {
+                if (generation != _generation || _completionTaken) throw new InvalidOperationException("读取结果只能领取一次。");
+                _completionTaken = true;
+                return new(this, version);
+            }
         }
 
         public int GetResult(short token)
