@@ -81,7 +81,7 @@ internal static class CanLoopbackStream
     }
 
     internal static async Task<CanRun> MeasureAsync(CanLoopback.BulkTransfer bulk, string backend, bool rawIo,
-        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null)
+        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null, StopTimeline? timeline = null)
     {
         byte[] outBuffer = new byte[7 * TxSize], inBuffer = new byte[4096], statusBuffer = new byte[512];
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -145,6 +145,7 @@ internal static class CanLoopbackStream
                 token.ThrowIfCancellationRequested();
                 if (!stopping && clock.Elapsed.TotalSeconds >= seconds)
                 {
+                    if (timeline is not null) timeline.StopSending = Stopwatch.GetTimestamp();
                     elapsedSeconds = clock.Elapsed.TotalSeconds;
                     BenchmarkEvents.Log.WindowStop();
                     stopping = true;
@@ -204,6 +205,7 @@ internal static class CanLoopbackStream
             }
             // 等 OUT 终态后再归还缓冲区。超时视为失败，不能将提交数直接当作发送成功数。
             if (write.Active) throw new TimeoutException("测量结束后 OUT 仍未完成。");
+            if (timeline is not null) timeline.TailComplete = Stopwatch.GetTimestamp();
             timer.Cancel();
             await NextReport(confirmed);
         }
@@ -211,14 +213,22 @@ internal static class CanLoopbackStream
         finally
         {
             drainStarted = Stopwatch.GetTimestamp();
+            if (timeline is not null) timeline.CancelStarted = drainStarted;
             await errors.TryAsync("取消在途传输", stop.CancelAsync);
-            if (workers is not null) await errors.TryAsync("中止同步管道", workers.AbortPendingAsync);
+            if (timeline is not null) timeline.StopNotified = Stopwatch.GetTimestamp();
+            if (workers is not null)
+            {
+                await errors.TryAsync("中止同步管道", workers.AbortPendingAsync);
+                if (timeline is not null) timeline.AbortReturned = Stopwatch.GetTimestamp();
+            }
             await errors.DrainAsync("0x81", read.AsTask(), stop.Token);
             await errors.DrainAsync("0x83", update.AsTask(), stop.Token);
             await errors.DrainAsync("0x01", write.AsTask(), stop.Token);
             errors.ThrowIfFailed();
         }
-        double drainMilliseconds = Stopwatch.GetElapsedTime(drainStarted).TotalMilliseconds;
+        long drained = Stopwatch.GetTimestamp();
+        if (timeline is not null) timeline.Drained = drained;
+        double drainMilliseconds = Stopwatch.GetElapsedTime(drainStarted, drained).TotalMilliseconds;
         latency.Sort();
         double? Percentile(double p) => latency.Count == 0 ? null :
             latency[(int)Math.Ceiling(p * latency.Count) - 1] * 1000.0 / Stopwatch.Frequency;
@@ -227,8 +237,8 @@ internal static class CanLoopbackStream
             framesInWindow, elapsedSeconds, inWindow, (long)txInWindow * TxSize, latency.Count,
             latency.Count == 0 ? null : latency.Average() * 1000.0 / Stopwatch.Frequency,
             Percentile(.5), Percentile(.95), Percentile(.99), cpuMilliseconds, allocated, drainMilliseconds) { WindowTransfers = windowTransfers };
-        Console.WriteLine(JsonSerializer.Serialize(result));
         result.CheckIntegrity();
+        if (timeline is null) Console.WriteLine(JsonSerializer.Serialize(result));
 #if USBSHARP_CPU_PROFILE
         JetBrains.Profiler.Api.MeasureProfiler.SaveData();
 #endif
@@ -243,5 +253,19 @@ internal static class CanLoopbackStream
             return Submit(0x81, inBuffer);
         }
 
+    }
+}
+
+// 每次成功的 UsbSharp 回环使用独立的单调时间轴，直到设备释放后才发布完整结果。
+internal sealed class StopTimeline
+{
+    internal long StopSending, TailComplete, CancelStarted, StopNotified, AbortReturned, Drained, CloseStarted, Closed;
+
+    internal CanStopTiming GetTiming(bool workers)
+    {
+        static double Ms(long start, long end) => Stopwatch.GetElapsedTime(start, end).TotalMilliseconds;
+        return new(Ms(StopSending, TailComplete), Ms(TailComplete, CancelStarted), Ms(CancelStarted, StopNotified),
+            workers ? Ms(StopNotified, AbortReturned) : null, Ms(workers ? AbortReturned : StopNotified, Drained),
+            Ms(Drained, CloseStarted), Ms(CloseStarted, Closed), Ms(StopSending, Closed));
     }
 }

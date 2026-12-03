@@ -4,6 +4,10 @@ using System.Text.Json;
 
 namespace UsbSharp.Benchmarks;
 
+// 各段按主机观察到的完成点计时，单位为毫秒。
+internal sealed record CanStopTiming(double TailFrames, double FinalBoardReport, double NotifyCancellation,
+    double? AbortPipes, double CollectResults, double PostDrainCleanup, double DeviceClose, double Total);
+
 internal sealed record CanRun(string Backend, bool RawIo, int Seconds, int Window, CanWorkload Workload,
     int RxBlockBytes, int RxDepth, int MaxTxBatchFrames, CanCredits.Stats Board, int TxConfirmed, int RxVerified,
     int Duplicates, int Echoes, int TailBytes, int WindowFrames, double ElapsedSeconds, long UsbInBytes, long UsbOutBytes,
@@ -11,6 +15,8 @@ internal sealed record CanRun(string Backend, bool RawIo, int Seconds, int Windo
     double? RxP99Milliseconds, double ProcessCpuMilliseconds, long ProcessAllocatedBytes, double DrainMilliseconds)
 {
     public int WindowTransfers { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public CanStopTiming? StopTimingMilliseconds { get; init; }
     public int Missing => TxConfirmed - RxVerified;
     public double FramesPerSecond => WindowFrames / ElapsedSeconds;
     public double UsbInMiBps => UsbInBytes / (ElapsedSeconds * 1048576);

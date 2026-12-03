@@ -463,8 +463,14 @@ namespace UsbSharp
         private static unsafe bool WaitForPipeResult(nint handle, NativeOverlapped* overlapped, out uint count)
             => WinUsbNative.WinUsb_GetOverlappedResult(handle, overlapped, out count, wait: true);
 
-        private unsafe int TransferPipeSync(UsbEndpoint endpoint, ReadOnlySpan<byte> buffer, bool isRead,
-            GetCurrentSetting getCurrentSetting, PipeTransferNative transfer, QueryOverlappedNative waitForResult)
+        // 同步基准的工作线程停止后，AbortPipeAsync 会在同一生命周期锁内检查在途请求。
+        internal unsafe int TransferWhileRunning(UsbEndpoint endpoint, Span<byte> buffer, CancellationToken stopBeforeSubmit)
+            => TransferPipeSync(endpoint, buffer, endpoint.IsIn, WinUsbNative.WinUsb_GetCurrentAlternateSetting,
+                endpoint.IsIn ? WinUsbNative.WinUsb_ReadPipe : WinUsbNative.WinUsb_WritePipe, WaitForPipeResult, stopBeforeSubmit);
+
+        internal unsafe int TransferPipeSync(UsbEndpoint endpoint, ReadOnlySpan<byte> buffer, bool isRead,
+            GetCurrentSetting getCurrentSetting, PipeTransferNative transfer, QueryOverlappedNative waitForResult,
+            CancellationToken stopBeforeSubmit = default)
         {
             string operation = isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe";
             InterfaceState? admitted = null;
@@ -478,6 +484,7 @@ namespace UsbSharp
                 {
                     lock (_lifecycleSync)
                     {
+                        stopBeforeSubmit.ThrowIfCancellationRequested();
                         var state = ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting);
                         if (isRead && buffer.IsEmpty) return 0;
                         if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);

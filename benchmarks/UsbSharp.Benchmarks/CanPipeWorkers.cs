@@ -23,8 +23,8 @@ internal sealed class CanPipeWorkers : IDisposable
                 // 同步读取在空闲时定期返回，以便在终止时退出；短超时不重发 OUT。
                 device.SetPipeTimeoutMilliseconds(endpoint, endpoint.IsIn ? 250u : 3000u);
                 workers._restore.Add(() => device.SetPipeTimeoutMilliseconds(endpoint, original));
-                var pipe = new Pipe(address, buffer => endpoint.IsIn
-                    ? device.Read(endpoint, buffer.Span) : device.Write(endpoint, buffer.Span), workers.Wake);
+                var pipe = new Pipe(address, (buffer, stop) =>
+                    device.TransferWhileRunning(endpoint, buffer.Span, stop), workers.Wake);
                 workers._pipes.Add(address, pipe);
                 workers._abort.Add(() => pipe.IsCompleted ? Task.CompletedTask : device.AbortPipeAsync(endpoint));
             }
@@ -79,7 +79,7 @@ internal sealed class CanPipeWorkers : IDisposable
         private volatile bool _closing;
         internal bool IsCompleted => _done.IsSet;
 
-        internal Pipe(byte address, Func<Memory<byte>, int> transfer, Action wake)
+        internal Pipe(byte address, Func<Memory<byte>, CancellationToken, int> transfer, Action wake)
         {
             _thread = new Thread(Run) { IsBackground = true, Name = $"CAN Bulk 0x{address:X2}" };
             _thread.Start();
@@ -95,7 +95,7 @@ internal sealed class CanPipeWorkers : IDisposable
                         {
                             _stop.ThrowIfCancellationRequested();
                             ObjectDisposedException.ThrowIf(_closing, this);
-                            try { _count = transfer(_buffer); break; }
+                            try { _count = transfer(_buffer, _stop); break; }
                             catch (UsbException ex) when (ex.NativeErrorCode == 995 && _stop.IsCancellationRequested)
                             { throw new OperationCanceledException("已中止当前传输。", ex, _stop); }
                             catch (UsbException ex) when ((address & 0x80) != 0 && ex.NativeErrorCode == 121) { }
