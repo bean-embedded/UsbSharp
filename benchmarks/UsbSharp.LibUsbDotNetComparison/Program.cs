@@ -23,10 +23,13 @@ if (args is ["--identity"])
     return 0;
 }
 
+bool managed = args.Length > 0 && args[0] is "usbsharp" or "usbsharp-workers";
+int rounds = 1;
 if (args.Length is < 2 or > 3 || !int.TryParse(args[1], out int seconds) || seconds is < 1 or > 300 ||
-    !(args is ["usbsharp" or "usbsharp-workers", _] or ["libusbdotnet", _, _]))
+    (managed ? args.Length == 3 && (!int.TryParse(args[2], out rounds) || rounds is < 1 or > 30)
+             : args is not ["libusbdotnet", _, _]))
 {
-    Console.Error.WriteLine("用法：usbsharp|usbsharp-workers <秒数> | libusbdotnet <秒数> <libusb-1.0.dll 路径>");
+    Console.Error.WriteLine("用法：usbsharp|usbsharp-workers <秒数> [同进程轮数 1～30] | libusbdotnet <秒数> <libusb-1.0.dll 路径>");
     return 2;
 }
 
@@ -35,8 +38,14 @@ ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); }
 Console.CancelKeyPress += cancel;
 try
 {
-    if (args[0] is "usbsharp" or "usbsharp-workers")
-        await CanLoopback.RunAsync(seconds, 14, false, null, stop.Token, useWorkers: args[0] == "usbsharp-workers");
+    if (managed)
+    {
+        for (int round = 1; round <= rounds; round++)
+        {
+            stop.Token.ThrowIfCancellationRequested();
+            await CanLoopback.RunAsync(seconds, 14, false, null, stop.Token, useWorkers: args[0] == "usbsharp-workers");
+        }
+    }
     else
         await RunLibUsbDotNetAsync(Path.GetFullPath(args[2]), seconds, stop.Token);
     return 0;

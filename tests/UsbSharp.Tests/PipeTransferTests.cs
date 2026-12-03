@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using UsbSharp;
 using UsbSharp.Interop;
+using UsbSharp.Benchmarks;
 
 internal static unsafe class PipeTransferTests
 {
@@ -23,6 +24,9 @@ internal static unsafe class PipeTransferTests
         ("Pipes: 读写只访问切片范围", Slices),
         ("Pipes: 支持超过 4096 且不按包长取整的缓冲区", LargeBuffer),
         ("Pipes: 同步并发请求独占事件，复用前清除完成信号", SyncEventReuse),
+        ("同步 worker: 首次读在中止后不得进入原生提交", () => WorkerStopBeforeAdmission(retry: false)),
+        ("同步 worker: 超时重试在中止后不得进入原生提交", () => WorkerStopBeforeAdmission(retry: true)),
+        ("同步 worker: 在途写收到中止并按原令牌收尾", WorkerStopAfterAdmission),
         ("Pipes: 空读取校验端点后不提交读请求", EmptyRead),
         ("Pipes: 空写入仍提交原生零长度请求", EmptyWrite),
         ("Pipes: 成功零字节读取忽略残留错误码", ZeroRead),
@@ -44,6 +48,77 @@ internal static unsafe class PipeTransferTests
         ("Pipes: 写入失败返回后才释放句柄", () => DisposeDuringCall(read: false, fail: true)),
         ("Pipes: Dispose 也等待当前设置查询结束", () => DisposeDuringCall(read: true, fail: false, duringSetting: true)),
     ];
+
+    private static void WorkerStopBeforeAdmission(bool retry)
+    {
+        using var fake = new FakeTransfer();
+        using var stop = new CancellationTokenSource();
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        int attempts = 0, submitted = 0, aborts = 0;
+        using var worker = new CanPipeWorkers.Pipe(0x81, (buffer, token) =>
+        {
+            if (++attempts > (retry ? 1 : 0))
+            {
+                entered.Set(); // 工作线程已检查令牌，尚未取得设备接纳锁。
+                resume.Wait(deadline.Token);
+            }
+            return fake.Device.TransferPipeSync(fake.Input, buffer.Span, true, fake.GetCurrent,
+                (_, _, _, _, _, _) =>
+                {
+                    submitted++;
+                    Marshal.SetLastPInvokeError(121);
+                    return false;
+                }, (nint _, NativeOverlapped* _, out uint _) => throw new InvalidOperationException("提交失败后不应查询结果。"), token);
+        }, () => { });
+        worker.Submit(new byte[8], stop.Token);
+        try
+        {
+            entered.Wait(deadline.Token);
+            stop.Cancel();
+            fake.Device.MaintainPipeCore(fake.Input, false, false, fake.GetCurrent,
+                (_, _) => { aborts++; return true; }, (_, _) => true, (_, _) => true).WaitAsync(deadline.Token).GetAwaiter().GetResult();
+        }
+        finally { resume.Set(); }
+        Check.Equal(stop.Token, Check.Throws<OperationCanceledException>(() => worker.Result(deadline.Token)).CancellationToken);
+        Check.Equal(retry ? 1 : 0, submitted);
+        Check.Equal(0, aborts);
+    }
+
+    private static void WorkerStopAfterAdmission()
+    {
+        using var fake = new FakeTransfer();
+        using var stop = new CancellationTokenSource();
+        using var pending = new ManualResetEventSlim();
+        using var nativeAborted = new ManualResetEventSlim();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        int submitted = 0, aborts = 0;
+        using var worker = new CanPipeWorkers.Pipe(0x02, (buffer, token) =>
+            fake.Device.TransferPipeSync(fake.Output, buffer.Span, false, fake.GetCurrent,
+                (_, _, _, _, _, _) => { submitted++; Marshal.SetLastPInvokeError(997); return false; },
+                (nint _, NativeOverlapped* _, out uint count) =>
+                {
+                    pending.Set();
+                    nativeAborted.Wait(deadline.Token);
+                    count = 0;
+                    Marshal.SetLastPInvokeError(995);
+                    return false;
+                }, token), () => { });
+        worker.Submit(new byte[8], stop.Token);
+        try
+        {
+            pending.Wait(deadline.Token);
+            stop.Cancel();
+            fake.Device.MaintainPipeCore(fake.Output, false, false, fake.GetCurrent,
+                (_, _) => { aborts++; nativeAborted.Set(); return true; }, (_, _) => true, (_, _) => true)
+                .WaitAsync(deadline.Token).GetAwaiter().GetResult();
+        }
+        finally { nativeAborted.Set(); }
+        Check.Equal(stop.Token, Check.Throws<OperationCanceledException>(() => worker.Result(deadline.Token)).CancellationToken);
+        Check.Equal(1, submitted);
+        Check.Equal(1, aborts);
+    }
 
     private static void BooleanPolicies()
     {

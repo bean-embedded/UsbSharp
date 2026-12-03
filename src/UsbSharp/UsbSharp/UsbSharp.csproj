@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="UsbSharp.Tests" />
+    <InternalsVisibleTo Include="UsbSharp.Benchmarks" />
   </ItemGroup>
 
 </Project>

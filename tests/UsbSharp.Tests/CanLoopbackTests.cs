@@ -33,7 +33,7 @@ internal static class CanLoopbackTests
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
         using var stop = new CancellationTokenSource();
-        using var input = new CanPipeWorkers.Pipe(0x81, _ =>
+        using var input = new CanPipeWorkers.Pipe(0x81, (_, _) =>
         {
             entered.Set();
             Check.True(release.Wait(TimeSpan.FromSeconds(5)));
@@ -51,7 +51,7 @@ internal static class CanLoopbackTests
         Check.Equal(stop.Token, canceled.CancellationToken);
 
         int writes = 0;
-        using var output = new CanPipeWorkers.Pipe(0x01, data => ++writes == 1
+        using var output = new CanPipeWorkers.Pipe(0x01, (data, _) => ++writes == 1
             ? throw new UsbSharp.UsbException("write", 121) : data.Length, () => { });
         output.Submit(new byte[7], default);
         Check.Equal(121, Check.Throws<UsbSharp.UsbException>(() => output.Result(deadline.Token)).NativeErrorCode);
