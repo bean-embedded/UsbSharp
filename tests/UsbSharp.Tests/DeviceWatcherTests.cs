@@ -7,6 +7,7 @@ internal static class DeviceWatcherTests
 {
     internal static readonly (string Name, Action Run)[] Cases =
     [
+        ("Watch: 后台读取失败时立即报告，不依赖下一条设备通知", BackgroundReadFailure),
         ("Watcher: 枚举期间的重复到达与同路径重连", () => StartupAndReconnect().GetAwaiter().GetResult()),
         ("Watcher: 积压溢出使旧编号失效并重扫", () => OverflowRescan().GetAwaiter().GetResult()),
         ("Watcher: 枚举遇到热拔出时重新取得快照", () => RetryEnumeration().GetAwaiter().GetResult()),
@@ -14,6 +15,17 @@ internal static class DeviceWatcherTests
         ("Watcher: 变长通知的 Unicode 路径边界", NotificationPath),
         ("System: 真实无窗口通知注册、枚举与注销", () => NativeRegistration().GetAwaiter().GetResult()),
     ];
+
+    private static void BackgroundReadFailure()
+    {
+        var read = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var errors = new StringWriter();
+        var observed = Usb2CanFdWatchSample.ObserveReadAsync(read.Task, 7, TextWriter.Null, errors);
+        Check.True(!observed.IsCompleted);
+        read.SetException(new IOException("模拟 IN 读取失败"));
+        observed.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Check.True(errors.ToString().Contains("#7") && errors.ToString().Contains("模拟 IN 读取失败"));
+    }
 
     private sealed class Registration : IDisposable
     {
