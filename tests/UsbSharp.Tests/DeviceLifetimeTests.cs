@@ -244,7 +244,7 @@ internal static unsafe class DeviceLifetimeTests
 
         Check.Throws<ObjectDisposedException>(() => request.Result());
         Finish(closing!);
-        Check.True(fake.File.IsClosed && request.Event!.IsClosed);
+        Check.True(fake.File.IsClosed && request.WaitForEventRelease());
         Check.Equal(0, fake.CancelCalls);
         Check.Equal(0, request.SubmitCalls);
         Check.Equal(1, request.Memory.UnpinCalls);
@@ -273,7 +273,7 @@ internal static unsafe class DeviceLifetimeTests
         Check.Equal(995, Check.Throws<UsbException>(() => request.Result()).NativeErrorCode);
         Finish(close);
         Check.Equal(1, request.Memory.UnpinCalls);
-        Check.True(request.Event!.IsClosed && fake.File.IsClosed);
+        Check.True(request.WaitForEventRelease() && fake.File.IsClosed);
         Check.Equal(1, fake.FreeCalls);
     }
 
@@ -734,7 +734,7 @@ internal static unsafe class DeviceLifetimeTests
         request.Complete();
         var error = Check.Throws<InvalidOperationException>(() => Finish(close));
         Check.Equal("模拟释放入口异常。", error.Message);
-        Check.True(fake.File.IsClosed && request.Event!.IsClosed);
+        Check.True(fake.File.IsClosed && request.WaitForEventRelease());
         Check.True(ReferenceEquals(error, Check.Throws<InvalidOperationException>(fake.Device.Dispose)));
         Check.Equal(1, fake.FreeCalls);
     }
@@ -875,7 +875,7 @@ internal static unsafe class DeviceLifetimeTests
         Check.True(!request.Task!.IsCompleted, "真实管道读取没有挂起。");
         Finish(fake.Device.DisposeAsync().AsTask());
         Check.Equal(995, Check.Throws<UsbException>(() => request.Result()).NativeErrorCode);
-        Check.True(fake.File.IsClosed && request.Event!.IsClosed);
+        Check.True(fake.File.IsClosed && request.WaitForEventRelease());
         Check.Equal(1, request.Memory.UnpinCalls);
         Check.Equal(1, fake.FreeCalls);
     });
@@ -927,7 +927,7 @@ internal static unsafe class DeviceLifetimeTests
         Finish(connection.ApplyAsync(initial with { Kind = UsbDeviceChangeKind.Invalidated }).AsTask());
         Check.Equal(995, Check.Throws<UsbException>(() => request.Result()).NativeErrorCode);
         Check.Equal(1, request.Memory.UnpinCalls);
-        Check.True(fake.File.IsClosed && request.Event!.IsClosed);
+        Check.True(fake.File.IsClosed && request.WaitForEventRelease());
         Finish(connection.DisposeAsync().AsTask());
     });
 
@@ -1042,7 +1042,6 @@ internal static unsafe class DeviceLifetimeTests
             foreach (Request request in _requests)
             {
                 Check.True(!request.Memory.IsPinned);
-                Check.True(request.Event is null || request.Event.IsClosed, "等待未释放就释放了接口。");
             }
             Interlocked.Increment(ref FreeCalls);
             if (ThrowFree) throw new InvalidOperationException("模拟释放入口异常。");
@@ -1062,6 +1061,10 @@ internal static unsafe class DeviceLifetimeTests
                 ((IDisposable)request.Memory).Dispose();
             }
             try { Device?.Dispose(); } catch (Exception) when (File.IsClosed) { }
+            // Unregister(null) 不等待线程池交还它持有的 SafeWaitHandle 引用。
+            // 驱动终态和 Unpin 已在 Free 处验证，此处再确认事件最终关闭。
+            foreach (Request request in _requests)
+                Check.True(request.WaitForEventRelease(), "请求已经排空，事件句柄仍未关闭。");
             CancelCalled.Dispose();
         }
     }
@@ -1134,6 +1137,7 @@ internal static unsafe class DeviceLifetimeTests
             Volatile.Write(ref CompletionError, error);
             Check.True(Kernel32Native.SetEvent(_eventHandle));
         }
+        internal bool WaitForEventRelease() => Event is null || SpinWait.SpinUntil(() => Event.IsClosed, TimeSpan.FromSeconds(5));
         internal int Result() => Task!.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
     }
 
