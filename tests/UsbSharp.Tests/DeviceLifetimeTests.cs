@@ -1052,6 +1052,7 @@ internal static unsafe class DeviceLifetimeTests
         internal bool Immediate, FailRegistration, ThrowSubmit;
         internal Action? BeforeSubmitReturn, BeforeQueryReturn;
         private nint _eventHandle;
+        private int _completionSent;
 
         internal Task<int> Start(bool empty = false, bool isRead = true, UsbEndpoint? endpoint = null,
             ReadOnlyMemory<byte>? buffer = null, CancellationToken token = default, OverlappedRequest.CancelNative? cancel = null)
@@ -1098,7 +1099,12 @@ internal static unsafe class DeviceLifetimeTests
         }
 
         internal void Complete(int error = 0)
-        { Volatile.Write(ref CompletionError, error); Check.True(Kernel32Native.SetEvent(_eventHandle)); }
+        {
+            // 原生终态只通知一次；外层 Task 可能晚于事件释放才标为完成。
+            if (Interlocked.Exchange(ref _completionSent, 1) != 0) return;
+            Volatile.Write(ref CompletionError, error);
+            Check.True(Kernel32Native.SetEvent(_eventHandle));
+        }
         internal int Result() => Task!.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
     }
 

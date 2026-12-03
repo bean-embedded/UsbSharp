@@ -12,6 +12,12 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '11.0.x'
-      - name: 构建并执行 Windows 回归测试
+      - name: 安装 x86 .NET 11 运行时
         shell: pwsh
-        run: ./scripts/verify.ps1
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'dotnet-install.ps1'
+          Invoke-WebRequest https://dot.net/v1/dotnet-install.ps1 -OutFile $installer
+          & $installer -Channel 11.0 -Runtime dotnet -Architecture x86 -InstallDir "$env:GITHUB_WORKSPACE/.dotnet-x86" -NoPath
+      - name: 构建并执行 x64 与 x86 回归测试
+        shell: pwsh
+        run: ./scripts/verify.ps1 -IncludeX86
