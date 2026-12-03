@@ -19,12 +19,15 @@ $scheme = [regex]::Match((powercfg /getactivescheme), '(?i)[0-9a-f]{8}(?:-[0-9a-
 dotnet build $project -c Release --nologo -v:q
 if ($LASTEXITCODE) { throw 'Release 构建失败。' }
 $app = Join-Path $project 'bin/Release/net11.0-windows/UsbSharp.LibUsbDotNetComparison.dll'
+$identityJson = & dotnet $app --identity
+if ($LASTEXITCODE) { throw '无法读取本次构建的程序集标识。' }
+$identity = $identityJson | ConvertFrom-Json
 $stream = [IO.File]::Open($reportPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
 $writer = [IO.StreamWriter]::new($stream)
 $writer.AutoFlush = $true
 $load = $null
 try {
-    $writer.WriteLine((@{ Event='Start'; Utc=[DateTimeOffset]::UtcNow; Seconds=$Seconds; Pairs=$Pairs; Driver=$service;
+    $writer.WriteLine((@{ Event='Start'; Build=$identity; Utc=[DateTimeOffset]::UtcNow; Seconds=$Seconds; Pairs=$Pairs; Driver=$service;
         PowerScheme=$scheme; UsbLocation=$location; Cpu=$env:PROCESSOR_IDENTIFIER; OS=[Environment]::OSVersion.VersionString;
         NativeSha256=(Get-FileHash -LiteralPath $native).Hash } | ConvertTo-Json -Compress))
     for ($pair=0; $pair -le $Pairs; $pair++) {
