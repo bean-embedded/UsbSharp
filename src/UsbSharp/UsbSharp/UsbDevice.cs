@@ -46,8 +46,8 @@ namespace UsbSharp
 
         // 登记和开始关闭时先持有 _lifecycleSync。请求完成只需这把计数锁。
         private readonly object _requestSync = new();
-        // 每个会话最多保留一个空闲事件，并发的同步请求各自独占事件。
-        private ManualResetEvent? _idleSyncPipeEvent;
+        // 每个在途同步请求独占事件，完成后会话保留至多四个供后续请求使用。
+        private Stack<ManualResetEvent>? _idleSyncEvents;
         private PipeEventPool? _asyncEvents;
         private int _activeRequests;
         private TaskCompletionSource? _requestsDrained;
@@ -481,9 +481,12 @@ namespace UsbSharp
                         var state = ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting);
                         if (isRead && buffer.IsEmpty) return 0;
                         if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);
-                        completed = Interlocked.Exchange(ref _idleSyncPipeEvent, null);
-                        if (completed is null) completed = new ManualResetEvent(false);
-                        else completed.Reset();
+                        lock (_requestSync)
+                        {
+                            _idleSyncEvents ??= new Stack<ManualResetEvent>(4);
+                            if (_idleSyncEvents.TryPop(out completed)) completed.Reset();
+                            else completed = new ManualResetEvent(false);
+                        }
                         overlapped.EventHandle = completed.SafeWaitHandle.DangerousGetHandle() | 1;
                         RegisterPipeRequest(state, endpoint.PipeId);
                         admitted = state;
@@ -511,10 +514,14 @@ namespace UsbSharp
             }
             finally
             {
-                // 先归还事件再退出在途计数，关闭排空后就可以释放最后一个空闲事件。
-                if (completed is not null && (admitted is null ||
-                    Interlocked.CompareExchange(ref _idleSyncPipeEvent, completed, null) is not null))
-                    completed.Dispose();
+                if (completed is not null)
+                {
+                    lock (_requestSync)
+                    {
+                        if (admitted is not null && _idleSyncEvents!.Count < 4) _idleSyncEvents.Push(completed);
+                        else completed.Dispose();
+                    }
+                }
                 if (admitted is not null) ReleasePipeRequest(admitted, endpoint.PipeId);
             }
         }
@@ -765,7 +772,8 @@ namespace UsbSharp
                 finally
                 {
                     _asyncEvents?.Dispose();
-                    Interlocked.Exchange(ref _idleSyncPipeEvent, null)?.Dispose();
+                    if (_idleSyncEvents is { } idle)
+                        while (idle.TryPop(out var pipeEvent)) pipeEvent.Dispose();
                     _file?.Dispose();
                 }
             }

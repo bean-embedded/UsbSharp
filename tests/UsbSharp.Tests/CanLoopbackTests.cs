@@ -12,6 +12,7 @@ internal static class CanLoopbackTests
             Check.Throws<IOException>(() => NativeLibUsb.SelectSingleBoard([1, 2], _ => false));
             Check.Equal((nint)2, NativeLibUsb.SelectSingleBoard([1, 2], d => d == 2));
         }),
+        ("Loopback: 同步 IN 在空读后可取消，OUT 超时不重发", WorkerTimeout),
         ("Loopback: 坏状态包与排空断连同时可追溯", CleanupFailure),
         ("Loopback: 预备阶段投递的回读仍校验，但不计入窗口延迟", () => LatencyWindowTest.RunAsync().GetAwaiter().GetResult()),
         ("Loopback: 分片普通 RX、无载荷 echo 和重复序号", MixedFrames),
@@ -26,6 +27,38 @@ internal static class CanLoopbackTests
         ("Loopback: AUS 2.0.2 额度超限时保留报文和原额度", ExcessCredit),
         ("Loopback: 仅应用当前会话增量，支持跳号与序列回绕", CreditSequence),
     ];
+
+    private static void WorkerTimeout()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var stop = new CancellationTokenSource();
+        using var input = new CanPipeWorkers.Pipe(0x81, _ =>
+        {
+            entered.Set();
+            Check.True(release.Wait(TimeSpan.FromSeconds(5)));
+            throw new UsbSharp.UsbException("read", 121);
+        }, () => { });
+        input.Submit(new byte[64], stop.Token);
+        try
+        {
+            Check.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            Check.Throws<InvalidOperationException>(() => input.Submit(new byte[1], stop.Token));
+        }
+        finally { stop.Cancel(); release.Set(); }
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var canceled = Check.Throws<OperationCanceledException>(() => input.Result(deadline.Token));
+        Check.Equal(stop.Token, canceled.CancellationToken);
+
+        int writes = 0;
+        using var output = new CanPipeWorkers.Pipe(0x01, data => ++writes == 1
+            ? throw new UsbSharp.UsbException("write", 121) : data.Length, () => { });
+        output.Submit(new byte[7], default);
+        Check.Equal(121, Check.Throws<UsbSharp.UsbException>(() => output.Result(deadline.Token)).NativeErrorCode);
+        Check.Equal(1, writes);
+        output.Submit(new byte[3], default);
+        Check.Equal(3, output.Result(deadline.Token));
+    }
 
     private static void CleanupFailure()
     {
@@ -179,7 +212,7 @@ internal static class CanLoopbackTests
     private static void MixedFrames()
     {
         const uint cookie = 0xDEADBEEF;
-        var receiver = new CanLoopbackStream.Receiver(cookie);
+        var receiver = new CanLoopbackStream.Receiver(cookie, 4);
         byte[] tx = new byte[72];
         CanLoopbackStream.Encode(tx, cookie, 3);
         Check.Equal("23010000F3000000EFBEADDE03000000", Convert.ToHexString(tx.AsSpan(0, 16)));
