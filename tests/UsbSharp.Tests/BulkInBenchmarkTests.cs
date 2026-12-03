@@ -75,17 +75,7 @@ internal static class BulkInBenchmarkTests
     internal static async Task CheckBoardAsync(bool stream)
     {
         await using var device = UsbDevice.Open(Usb2CanFdBoard.FindSingle().DevicePath);
-        byte[] descriptor = new byte[18];
-        if (device.ReadDescriptor(1, 0, 0, descriptor) != 18 ||
-            BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(8)) != 0x34B7 ||
-            BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(10)) != 0x6877)
-            throw new InvalidDataException("USB2CANFD-S 设备描述符不匹配。");
-        var control = device.GetAssociatedInterface(0);
-        Check.Equal((byte)1, control.InterfaceNumber);
-        var endpoints = control.QueryEndpoints();
-        UsbEndpoint Bulk(byte pipe) => endpoints.Single(e => e.PipeId == pipe && e.TransferType == UsbTransferType.Bulk && e.AlternateSetting == 0);
-        var input = Bulk(0x82);
-        var output = Bulk(0x02);
+        var (input, output) = GetBoardPipes(device);
         if (stream)
         {
             await CheckBoardStreamAsync(device, input, output);
@@ -127,6 +117,20 @@ internal static class BulkInBenchmarkTests
             }
             return received;
         }
+    }
+
+    internal static (UsbEndpoint Input, UsbEndpoint Output) GetBoardPipes(UsbDevice device)
+    {
+        byte[] descriptor = new byte[18];
+        if (device.ReadDescriptor(1, 0, 0, descriptor) != 18 ||
+            BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(8)) != 0x34B7 ||
+            BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(10)) != 0x6877)
+            throw new InvalidDataException("USB2CANFD-S 设备描述符不匹配。");
+        var control = device.GetAssociatedInterface(0);
+        Check.Equal((byte)1, control.InterfaceNumber);
+        var endpoints = control.QueryEndpoints();
+        UsbEndpoint Bulk(byte pipe) => endpoints.Single(e => e.PipeId == pipe && e.TransferType == UsbTransferType.Bulk && e.AlternateSetting == 0);
+        return (Bulk(0x82), Bulk(0x02));
     }
 
     private static async Task CheckBoardStreamAsync(UsbDevice device, UsbEndpoint input, UsbEndpoint output)

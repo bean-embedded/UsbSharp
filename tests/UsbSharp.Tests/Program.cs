@@ -12,6 +12,18 @@ if (args is ["--usb2canfd-benchmark"] or ["--usb2canfd-stream"])
     return 0;
 }
 
+if (args.Length > 0 && args[0] == "--usb2canfd-lifetime")
+{
+    int reopenDelayMs = 0;
+    if (args.Length > 2 || (args.Length == 2 && (!int.TryParse(args[1], out reopenDelayMs) || reopenDelayMs is < 0 or > 1000)))
+    {
+        Console.Error.WriteLine("用法：--usb2canfd-lifetime [重开间隔毫秒 0～1000，默认 0]");
+        return 2;
+    }
+    try { await BoardLifetimeTests.RunAsync(reopenDelayMs); return 0; }
+    catch (Exception error) { Console.Error.WriteLine($"FAIL USB2CANFD: {error}"); return 1; }
+}
+
 var tests = NativeTests.Cases.Concat(DiscoveryTests.Cases).Concat(DeviceTests.Cases)
     .Concat(EndpointTests.Cases).Concat(DescriptorTests.Cases)
     .Concat(ControlTransferTests.Cases).Concat(PipeTransferTests.Cases)
