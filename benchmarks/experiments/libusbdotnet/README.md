@@ -1,6 +1,31 @@
 # UsbSharp 与 LibUsbDotNet 的 CAN FD 回环对照
 
-2026-12-03，在 DM-USB2CANFD-S（AUS 2.0.3）上，UsbSharp 和 LibUsbDotNet 3.0.224 均完成持续收发。六轮中 UsbSharp 有五轮帧率稍高，六轮的进程托管分配均高于 LibUsbDotNet。用于 Windows 上这项业务时，当前最明确的优化目标是降低每笔异步传输的分配量。[逐轮结果](aus-2.0.3-x64.jsonl)
+## 合并完成任务与复用等待注册
+
+2026-12-03 在 DM-USB2CANFD-S（AUS 2.0.3）上，UsbSharp 新版在六组中每组的托管分配都低于 LibUsbDotNet。每笔分配取测量窗口的进程托管分配总字节数除以完成的 USB 传输数，包含组包、回环校验及各自的适配代码。[逐轮数据及构建标识](async-managed-allocations.jsonl)
+
+| 六组中位数 | UsbSharp 旧版 `5ce7720` | UsbSharp 新版 `463d75d` | LibUsbDotNet 3.0.224 / libusb 1.0.30 |
+|---|---:|---:|---:|
+| 每笔 USB 传输分摊的托管分配（B） | 1,432.7 | 646.6 | 762.8 |
+| 10 秒托管分配（十进制 MB） | 53.52 | 24.01 | 28.48 |
+| 10 秒内进程 CPU 时间（秒） | 5.781 | 5.398 | 5.258 |
+| 有效吞吐（帧/秒） | 6,896.3 | 6,847.6 | 6,878.6 |
+| RX 延迟 P99（ms） | 0.8604 | 0.8533 | 0.8347 |
+| 停止至排空（ms） | 9.05 | 5.89 | 250.37 |
+
+新版每笔分配比旧版少 54.9%，比 LibUsbDotNet 少 15.2%，六次测得 646.1～646.9 B/笔。相比 LibUsbDotNet，有效吞吐低 0.45%，CPU 时间高 2.7%，RX P99 高约 0.019 ms。LibUsbDotNet 的排空时间包含对照适配器设置的 250 ms 空闲读取超时。
+
+每次异步读写共用一个结果任务。每个在途请求独占一个自动复位事件，事件只有一个线程池等待者。收到通知后，库用 `WinUsb_GetOverlappedResult`（`bWait=false`）查询实际完成状态，才解除缓冲区固定并退出设备的在途计数。每个会话最多缓存四个空闲事件及其等待注册，并发请求可以超过四笔。定向取消和完成查询在同一把请求锁内使用 `OVERLAPPED`。可对照 [Microsoft 的 WinUsb_GetOverlappedResult 文档](https://learn.microsoft.com/windows/win32/api/winusb/nf-winusb-winusb_getoverlappedresult) 和 [CancelIoEx 文档](https://learn.microsoft.com/windows/win32/api/ioapiset/nf-ioapiset-cancelioex)。
+
+复测使用上述两个提交的独立 Release x64 构建，均用 .NET 11。CAN0 外部回环使用 64 B CAN FD 帧，窗口 14 帧，每包最多 7 帧，IN 缓冲区 4096 B、深度 1、RAW_IO 关闭。每种实现预热 2 秒，随后遍历三种实现的全部六种次序，每轮独立启动进程并测量 10 秒。用各自的对照程序运行 `usbsharp 10`，用旧版对照程序运行 `libusbdotnet 10 <libusb-1.0.dll 路径>`。三个版本共完成 18 轮正式测量，依次校验 413,682、411,122、412,572 帧。各轮主机和固件计数一致，缺失、重复、固件失败或丢弃均为零。每次结束均读回原位定时和模式并恢复原使能状态。
+
+另外各采集了一轮 10 秒 GC 分配跟踪。旧版的等待协调状态机、收尾状态机、等待信号任务和可取消等待合计采样到约 23.3 MB，新版的采样总量为 24.26 MB，其中基准程序约占 9.14 MB。逐轮文件中的 `AllocationTrace` 记录保留了采样分组。这两轮未计入中位数。
+
+候选版本在真机上另通过 10,000 次定向取消和 1,000 次关闭，每次关闭时有四笔挂起读取。最后重开板卡，读回的固件版本一致。
+
+## 初次回环对照
+
+2026-12-03，在 DM-USB2CANFD-S（AUS 2.0.3）上，UsbSharp 和 LibUsbDotNet 3.0.224 均完成持续收发。六轮中 UsbSharp 有五轮帧率稍高，六轮的进程托管分配均高于 LibUsbDotNet。当时的主要差距是每笔异步传输的托管分配。[逐轮结果](aus-2.0.3-x64.jsonl)
 
 | 正式轮次的中位数 | UsbSharp | LibUsbDotNet |
 |---|---:|---:|
