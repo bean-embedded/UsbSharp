@@ -45,6 +45,7 @@ internal sealed class CanCredits
         }
         uint sequence = U32(data[10..]);
         if (U32(data[6..]) != Session || unchecked((int)(sequence - _nextSequence)) < 0) return;
+        var packet = data;
         int records = data[3], delta = 0;
         bool? enabled = Enabled;
         Stats? stats = null;
@@ -64,7 +65,11 @@ internal sealed class CanCredits
             else if (data[1] == 0 && data[0] is 1 or 2) throw new InvalidDataException("0x83 已知记录长度无效。");
             data = data[(4 + length)..];
         }
-        if (!data.IsEmpty || Available + delta > Capacity) throw new InvalidDataException("状态包尾部或 credit 增量无效。");
+        if (!data.IsEmpty)
+            throw new InvalidDataException($"0x83 解析 {records} 条记录后剩余 {data.Length} B，数据 {Convert.ToHexString(packet)}。");
+        if (delta > Capacity - Available)
+            throw new InvalidDataException($"0x83 额度超限，可用 {Available}，回补 {delta}，容量 {Capacity}，" +
+                $"下一序号 0x{_nextSequence:X8}，收到 0x{sequence:X8}，数据 {Convert.ToHexString(packet)}。");
         _nextSequence = unchecked(sequence + 1);
         Available += delta;
         Enabled = enabled;
