@@ -24,6 +24,17 @@ if (args.Length > 0 && args[0] == "--usb2canfd-lifetime")
     catch (Exception error) { Console.Error.WriteLine($"FAIL USB2CANFD: {error}"); return 1; }
 }
 
+if (args.Length > 0 && args[0] == "--usb2canfd-reopen")
+{
+    if (args.Length != 3 || args[1] is not ("native" or "idle" or "pending") ||
+        !int.TryParse(args[2], out int rounds) || rounds is < 1 or > 100_000)
+    {
+        Console.Error.WriteLine("用法：--usb2canfd-reopen <native|idle|pending> <轮数 1～100000>");
+        return 2;
+    }
+    return await BoardReopenTests.RunAsync(args[1], rounds);
+}
+
 var tests = NativeTests.Cases.Concat(DiscoveryTests.Cases).Concat(DeviceTests.Cases)
     .Concat(EndpointTests.Cases).Concat(DescriptorTests.Cases)
     .Concat(ControlTransferTests.Cases).Concat(PipeTransferTests.Cases)
