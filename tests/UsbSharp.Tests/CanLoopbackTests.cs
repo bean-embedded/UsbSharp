@@ -13,6 +13,7 @@ internal static class CanLoopbackTests
             Check.Equal((nint)2, NativeLibUsb.SelectSingleBoard([1, 2], d => d == 2));
         }),
         ("Loopback: 同步 IN 在空读后可取消，OUT 超时不重发", WorkerTimeout),
+        ("Loopback: 统计等待自己的时限到期仍报告超时", InitialReportTimeout),
         ("Loopback: 等待初始统计时单槽取消保留原令牌", () => NonHeadFailure(independentCancel: true)),
         ("Loopback: 第三个槽已失败时取消并等待队首", () => NonHeadFailure(immediate: true)),
         ("Loopback: 非队首异步失败打断统计等待", () => NonHeadFailure()),
@@ -133,6 +134,25 @@ internal static class CanLoopbackTests
             Check.Equal((byte)0x81, pipe);
             if (count == 0) token.Register(canceled.Set);
             return reads[count++].Task;
+        }
+    }
+
+    private static void InitialReportTimeout()
+    {
+        byte[] sync = new byte[18];
+        BinaryPrimitives.WriteUInt32LittleEndian(sync, 123);
+        sync[8] = sync[10] = sync[16] = 1;
+        using var watchdog = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var run = CanLoopbackStream.MeasureAsync(Wait, "test", false, CanCredits.FromReply(sync, 123), 1, 14,
+            new("fake", 80_000_000, new string('0', 44)), watchdog.Token, readDepth: 4);
+        var timeout = Check.Throws<TimeoutException>(() => run.GetAwaiter().GetResult());
+        Check.Equal("等待周期统计超时。", timeout.Message);
+        Check.True(!watchdog.IsCancellationRequested);
+
+        static async Task<int> Wait(byte pipe, Memory<byte> buffer, CancellationToken token)
+        {
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
         }
     }
 
