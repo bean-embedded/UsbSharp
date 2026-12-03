@@ -4,9 +4,10 @@ using Microsoft.Diagnostics.Tracing.Etlx;
 using Microsoft.Diagnostics.Tracing.Parsers.Clr;
 using System.Text.Json;
 
-if (args.Length != 1 || !File.Exists(args[0]))
+bool detailed = args is [_, "--detail"];
+if ((args.Length != 1 && !detailed) || !File.Exists(args[0]))
 {
-    Console.Error.WriteLine("用法：dotnet run --file scripts/report-event-profile.cs -- <单次回环.nettrace>");
+    Console.Error.WriteLine("用法：dotnet run --file scripts/report-event-profile.cs -- <单次回环.nettrace> [--detail]");
     return 2;
 }
 
@@ -41,6 +42,13 @@ try
         for (; frame is not null; frame = frame.Caller)
         {
             string name = frame.CodeAddress.FullMethodName;
+            if (detailed)
+            {
+                string? category = AllocationGroup(name, tick.TypeName);
+                if (category is null) continue;
+                group = category;
+                break;
+            }
             // 从分配点往外走，按最近的项目组件计一次，避免嵌套调用重复归因。
             if (name.StartsWith("UsbSharp.Transfers.OverlappedRequest", StringComparison.Ordinal)) { group = "OverlappedRequest"; break; }
             if (name.StartsWith("UsbSharp.Transfers.EventCompletionCoordinator.Register(", StringComparison.Ordinal) ||
@@ -64,3 +72,30 @@ try
     return 0;
 }
 finally { File.Delete(scratch); }
+
+// 先找距离分配点最近的库或基准帧，再用类型分辨被 JIT 内联到同一帧的对象。
+static string? AllocationGroup(string frame, string type)
+{
+    if (frame.StartsWith("UsbSharp.Transfers.EventCompletionCoordinator", StringComparison.Ordinal))
+    {
+        if (type.Contains("<RunAsync>") && type.StartsWith("AsyncStateMachineBox")) return "CoordinatorStateMachine";
+        if (type.Contains("CancellationPromise")) return "CancellationWait";
+        if (type == "System.Threading.RegisteredWaitHandle" || type.Contains("WaitOrTimerCallback") ||
+            frame.StartsWith("UsbSharp.Transfers.EventCompletionCoordinator.Register(")) return "WaitRegistration";
+        if (type == "SignalWait" || type is "System.Threading.Tasks.Task`1[System.Boolean]" or
+            "System.Threading.Tasks.TaskCompletionSource`1[System.Boolean]") return "SignalTask";
+        if (type == "UsbSharp.Transfers.OverlappedRequest") return "RequestStorage";
+        return "OtherCoordinator";
+    }
+    if (frame.StartsWith("UsbSharp.Transfers.OverlappedRequest")) return "RequestStorage";
+    if (frame.StartsWith("UsbSharp.UsbDevice"))
+    {
+        if (type.Contains("<CompleteRequestAsync>")) return "DeviceCompletionStateMachine";
+        if (type.Contains("DisplayClass") || type is "SubmitNative" or "QueryNative" or "CancelNative") return "DeviceTransferDelegates";
+        return "OtherDevice";
+    }
+    if (frame.StartsWith("LibUsbDotNet.")) return "LibUsbDotNet";
+    if (frame.StartsWith("Program+") && frame.Contains("Transfer|")) return "ComparisonAdapter";
+    if (frame.StartsWith("UsbSharp.Benchmarks.")) return "Benchmark";
+    return null;
+}
