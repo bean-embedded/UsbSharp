@@ -37,6 +37,8 @@ namespace UsbSharp
         private readonly Func<SafeFileHandle, bool>? _cancelIo;
         private nint _interfaceHandle;
         private readonly GetPipePolicyNative _getReadPolicy;
+        private readonly OverlappedRequest.QueryNative _queryAsyncResult;
+        private readonly OverlappedRequest.CancelNative _cancelAsyncRequest;
         private readonly InterfaceState _initialState;
         private Dictionary<byte, InterfaceState>? _associated;
         private int _disposed;
@@ -49,7 +51,7 @@ namespace UsbSharp
         private int _activeRequests;
         private TaskCompletionSource? _requestsDrained;
 
-        private UsbDevice(string path, SafeFileHandle file, nint interfaceHandle,
+        private unsafe UsbDevice(string path, SafeFileHandle file, nint interfaceHandle,
             Func<nint, bool> freeInterface, Func<SafeFileHandle, bool> cancelIo, GetPipePolicyNative getReadPolicy)
         {
             _getReadPolicy = getReadPolicy;
@@ -59,6 +61,8 @@ namespace UsbSharp
             _file = file;
             _interfaceHandle = interfaceHandle;
             _cancelIo = cancelIo;
+            _queryAsyncResult = QueryAsyncResult;
+            _cancelAsyncRequest = CancelRequest;
         }
 
         /// <summary>打开本会话时使用的设备接口路径。</summary>
@@ -528,7 +532,7 @@ namespace UsbSharp
         public unsafe Task<int> ReadAsync(UsbEndpoint endpoint, Memory<byte> buffer, CancellationToken cancellationToken)
         {
             return TransferAsyncCore(endpoint, buffer, isRead: true,
-                WinUsbNative.WinUsb_GetCurrentAlternateSetting, WinUsbNative.WinUsb_ReadPipe, QueryOverlapped,
+                WinUsbNative.WinUsb_GetCurrentAlternateSetting, WinUsbNative.WinUsb_ReadPipe,
                 cancellationToken: cancellationToken);
         }
 
@@ -546,25 +550,25 @@ namespace UsbSharp
         public unsafe Task<int> WriteAsync(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
         {
             return TransferAsyncCore(endpoint, buffer, isRead: false,
-                WinUsbNative.WinUsb_GetCurrentAlternateSetting, WinUsbNative.WinUsb_WritePipe, QueryOverlapped,
+                WinUsbNative.WinUsb_GetCurrentAlternateSetting, WinUsbNative.WinUsb_WritePipe,
                 cancellationToken: cancellationToken);
         }
 
         private unsafe bool CancelRequest(NativeOverlapped* overlapped)
             => Kernel32Native.CancelIoEx(_file!, overlapped);
 
-        private static unsafe bool QueryOverlapped(nint handle, NativeOverlapped* overlapped, out uint count)
-            => WinUsbNative.WinUsb_GetOverlappedResult(handle, overlapped, out count, wait: false);
+        private unsafe bool QueryAsyncResult(NativeOverlapped* overlapped, out uint count)
+            => WinUsbNative.WinUsb_GetOverlappedResult(_interfaceHandle, overlapped, out count, wait: false);
 
         internal unsafe Task<int> TransferAsyncCore(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer,
             bool isRead, GetCurrentSetting getCurrentSetting, PipeTransferNative transfer,
-            QueryOverlappedNative query, EventCompletionCoordinator.RegisterWait? registerWait = null,
+            QueryOverlappedNative? query = null, EventCompletionCoordinator.RegisterWait? registerWait = null,
             CancellationToken cancellationToken = default, OverlappedRequest.CancelNative? cancel = null)
         {
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled<int>(cancellationToken);
             if (cancellationToken.CanBeCanceled)
-                cancel ??= CancelRequest;
+                cancel ??= _cancelAsyncRequest;
             InterfaceState state;
             PipeRecovery? lastRecovery;
             lock (_lifecycleSync)
@@ -576,39 +580,48 @@ namespace UsbSharp
                 if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);
             }
 
-            // Pin 可调用用户提供的 MemoryManager。准备工作在设备锁外执行。
-            byte pipeId = endpoint.PipeId;
-            bool admitted = false;
+            // Pin 可重入设备，因此提交时再核对端点、策略和关闭状态。
+            var submission = new PipeSubmission(this, state, endpoint, lastRecovery, transfer, cancellationToken);
             Task<int> request = EventCompletionCoordinator.RunAsync(buffer,
-                isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe",
-                (data, length, overlapped) =>
+                isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe", submission, PipeSubmission.Submit,
+                query is null ? _queryAsyncResult : BindQuery(query), endpoint.PipeId, registerWait, cancellationToken, cancel, this);
+            // 首次异步等待前已尝试提交。只对已登记的请求执行排空收尾。
+            return submission.Admitted ? CompleteRequestAsync(request, state, endpoint.PipeId) : request;
+        }
+
+        // 测试可以按请求替换查询入口，正式读写共用会话创建时绑定的初始接口查询。
+        private unsafe OverlappedRequest.QueryNative BindQuery(QueryOverlappedNative query)
+            => (NativeOverlapped* overlapped, out uint count) => query(_interfaceHandle, overlapped, out count);
+
+        private sealed class PipeSubmission(UsbDevice device, InterfaceState state, UsbEndpoint endpoint,
+            PipeRecovery? lastRecovery, PipeTransferNative transfer, CancellationToken token)
+        {
+            internal bool Admitted { get; private set; }
+
+            internal static unsafe bool Submit(PipeSubmission request, byte* data, uint length, NativeOverlapped* overlapped)
+                => request.Submit(data, length, overlapped);
+
+            private unsafe bool Submit(byte* data, uint length, NativeOverlapped* overlapped)
+            {
+                byte pipeId = endpoint.PipeId;
+                bool submitted;
+                int error;
+                lock (device._lifecycleSync)
                 {
-                    bool submitted;
-                    int error;
-                    lock (_lifecycleSync)
-                    {
-                        // 关闭可能在准备期间完成。只有仍开放的会话才登记并投递。
-                        ObjectDisposedException.ThrowIf(IsDisposed, this);
-                        state.CheckEndpoint(endpoint); // Pin 或注册等待期间可能发生了切换。
-                        if (state.Recoveries.GetValueOrDefault(pipeId) != lastRecovery)
-                            throw new InvalidOperationException("准备传输期间管道已执行维护，请重新提交。");
-                        if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);
-                        cancellationToken.ThrowIfCancellationRequested();
-                        RegisterPipeRequest(state, pipeId);
-                        admitted = true;
-                        submitted = transfer(state.Handle, pipeId, data, length, null, overlapped);
-                        error = submitted ? 0 : Marshal.GetLastPInvokeError();
-                    }
-                    // 退出有竞争的锁可能覆盖线程上的错误码。把原值交回请求状态机。
-                    if (!submitted)
-                        Marshal.SetLastPInvokeError(error);
-                    return submitted;
-                },
-                // WinUsb_GetOverlappedResult 使用 WinUsb_Initialize 返回的初始接口，直到请求收尾都有效。
-                (NativeOverlapped* overlapped, out uint count) => query(_interfaceHandle, overlapped, out count),
-                pipeId, registerWait, cancellationToken, cancel, this);
-            // 协调器在第一次异步等待前已尝试投递，因此可在此读取接纳结果。
-            return admitted ? CompleteRequestAsync(request, state, pipeId) : request;
+                    ObjectDisposedException.ThrowIf(device.IsDisposed, device);
+                    state.CheckEndpoint(endpoint);
+                    if (state.Recoveries.GetValueOrDefault(pipeId) != lastRecovery)
+                        throw new InvalidOperationException("准备传输期间管道已执行维护，请重新提交。");
+                    if (endpoint.IsIn) device.ValidateRawReadLocked(state, endpoint, (int)length);
+                    token.ThrowIfCancellationRequested();
+                    device.RegisterPipeRequest(state, pipeId);
+                    Admitted = true;
+                    submitted = transfer(state.Handle, pipeId, data, length, null, overlapped);
+                    error = submitted ? 0 : Marshal.GetLastPInvokeError();
+                }
+                if (!submitted) Marshal.SetLastPInvokeError(error);
+                return submitted;
+            }
         }
 
         private async Task<int> CompleteRequestAsync(Task<int> request, InterfaceState state, byte pipeId)
