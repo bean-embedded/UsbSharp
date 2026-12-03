@@ -14,3 +14,5 @@
 | 4 | perf | 561.545 | 1718.750 | 6876.732 | 3.039 | 5.134 | 0.312 |
 
 用 .NET 11 x64 编译 `benchmarks/UsbSharp.LibUsbDotNetComparison`。从两个检出交替执行 `dotnet <比较程序.dll> usbsharp 4 2 --read-depth 1` 和深度 4。采样时用 `dotnet-trace collect --profile gc-verbose --providers UsbSharp-Benchmark --output base.nettrace -- dotnet <比较程序.dll> usbsharp 8 --read-depth 4`，再运行 `dotnet run --file scripts/report-event-profile.cs -- base.nettrace --types`。CPU 采样构建使用 `-p:UsbSharpCpuProfile=true`，dotTrace 使用 `start --profiling-type=Sampling --time-measurement=ThreadCycleTime --use-api -- <比较程序.exe> usbsharp 8 --read-depth 4`。每轮窗口有独立起止标记。
+
+另做七轮会话重开，在关闭后取样。排除首轮后，尾三轮与头三轮的进程句柄中位数相差 1，私有内存相差 397,312 B。短期样本反映该进程整体资源变化。[关闭后取样](closed-resources.jsonl)
