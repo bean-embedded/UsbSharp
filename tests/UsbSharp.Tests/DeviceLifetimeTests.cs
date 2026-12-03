@@ -37,6 +37,8 @@ internal static unsafe class DeviceLifetimeTests
         ("System: 真实立即读取的事件复用后，过期通知不能结束新读取", SystemPoolReuse),
         ("System: 池化读取定向取消后，关闭会话排空其余真实 I/O", SystemPoolCancelAndClose),
         ("System: 同一命名管道的两次真实读取仅取消指定请求", SystemTargetedCancel),
+        ("System: 四笔同端点读取定向取消一笔，其余三笔按提交顺序收到短读", SystemFourReadCancel),
+        ("System: 关闭会话等待四笔真实读取到达终态并解除固定", SystemFourReadClose),
         ("AsyncPipes: 公开读写拒绝无效端点和已关闭会话", PublicValidation),
         ("AsyncPipes: 挂起读取写入指定切片并返回短读长度", ReadSlice),
         ("AsyncPipes: 写入只读切片并报告短写，不补发", WriteSlice),
@@ -1020,6 +1022,64 @@ internal static unsafe class DeviceLifetimeTests
         Check.Equal(1, reused.Memory.UnpinCalls);
         Check.True(fake.File.IsClosed);
     });
+
+    private static void SystemFourReadCancel() => WithSystemPipe((fake, server) =>
+    {
+        using var stop = new CancellationTokenSource();
+        Request[] reads = StartFourReads(fake, stop.Token);
+        stop.Cancel();
+        AssertCanceled(reads[1].Task!, stop.Token);
+        Check.Equal(1, reads[1].Memory.UnpinCalls);
+        foreach (int i in new[] { 0, 2, 3 })
+        {
+            Check.True(!reads[i].Task!.IsCompleted && reads[i].Memory.IsPinned);
+            server.WriteByte((byte)(0x41 + i));
+            Check.Equal(1, reads[i].Result());
+            Check.Equal((byte)(0x41 + i), reads[i].Memory.GetSpan()[0]);
+            Check.Equal(1, reads[i].Memory.UnpinCalls);
+        }
+    });
+
+    private static void SystemFourReadClose() => WithSystemPipe((fake, _) =>
+    {
+        Request[] reads = StartFourReads(fake);
+        using var queryEntered = new ManualResetEventSlim();
+        using var allowQuery = new ManualResetEventSlim();
+        // 暂停一笔读取的结果查询，确认关闭仍保留其缓冲区与设备句柄。
+        reads[2].BeforeQueryReturn = () =>
+        {
+            queryEntered.Set();
+            Check.True(allowQuery.Wait(TimeSpan.FromSeconds(5)));
+        };
+        Task close = fake.Device.DisposeAsync().AsTask();
+        try
+        {
+            Check.True(queryEntered.Wait(TimeSpan.FromSeconds(5)));
+            Check.True(!close.IsCompleted && !fake.File.IsClosed && fake.FreeCalls == 0);
+            Check.True(reads[2].Memory.IsPinned && reads[2].Memory.UnpinCalls == 0);
+        }
+        finally { allowQuery.Set(); }
+        Finish(close);
+        foreach (Request read in reads)
+        {
+            Check.Equal(995, Check.Throws<UsbException>(() => read.Result()).NativeErrorCode);
+            Check.Equal(1, read.Memory.UnpinCalls);
+        }
+        Check.True(fake.File.IsClosed && fake.FreeCalls == 1);
+    });
+
+    private static Request[] StartFourReads(FakeDevice fake, CancellationToken secondToken = default)
+    {
+        var reads = new Request[4];
+        for (int i = 0; i < reads.Length; i++)
+        {
+            reads[i] = fake.CreateRequest();
+            reads[i].Start(token: i == 1 ? secondToken : default, pooled: true);
+            Check.True(!reads[i].Task!.IsCompleted && reads[i].Memory.IsPinned);
+        }
+        Check.Equal(4, reads.Select(read => read.SignalHandle).Distinct().Count());
+        return reads;
+    }
 
     private static void WithSystemPipe(Action<FakeDevice, NamedPipeServerStream> run, int bufferSize = 0)
     {

@@ -1,0 +1,368 @@
+diff --git a/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs b/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs
+index 5e437f6..0c405cd 100644
+--- a/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs
++++ b/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs
+@@ -80,18 +80,29 @@ internal static class CanLoopbackStream
+         }
+     }
+ 
++    internal static int ReadDepth => Environment.GetEnvironmentVariable("USBSHARP_READ_DEPTH") switch
++    {
++        null or "1" => 1,
++        "4" => 4,
++        _ => throw new ArgumentException("读取深度支持 1 或 4。")
++    };
++
+     internal static async Task<CanRun> MeasureAsync(CanLoopback.BulkTransfer bulk, string backend, bool rawIo,
+         CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null)
+     {
+-        byte[] outBuffer = new byte[7 * TxSize], inBuffer = new byte[4096], statusBuffer = new byte[512];
++        int depth = ReadDepth, head = 0;
++        byte[] outBuffer = new byte[7 * TxSize], statusBuffer = new byte[512];
++        var buffers = Enumerable.Range(0, depth).Select(_ => new byte[4096]).ToArray();
++        var reads = new CanPending[depth];
++        var submitted = new long[depth];
+         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+-        // 单个协调循环拥有计数、credit 及三个缓冲区。每条管道最多挂一笔 I/O。
++        // 数据 IN 的每一笔使用独立缓冲区，按提交顺序交付短读与跨包记录。
+         using var wakeOnCancel = workers is null ? default : token.UnsafeRegister(static w => ((CanPipeWorkers)w!).Wake(), workers);
+-        CanPending read = default, update = default, write = default;
++        CanPending update = default, write = default;
+         int issued = 0, confirmed = 0, batch = 0;
+         int capacity = checked((seconds + 4) * 16384); // 与 C 基准相同，窗口内不扩容。
+         var receiver = new Receiver(credit.Session, capacity);
+-        long inWindow = 0, rxStarted = 0;
++        long inWindow = 0;
+         long drainStarted = 0, allocated = 0;
+         double cpuMilliseconds = 0, elapsedSeconds = 0;
+         var latency = new List<long>(4096);
+@@ -102,7 +113,7 @@ internal static class CanLoopbackStream
+         var errors = new CanCleanup();
+         try
+         {
+-            read = SubmitRead();
++            for (int i = 0; i < depth; i++) SubmitRead(i);
+             update = Submit(0x83, statusBuffer);
+             async Task NextReport(int? expectedTx = null)
+             {
+@@ -162,15 +173,16 @@ internal static class CanLoopbackStream
+                     wakeDeadline = Stopwatch.GetTimestamp() + 3 * Stopwatch.Frequency;
+                 }
+                 if (stopping && (!write.Active && receiver.Frames == issued || alarm.IsCompleted)) break;
+-                if (read.IsCompleted)
++                if (reads[head].IsCompleted)
+                 {
+-                    int n = read.GetResult();
++                    int n = reads[head].GetResult();
+                     long observed = Stopwatch.GetTimestamp();
+                     if (observed < windowEnd) windowTransfers++;
+-                    if (rxStarted >= windowStart && observed < windowEnd && n > 0 && latency.Count < latency.Capacity)
+-                        latency.Add(observed - rxStarted);
+-                    receiver.Accept(inBuffer.AsSpan(0, n), issued);
+-                    read = SubmitRead();
++                    if (submitted[head] >= windowStart && observed < windowEnd && n > 0 && latency.Count < latency.Capacity)
++                        latency.Add(observed - submitted[head]);
++                    receiver.Accept(buffers[head].AsSpan(0, n), issued);
++                    SubmitRead(head);
++                    head = (head + 1) % depth;
+                 }
+                 if (update.IsCompleted)
+                 {
+@@ -200,9 +212,9 @@ internal static class CanLoopbackStream
+                     }
+                 }
+                 if (stopping && !write.Active && receiver.Frames == issued) break;
+-                if (workers is not null) workers.WaitForCompletion(wakeDeadline);
+-                else if (!write.Active) await Task.WhenAny(read.Task!, update.Task!, alarm);
+-                else await Task.WhenAny(read.Task!, update.Task!, write.Task!, alarm);
++                if (workers is not null) workers.WaitForCompletion(wakeDeadline, head);
++                else if (!write.Active) await Task.WhenAny(reads[head].Task!, update.Task!, alarm);
++                else await Task.WhenAny(reads[head].Task!, update.Task!, write.Task!, alarm);
+             }
+             // 等 OUT 终态后再归还缓冲区。超时视为失败，不能将提交数直接当作发送成功数。
+             if (write.Active) throw new TimeoutException("测量结束后 OUT 仍未完成。");
+@@ -215,7 +227,7 @@ internal static class CanLoopbackStream
+             drainStarted = Stopwatch.GetTimestamp();
+             await errors.TryAsync("取消在途传输", stop.CancelAsync);
+             if (workers is not null) await errors.TryAsync("中止同步管道", workers.AbortPendingAsync);
+-            await errors.DrainAsync("0x81", read.AsTask(), stop.Token);
++            foreach (var read in reads) await errors.DrainAsync("0x81", read.AsTask(), stop.Token);
+             await errors.DrainAsync("0x83", update.AsTask(), stop.Token);
+             await errors.DrainAsync("0x01", write.AsTask(), stop.Token);
+             errors.ThrowIfFailed();
+@@ -224,7 +236,7 @@ internal static class CanLoopbackStream
+         latency.Sort();
+         double? Percentile(double p) => latency.Count == 0 ? null :
+             latency[(int)Math.Ceiling(p * latency.Count) - 1] * 1000.0 / Stopwatch.Frequency;
+-        var result = new CanRun(backend, rawIo, seconds, window, workload, inBuffer.Length, 1, outBuffer.Length / TxSize,
++        var result = new CanRun(backend, rawIo, seconds, window, workload, buffers[0].Length, depth, outBuffer.Length / TxSize,
+             credit.Counters.Since(before), confirmed, receiver.Frames, receiver.Duplicates, receiver.Echoes, receiver.TailLength,
+             framesInWindow, elapsedSeconds, inWindow, (long)txInWindow * TxSize, latency.Count,
+             latency.Count == 0 ? null : latency.Average() * 1000.0 / Stopwatch.Frequency,
+@@ -239,10 +251,11 @@ internal static class CanLoopbackStream
+         CanPending Submit(byte address, Memory<byte> buffer) => workers is null
+             ? new CanPending(bulk(address, buffer, stop.Token)) : workers.Submit(address, buffer, stop.Token);
+ 
+-        CanPending SubmitRead()
++        void SubmitRead(int slot)
+         {
+-            rxStarted = Stopwatch.GetTimestamp();
+-            return Submit(0x81, inBuffer);
++            submitted[slot] = Stopwatch.GetTimestamp();
++            reads[slot] = workers is null ? new CanPending(bulk(0x81, buffers[slot], stop.Token))
++                : workers.Submit(0x81, buffers[slot], stop.Token, slot);
+         }
+ 
+     }
+diff --git a/benchmarks/UsbSharp.Benchmarks/CanPipeWorkers.cs b/benchmarks/UsbSharp.Benchmarks/CanPipeWorkers.cs
+index 9845345..1568338 100644
+--- a/benchmarks/UsbSharp.Benchmarks/CanPipeWorkers.cs
++++ b/benchmarks/UsbSharp.Benchmarks/CanPipeWorkers.cs
+@@ -20,9 +20,11 @@ internal sealed class CanPipeWorkers : IDisposable
+         {
+             if (useEvents)
+             {
+-                workers._events = new WinUsbWaitSet(device, [endpoints[0x81], endpoints[0x83], endpoints[0x01]], workers._completion);
++                UsbEndpoint[] slots = [endpoints[0x83], endpoints[0x01], ..Enumerable.Repeat(endpoints[0x81], CanLoopbackStream.ReadDepth)];
++                workers._events = new WinUsbWaitSet(device, slots, workers._completion);
+                 return workers;
+             }
++            if (CanLoopbackStream.ReadDepth != 1) throw new ArgumentException("固定线程仅支持读取深度 1。");
+             foreach (byte address in new byte[] { 0x81, 0x83, 0x01 })
+             {
+                 var endpoint = endpoints[address];
+@@ -45,23 +47,23 @@ internal sealed class CanPipeWorkers : IDisposable
+         }
+     }
+ 
+-    internal CanPending Submit(byte address, Memory<byte> buffer, CancellationToken stop)
++    internal CanPending Submit(byte address, Memory<byte> buffer, CancellationToken stop, int readSlot = 0)
+     {
+         Submissions++;
+-        if (_events is not null) return _events.Submit(address switch { 0x81 => 0, 0x83 => 1, 0x01 => 2, _ => throw new ArgumentOutOfRangeException(nameof(address)) }, buffer, stop);
++        if (_events is not null) return _events.Submit(address switch { 0x81 => 2 + readSlot, 0x83 => 0, 0x01 => 1, _ => throw new ArgumentOutOfRangeException(nameof(address)) }, buffer, stop);
+         var pipe = _pipes[address];
+         pipe.Submit(buffer, stop);
+         return new CanPending(pipe);
+     }
+ 
+     internal void Wake() => _completion.Set();
+-    internal void WaitForCompletion(long deadline)
++    internal void WaitForCompletion(long deadline, int head)
+     {
+         double remaining = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), deadline).TotalMilliseconds;
+         if (remaining <= 0) return;
+         WaitCalls++;
+         int timeout = (int)Math.Ceiling(remaining);
+-        if (_events is null ? _completion.WaitOne(timeout) : _events.Wait(timeout)) SignaledWaits++;
++        if (_events is null ? _completion.WaitOne(timeout) : _events.Wait(timeout, head)) SignaledWaits++;
+     }
+ 
+     internal Task AbortPendingAsync() => _events?.CancelPending() ?? Task.WhenAll(_abort.Select(abort => abort()));
+diff --git a/benchmarks/UsbSharp.Benchmarks/WinUsbWaitSet.cs b/benchmarks/UsbSharp.Benchmarks/WinUsbWaitSet.cs
+index d93f9f0..9ad8142 100644
+--- a/benchmarks/UsbSharp.Benchmarks/WinUsbWaitSet.cs
++++ b/benchmarks/UsbSharp.Benchmarks/WinUsbWaitSet.cs
+@@ -15,9 +15,9 @@ internal sealed class WinUsbWaitSet : IDisposable
+ 
+     internal WinUsbWaitSet(UsbDevice device, UsbEndpoint[] endpoints, WaitHandle wake)
+     {
+-        if (endpoints.Length is < 1 or > 62) throw new ArgumentOutOfRangeException(nameof(endpoints));
++        if (endpoints.Length is < 3 or > 62) throw new ArgumentOutOfRangeException(nameof(endpoints));
+         _slots = new Slot[endpoints.Length];
+-        _handles = new WaitHandle[endpoints.Length + 1];
++        _handles = new WaitHandle[4];
+         _handles[^1] = wake;
+         try
+         {
+@@ -26,7 +26,7 @@ internal sealed class WinUsbWaitSet : IDisposable
+                 var endpoint = endpoints[i];
+                 var handles = device.BindExperimentEndpoint(endpoint);
+                 _slots[i] = new Slot(endpoint, handles.Submit, handles.Release, handles.Initial, handles.File);
+-                _handles[i] = _slots[i].Signal;
++                if (i < 2) _handles[i] = _slots[i].Signal;
+             }
+         }
+         catch { foreach (var slot in _slots) slot?.Dispose(); throw; }
+@@ -39,7 +39,12 @@ internal sealed class WinUsbWaitSet : IDisposable
+         return new CanPending(slot);
+     }
+ 
+-    internal bool Wait(int milliseconds) => WaitHandle.WaitAny(_handles, milliseconds) != WaitHandle.WaitTimeout;
++    internal bool Wait(int milliseconds, int head)
++    {
++        // 后提交的读即便已完成，也必须等队首先交付。只监听当前可消费的三个槽。
++        _handles[2] = _slots[2 + head].Signal;
++        return WaitHandle.WaitAny(_handles, milliseconds) != WaitHandle.WaitTimeout;
++    }
+ 
+     internal Task CancelPending()
+     {
+diff --git a/benchmarks/UsbSharp.LibUsbDotNetComparison/Program.cs b/benchmarks/UsbSharp.LibUsbDotNetComparison/Program.cs
+index 86849db..2f400a4 100644
+--- a/benchmarks/UsbSharp.LibUsbDotNetComparison/Program.cs
++++ b/benchmarks/UsbSharp.LibUsbDotNetComparison/Program.cs
+@@ -38,7 +38,10 @@ try
+     int window = Environment.GetEnvironmentVariable("USBSHARP_EXPERIMENT_WINDOW") switch
+     { null or "14" => 14, "7" => 7, _ => throw new ArgumentException("实验窗口支持 7 或 14 帧。") };
+     if (args[0] is "usbsharp" or "usbsharp-workers" or "usbsharp-events")
+-        await CanLoopback.RunAsync(seconds, window, false, null, stop.Token, useWorkers: args[0] != "usbsharp", useEvents: args[0] == "usbsharp-events");
++    {
++        foreach (int duration in new[] { 2, seconds })
++            await CanLoopback.RunAsync(duration, window, false, null, stop.Token, useWorkers: args[0] != "usbsharp", useEvents: args[0] == "usbsharp-events");
++    }
+     else
+         await RunLibUsbDotNetAsync(Path.GetFullPath(args[2]), seconds, stop.Token);
+     return 0;
+diff --git a/benchmarks/libusb-c/loopback.c b/benchmarks/libusb-c/loopback.c
+index 2451ef9..68a15ae 100644
+--- a/benchmarks/libusb-c/loopback.c
++++ b/benchmarks/libusb-c/loopback.c
+@@ -365,10 +365,11 @@ static bool cancel_and_drain(libusb_context *ctx, struct slot *slots, int count)
+ }
+ 
+ static bool measure(libusb_context *ctx, libusb_device_handle *device, struct credit *credit,
+-                    int seconds, int window, bool raw_io)
++                    int seconds, int window, bool raw_io, int depth)
+ {
+-    enum { INPUT, STATUS, OUTPUT, SLOTS };
+-    uint8_t input[RX_BUFFER], status[512], output[BATCH * TX_SIZE];
++    enum { STATUS, OUTPUT, INPUT, MAX_READS = 4 };
++    int head = 0, count = INPUT + depth;
++    uint8_t input[MAX_READS][RX_BUFFER], status[512], output[BATCH * TX_SIZE];
+     int64_t latency[SAMPLE_LIMIT];
+     int samples = 0, issued = 0, confirmed = 0, batch = 0;
+     int window_rx = 0, window_tx = 0;
+@@ -377,21 +378,22 @@ static bool measure(libusb_context *ctx, libusb_device_handle *device, struct cr
+     int64_t deadline = 0, finish = 0;
+     double cpu_start = 0, cpu_window = 0;
+     bool measuring = false, finished = false, ok = false;
+-    struct slot slots[SLOTS] = { 0 };
++    struct slot slots[INPUT + MAX_READS] = { 0 };
+     struct rx_state rx = { .highest = -1 };
+     // At 5 Mbit/s, transmitting 64 payload bytes alone caps the rate below 10,000 frames/s.
+     int max_frames = (seconds + 4) * 16384;
+     rx.seen = calloc((size_t)(max_frames + 7) / 8, 1);
+     if (!rx.seen) goto done;
+-    uint8_t *buffers[] = { input, status, output };
+-    int lengths[] = { sizeof input, sizeof status, sizeof output };
+-    uint8_t endpoints[] = { CAN_IN, STATUS_IN, CAN_OUT };
+-    for (int i = 0; i < SLOTS; i++) {
++    for (int i = 0; i < count; i++) {
++        uint8_t endpoint = i == STATUS ? STATUS_IN : i == OUTPUT ? CAN_OUT : CAN_IN;
++        uint8_t *buffer = i == STATUS ? status : i == OUTPUT ? output : input[i - INPUT];
++        int length = i == STATUS ? sizeof status : i == OUTPUT ? sizeof output : RX_BUFFER;
+         slots[i].transfer = libusb_alloc_transfer(0);
+         if (!slots[i].transfer) goto done;
+-        libusb_fill_bulk_transfer(slots[i].transfer, device, endpoints[i], buffers[i], lengths[i], completed, &slots[i], 0);
++        libusb_fill_bulk_transfer(slots[i].transfer, device, endpoint, buffer, length, completed, &slots[i], 0);
+     }
+-    if (!submit(&slots[INPUT]) || !submit(&slots[STATUS])) goto done;
++    for (int i = 0; i < depth; i++) if (!submit(&slots[INPUT + i])) goto done;
++    if (!submit(&slots[STATUS])) goto done;
+ 
+     int64_t wait_report = now() + 4 * frequency;
+     int final_report = 0;
+@@ -406,17 +408,18 @@ static bool measure(libusb_context *ctx, libusb_device_handle *device, struct cr
+             window_bytes = rx.bytes;
+             cpu_window = cpu_ms() - cpu_start;
+         }
+-        if (slots[INPUT].ready) {
+-            if (!result_ok(&slots[INPUT])) goto done;
+-            int length = slots[INPUT].length;
+-            if (measuring && !finished && slots[INPUT].submitted >= deadline - (int64_t)seconds * frequency &&
++        if (slots[INPUT + head].ready) {
++            if (!result_ok(&slots[INPUT + head])) goto done;
++            int length = slots[INPUT + head].length;
++            if (measuring && !finished && slots[INPUT + head].submitted >= deadline - (int64_t)seconds * frequency &&
+                 length > 0 && samples < SAMPLE_LIMIT)
+-                latency[samples++] = stamp - slots[INPUT].submitted;
+-            if (!receive(&rx, credit->session, issued, input, length)) {
++                latency[samples++] = stamp - slots[INPUT + head].submitted;
++            if (!receive(&rx, credit->session, issued, input[head], length)) {
+                 fprintf(stderr, "Invalid CAN RX sequence or payload\n");
+                 goto done;
+             }
+-            if (!submit(&slots[INPUT])) goto done;
++            if (!submit(&slots[INPUT + head])) goto done;
++            head = (head + 1) % depth;
+         }
+         if (slots[STATUS].ready) {
+             if (!result_ok(&slots[STATUS])) goto done;
+@@ -480,26 +483,26 @@ static bool measure(libusb_context *ctx, libusb_device_handle *device, struct cr
+                 if (!submit(&slots[OUTPUT])) goto done;
+             }
+         }
+-        if (!events(ctx)) goto done;
++        if (!slots[INPUT + head].ready && !events(ctx)) goto done;
+     }
+ 
+ done:;
+     int64_t drain_start = now();
+-    bool drained = cancel_and_drain(ctx, slots, SLOTS);
++    bool drained = cancel_and_drain(ctx, slots, count);
+     double drain_ms = milliseconds(now() - drain_start);
+     if (ok && drained) {
+         qsort(latency, (size_t)samples, sizeof latency[0], compare_ticks);
+         double p50 = samples > 0 ? milliseconds(latency[(samples + 1) / 2 - 1]) : 0;
+         double p99 = samples > 0 ? milliseconds(latency[(samples * 99 + 99) / 100 - 1]) : 0;
+         const struct libusb_version *version = libusb_get_version();
+-        printf("{\"Backend\":\"C + libusb %u.%u.%u\",\"RawIo\":%s,\"Seconds\":%d,\"Window\":%d,"
++        printf("{\"Backend\":\"C + libusb %u.%u.%u\",\"RawIo\":%s,\"Seconds\":%d,\"Window\":%d,\"RxDepth\":%d,"
+                "\"TxConfirmed\":%d,\"RxVerified\":%d,\"Missing\":%d,\"Duplicates\":%d,"
+                "\"Board\":{\"Admitted\":%" PRIu32 ",\"Completed\":%" PRIu32 ",\"TxDropped\":%" PRIu32 ",\"Failed\":%" PRIu32
+                ",\"Received\":%" PRIu32 ",\"RxDropped\":%" PRIu32 "},"
+                "\"FramesPerSecond\":%.1f,\"UsbInMiBps\":%.6f,\"UsbOutMiBps\":%.6f,"
+                "\"RxLatencySamples\":%d,\"RxP50Milliseconds\":%.4f,\"RxP99Milliseconds\":%.4f,"
+                "\"ProcessCpuMilliseconds\":%.3f,\"DrainMilliseconds\":%.4f}\n",
+-               version->major, version->minor, version->micro, raw_io ? "true" : "false", seconds, window,
++               version->major, version->minor, version->micro, raw_io ? "true" : "false", seconds, window, depth,
+                confirmed, rx.count, confirmed - rx.count, rx.duplicates,
+                credit->counters[ADMITTED] - before[ADMITTED], credit->counters[COMPLETED] - before[COMPLETED],
+                credit->counters[TX_DROPPED] - before[TX_DROPPED], credit->counters[TX_FAILED] - before[TX_FAILED],
+@@ -510,12 +513,12 @@ done:;
+             board_matches(before, credit->counters, (uint32_t)confirmed, (uint32_t)rx.count);
+         if (!ok) fprintf(stderr, "CAN loopback accounting mismatch\n");
+     }
+-    for (int i = 0; i < SLOTS; i++) if (slots[i].transfer) libusb_free_transfer(slots[i].transfer);
++    for (int i = 0; i < count; i++) if (slots[i].transfer) libusb_free_transfer(slots[i].transfer);
+     free(rx.seen);
+     return ok && drained;
+ }
+ 
+-static bool run(libusb_context *ctx, libusb_device_handle *device, int seconds, int window, bool raw_io)
++static bool run(libusb_context *ctx, libusb_device_handle *device, int seconds, int window, bool raw_io, int depth)
+ {
+     uint8_t version[6], module[71], original[25], watchdog[5], loop[22];
+     if (!command(device, 6, NULL, 0, version, -1) || memcmp(version, "AUS", 3) != 0 ||
+@@ -544,7 +547,7 @@ static bool run(libusb_context *ctx, libusb_device_handle *device, int seconds,
+     if (!read_enabled(device, &enabled) || stopped()) goto restore;
+     struct credit credit = { 0 };
+     if (enable(device, false) && configure(device, loop) && sync_credit(device, &credit) && enable(device, true))
+-        ok = measure(ctx, device, &credit, seconds, window, raw_io);
++        ok = measure(ctx, device, &credit, seconds, window, raw_io, depth);
+ 
+     if (!enable(device, false)) ok = false;
+     if (!wait_idle(device) && !command(device, 15, channel, 1, NULL, 0)) ok = false;
+@@ -591,6 +594,9 @@ static bool read_int(const char *argument, int max, int *result)
+ int main(int argc, char **argv)
+ {
+     if (argc == 2 && strcmp(argv[1], "--check-accounting") == 0) return check_accounting() ? 0 : 1;
++    const char *depth_arg = getenv("USBSHARP_READ_DEPTH");
++    int depth = 1;
++    if (depth_arg && (!read_int(depth_arg, 4, &depth) || (depth != 1 && depth != 4))) return 2;
+     int seconds, window;
+     if ((argc != 4 && argc != 5) || (argc == 5 && strcmp(argv[4], "trace-status") != 0) ||
+         !read_int(argv[1], 300, &seconds) || !read_int(argv[2], 96, &window) ||
+@@ -610,7 +616,10 @@ int main(int argc, char **argv)
+     if (device) {
+         int iface = 0;
+         for (; iface < 3; iface++) if (!usb_ok(libusb_claim_interface(device, iface), "libusb_claim_interface")) break;
+-        if (iface == 3) ok = run(ctx, device, seconds, window, strcmp(argv[3], "raw-on") == 0);
++        if (iface == 3) {
++            bool raw_io = strcmp(argv[3], "raw-on") == 0;
++            ok = run(ctx, device, 2, window, raw_io, depth) && run(ctx, device, seconds, window, raw_io, depth);
++        }
+         while (iface > 0) libusb_release_interface(device, --iface);
+         libusb_close(device);
+     }

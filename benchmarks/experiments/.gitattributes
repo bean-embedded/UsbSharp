@@ -1,0 +1,3 @@
+# Git patch context lines for empty source lines contain a single space.
+winusb-wait-set/prototype.patch text eol=lf
+bulk-in-depth/depth.patch text eol=lf whitespace=-blank-at-eol
