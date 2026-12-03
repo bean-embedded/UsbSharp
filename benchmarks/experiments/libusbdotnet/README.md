@@ -1,5 +1,32 @@
 # UsbSharp 与 LibUsbDotNet 的 CAN FD 回环对照
 
+## 正式异步接口在两种读取深度下的对照
+
+2026-12-03 在 DM-USB2CANFD-S（AUS 2.0.3，固件 `386297c`）上实测 UsbSharp 和 LibUsbDotNet 3.0.224 / libusb 1.0.30 的公开 `ReadAsync` 和 `WriteAsync`。两边共用收发、组包和校验循环，USB 数据 IN 每笔 4096 B，状态 IN 和数据 OUT 各一笔在途。深度 4 为同一数据端点连续投递四笔读取，每笔有独立缓冲区，按提交顺序消费短读并重投。构建为 `64b50dd`，Windows x64，.NET 11.0.0。[逐轮记录及程序集哈希](async-read-depth.jsonl)
+
+| 数据 IN 深度 | 实现 | 托管分配（B/笔） | 吞吐（帧/s） | 进程 CPU（s/10 s） | RX P99（ms） |
+|---:|---|---:|---:|---:|---:|
+| 1 | UsbSharp | 584.8 | 6,888.2 | 4.758 | 0.834 |
+| 1 | LibUsbDotNet | 709.5 | 6,866.8 | 4.297 | 0.807 |
+| 4 | UsbSharp | 585.4 | 6,873.5 | 4.680 | 3.041 |
+| 4 | LibUsbDotNet | 718.3 | 6,876.3 | 4.648 | 3.054 |
+
+表中每格为 6 个独立进程窗口的中位数。每笔托管分配先用本轮整个进程的 `ProcessAllocatedBytes / WindowTransfers` 计算，分母包含数据 IN、状态 IN 和数据 OUT。数值包含库、适配器和共用的基准循环。深度 1 和 4 的中位数分别比 LibUsbDotNet 低 17.6%、18.5%，逐对比较分别有 6/6 和 6/6 组分配较低。RX P99 包含从提交到协调循环按序取结果的排队时间，每轮最多取 4096 个非空读样本。
+
+两种深度的吞吐中位数相差均低于 0.4%。与 LibUsbDotNet 相比，UsbSharp 在深度 1 时的进程 CPU 时间多 10.7%，深度 4 时多 0.7%。
+
+CAN0 外部回环采用 64 B CAN FD 帧、5 Mbit/s 数据段、14 帧发送窗口，每个 USB 包最多 7 帧，RAW_IO 关闭。四种组合先各预热 2 秒，再交替深度和库的顺序，每轮独立启动进程测量 10 秒，每种库在每个深度均有 3 次先测和 3 次后测。24 个正式窗口校验 1,650,734 帧，含预热共 1,705,367 帧。每轮主机与固件计数相等，缺失、重复、固件失败和丢弃均为零，CAN0 的原配置和使能状态均已恢复。
+
+深度对照中的 LibUsbDotNet 数据 IN 使用 5 秒超时，一次 `ReadAsync` 对应一次原生提交，空读超时后由调用方收尾。这样可以防止四个槽各自超时重投导致提交顺序改变。两种深度使用相同策略。停止后适配器要等已经投递的读取结束，`DrainMilliseconds` 包含空闲超时的剩余时间。CPU、分配、吞吐和 P99 都在停止前的发送窗口内计量。[对照适配器](../../UsbSharp.LibUsbDotNetComparison/Program.cs) · [共用测量循环](../../UsbSharp.Benchmarks/CanLoopbackStream.cs)
+
+使用官方 libusb 1.0.30 x64 DLL，在仓库根目录运行。`-Report` 需指定新文件名。
+
+```powershell
+./scripts/compare-libusbdotnet.ps1 -CompareReadDepths -Pairs 6 -Seconds 10 `
+    -LibUsbDll artifacts/libusb-1.0.30/VS2022/MS64/dll/libusb-1.0.dll `
+    -Report artifacts/managed-depth-repeat.jsonl
+```
+
 ## 合并完成任务与复用等待注册
 
 2026-12-03 在 DM-USB2CANFD-S（AUS 2.0.3）上，UsbSharp 新版在六组中每组的托管分配都低于 LibUsbDotNet。每笔分配取测量窗口的进程托管分配总字节数除以完成的 USB 传输数，包含组包、回环校验及各自的适配代码。[逐轮数据及构建标识](async-managed-allocations.jsonl)

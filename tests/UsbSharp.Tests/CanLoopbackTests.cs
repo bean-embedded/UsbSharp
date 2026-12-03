@@ -13,6 +13,7 @@ internal static class CanLoopbackTests
             Check.Equal((nint)2, NativeLibUsb.SelectSingleBoard([1, 2], d => d == 2));
         }),
         ("Loopback: 同步 IN 在空读后可取消，OUT 超时不重发", WorkerTimeout),
+        ("Loopback: 深度四的第三笔提交失败后等待前两笔全部排空", PartialReadSubmission),
         ("Loopback: 坏状态包与排空断连同时可追溯", CleanupFailure),
         ("Loopback: 预备阶段投递的回读仍校验，但不计入窗口延迟", () => LatencyWindowTest.RunAsync().GetAwaiter().GetResult()),
         ("Loopback: 分片普通 RX、无载荷 echo 和重复序号", MixedFrames),
@@ -58,6 +59,43 @@ internal static class CanLoopbackTests
         Check.Equal(1, writes);
         output.Submit(new byte[3], default);
         Check.Equal(3, output.Result(deadline.Token));
+    }
+
+    private static void PartialReadSubmission()
+    {
+        byte[] sync = new byte[18];
+        BinaryPrimitives.WriteUInt32LittleEndian(sync, 123);
+        sync[8] = sync[10] = sync[16] = 1;
+        var credit = CanCredits.FromReply(sync, 123);
+        var first = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failure = new IOException("第三次提交失败");
+        int calls = 0;
+        CancellationToken transferToken = default;
+        Memory<byte> firstBuffer = default;
+        Task run = CanLoopbackStream.MeasureAsync(Submit, "test", false, credit, 1, 14,
+            new("fake", 80_000_000, new string('0', 44)), default, readDepth: 4);
+        try
+        {
+            Check.Equal(3, calls);
+            Check.True(transferToken.IsCancellationRequested && !run.IsCompleted);
+            first.SetResult(0);
+            Check.True(!run.IsCompleted);
+        }
+        finally { first.TrySetResult(0); second.SetResult(0); }
+        var error = Check.Throws<IOException>(() => run.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult());
+        Check.True(ReferenceEquals(failure, error));
+
+        Task<int> Submit(byte pipe, Memory<byte> buffer, CancellationToken token)
+        {
+            Check.Equal((byte)0x81, pipe);
+            switch (++calls)
+            {
+                case 1: transferToken = token; firstBuffer = buffer; return first.Task;
+                case 2: Check.True(!buffer.Equals(firstBuffer)); return second.Task;
+                default: throw failure;
+            }
+        }
     }
 
     private static void CleanupFailure()
