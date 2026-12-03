@@ -6,7 +6,7 @@ using UsbSharp.Interop;
 namespace UsbSharp.Transfers;
 
 /// <summary>持有单次传输的固定缓冲区及 OVERLAPPED，确认原生终态后完成任务。</summary>
-internal unsafe partial class OverlappedRequest : IDisposable
+internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDisposable
 {
     // 委托只能包裹一次原生调用；查询必须使用 bWait=false。
     internal delegate bool SubmitNative(byte* buffer, uint length, NativeOverlapped* overlapped);
@@ -20,7 +20,6 @@ internal unsafe partial class OverlappedRequest : IDisposable
     private enum State { Created, Submitting, Pending, Completed }
 
     // 请求实例只在库内使用；请求锁串行化提交、取消和完成查询。
-    private readonly TaskCompletionSource<int> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly EventWaitHandle _event;
     private readonly PipeEventPool.Slot? _slot;
     private readonly int _length;
@@ -33,6 +32,7 @@ internal unsafe partial class OverlappedRequest : IDisposable
 
     internal OverlappedRequest(ReadOnlyMemory<byte> buffer, string operation, byte? pipeId = null, UsbDevice? owner = null,
         PipeEventPool? pool = null)
+        : base(TaskCreationOptions.RunContinuationsAsynchronously)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(operation);
         _length = buffer.Length;
@@ -66,7 +66,7 @@ internal unsafe partial class OverlappedRequest : IDisposable
         }
     }
 
-    internal Task<int> Completion => _completion.Task;
+    internal Task<int> Completion => Task;
 
     /// <summary>上层只能借用此事件注册等待，不能关闭、设置或重置它。</summary>
     internal WaitHandle CompletionEvent => _event;
@@ -169,9 +169,9 @@ internal unsafe partial class OverlappedRequest : IDisposable
         if (_cancelAccepted && failure is UsbException { NativeErrorCode: NativeConstants.ERROR_OPERATION_ABORTED })
             failure = new OperationCanceledException("本次管道传输已取消。", failure, _token);
         failure ??= _coordinationFailure;
-        if (failure is OperationCanceledException) _completion.SetFromTask(FailedTask(failure));
-        else if (failure is null) _completion.SetResult((int)count);
-        else _completion.SetException(failure);
+        if (failure is OperationCanceledException) SetFromTask(FailedTask(failure));
+        else if (failure is null) SetResult((int)count);
+        else SetException(failure);
     }
 
     // 与 async 方法相同：取消任务保留原异常、令牌以及原生错误的 InnerException。

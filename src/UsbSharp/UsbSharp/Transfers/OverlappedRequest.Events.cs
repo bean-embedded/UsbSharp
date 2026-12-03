@@ -18,7 +18,7 @@ internal unsafe partial class OverlappedRequest
         QueryNative query, byte? pipeId = null, RegisterWait? registerWait = null,
         CancellationToken cancellationToken = default, CancelNative? cancel = null)
     {
-        if (cancellationToken.IsCancellationRequested) return Task.FromCanceled<int>(cancellationToken);
+        if (cancellationToken.IsCancellationRequested) return System.Threading.Tasks.Task.FromCanceled<int>(cancellationToken);
         return new OverlappedRequest(buffer, operation, pipeId)
             .StartWithNotifications(submit, InvokeSubmit, query, registerWait, cancellationToken, cancel);
     }
