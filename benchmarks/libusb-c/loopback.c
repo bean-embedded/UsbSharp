@@ -14,6 +14,7 @@ enum { CONTROL_OUT = 0x02, CONTROL_IN = 0x82, CAN_OUT = 0x01, CAN_IN = 0x81, STA
 enum { TX_SIZE = 72, RX_SIZE = 80, BATCH = 7, RX_BUFFER = 4096, SAMPLE_LIMIT = 4096 };
 static const uint8_t dlc_size[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64 };
 static volatile LONG interrupted;
+static bool trace_status;
 static int64_t frequency;
 
 static BOOL WINAPI on_console(DWORD type)
@@ -151,13 +152,14 @@ static bool sync_credit(libusb_device_handle *device, struct credit *credit)
     return false;
 }
 
-static bool accept_status(struct credit *credit, const uint8_t *data, int length)
+static bool decode_status(struct credit *credit, const uint8_t *data, int length)
 {
     if (length == 0) return true;
     if (length < 14 || le16(data) != 0x4344 || data[2] != 2 || le16(data + 4) != length) return false;
     uint32_t seq = le32(data + 10);
     if (le32(data + 6) != credit->session || (seq - credit->next_sequence) >= UINT32_C(0x80000000)) return true;
-    int count = data[3], delta = 0;
+    int count = data[3], delta = 0, reports = 0;
+    const uint8_t *last_stats = NULL;
     data += 14;
     length -= 14;
     for (int i = 0; i < count; i++) {
@@ -170,17 +172,38 @@ static bool accept_status(struct credit *credit, const uint8_t *data, int length
         }
         if (data[1] == 0 && data[0] == 2) {
             if (size != 30) return false;
-            for (int j = 0; j < COUNTERS; j++) credit->counters[j] = le32(data + 4 + j * 4);
-            credit->enabled = data[32] != 0;
-            credit->reports++;
+            last_stats = data + 4;
+            reports++;
         }
         data += size + 4;
         length -= size + 4;
     }
     if (length != 0 || delta > credit->capacity - credit->available) return false;
+    if (last_stats) {
+        for (int j = 0; j < COUNTERS; j++) credit->counters[j] = le32(last_stats + j * 4);
+        credit->enabled = last_stats[28] != 0;
+        credit->reports += reports;
+    }
     credit->available += delta;
     credit->next_sequence = seq + 1;
     return true;
+}
+
+static bool accept_status(struct credit *credit, const uint8_t *data, int length)
+{
+    if (decode_status(credit, data, length)) return true;
+    fprintf(stderr, "Invalid status 0x83: actual=%d", length);
+    if (length >= 6) fprintf(stderr, " declared=%u records=%u", (unsigned)le16(data + 4), (unsigned)data[3]);
+    fprintf(stderr, " session=%08" PRIX32 " next=%08" PRIX32 " bytes=", credit->session, credit->next_sequence);
+    for (int i = 0; i < length; i++) fprintf(stderr, "%02X", (unsigned)data[i]);
+    fputc('\n', stderr);
+    return false;
+}
+
+// Only touch the caller-owned buffer before submitting the next 0x83 read.
+static void prepare_status(uint8_t *buffer, size_t size)
+{
+    if (trace_status) memset(buffer, 0xA5, size);
 }
 
 static bool read_enabled(libusb_device_handle *device, int *enabled)
@@ -191,6 +214,7 @@ static bool read_enabled(libusb_device_handle *device, int *enabled)
     while (!stopped() && now() < deadline) {
         uint8_t data[512];
         int count;
+        prepare_status(data, sizeof data);
         int result = libusb_bulk_transfer(device, STATUS_IN, data, sizeof data, &count, 500);
         if (result == LIBUSB_ERROR_TIMEOUT) continue;
         if (!usb_ok(result, "initial status") || !accept_status(&credit, data, count)) break;
@@ -223,6 +247,8 @@ static void LIBUSB_CALL completed(struct libusb_transfer *transfer)
 static bool submit(struct slot *slot)
 {
     slot->ready = false;
+    if (slot->transfer->endpoint == STATUS_IN)
+        prepare_status(slot->transfer->buffer, (size_t)slot->transfer->length);
     slot->submitted = now();
     slot->pending = usb_ok(libusb_submit_transfer(slot->transfer), "libusb_submit_transfer");
     return slot->pending;
@@ -372,10 +398,7 @@ static bool measure(libusb_context *ctx, libusb_device_handle *device, struct cr
         }
         if (slots[STATUS].ready) {
             if (!result_ok(&slots[STATUS])) goto done;
-            if (!accept_status(credit, status, slots[STATUS].length)) {
-                fprintf(stderr, "Invalid status packet\n");
-                goto done;
-            }
+            if (!accept_status(credit, status, slots[STATUS].length)) goto done;
             if (!submit(&slots[STATUS])) goto done;
         }
         if (slots[OUTPUT].ready) {
@@ -534,11 +557,14 @@ static bool read_int(const char *argument, int max, int *result)
 int main(int argc, char **argv)
 {
     int seconds, window;
-    if (argc != 4 || !read_int(argv[1], 300, &seconds) || !read_int(argv[2], 96, &window) ||
+    if ((argc != 4 && argc != 5) || (argc == 5 && strcmp(argv[4], "trace-status") != 0) ||
+        !read_int(argv[1], 300, &seconds) || !read_int(argv[2], 96, &window) ||
         (strcmp(argv[3], "raw-off") != 0 && strcmp(argv[3], "raw-on") != 0)) {
-        fprintf(stderr, "Usage: usb2canfd-libusb-c <seconds 1-300> <window 1-96> <raw-off|raw-on>\n");
+        fprintf(stderr, "Usage: usb2canfd-libusb-c <seconds 1-300> <window 1-96> <raw-off|raw-on> [trace-status]\n");
         return 2;
     }
+    trace_status = argc == 5;
+    if (trace_status) puts("0x83 trace-status: fill every receive buffer with A5 before submission");
     LARGE_INTEGER qpc_frequency;
     if (!QueryPerformanceFrequency(&qpc_frequency) || !SetConsoleCtrlHandler(on_console, TRUE)) return 1;
     frequency = qpc_frequency.QuadPart;

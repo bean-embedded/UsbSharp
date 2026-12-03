@@ -167,23 +167,28 @@ internal static class CanLoopbackTests
 
     private static void InvalidStatusLength()
     {
-        // 第 28 轮的原始 22 B。头部声明包长 14 B、零条记录，末尾却有一条完整的 credit 记录。
-        const string captured = "444302000E001BD64B431FD2AF190100040001000000";
-        byte[] packet = Convert.FromHexString(captured);
-        byte[] sync = Convert.FromHexString("1BD64B431FD2AF1901006000000000006000");
-        var credits = CanCredits.FromReply(sync, 0x434BD61B);
-        credits.Reserve(1);
-        var error = Check.Throws<InvalidDataException>(() => credits.Accept(packet));
-        Check.True(error.Message.Contains(captured));
-        Check.Equal(95, credits.Available);
+        // UsbSharp 与独立 C/libusb 在同一板卡上分别捕获的 22 B。
+        CheckCaptured("444302000E001BD64B431FD2AF190100040001000000", "1BD64B431FD2AF1901006000000000006000", 1);
+        CheckCaptured("444302000E002BAEB315E471F5470100040004000000", "2BAEB315E371F54701006000000000006000", 4);
 
-        // 同一序号的合法包仍可接纳一次。若坏包已推进序号，这里就收不到额度。
-        packet[3] = 1;
-        BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(4), (ushort)packet.Length);
-        credits.Accept(packet);
-        credits.Accept(packet);
-        Check.Equal(96, credits.Available);
-        Check.Throws<InvalidDataException>(() => credits.Accept([0x44]));
+        static void CheckCaptured(string captured, string syncHex, int delta)
+        {
+            byte[] packet = Convert.FromHexString(captured);
+            byte[] sync = Convert.FromHexString(syncHex);
+            var credits = CanCredits.FromReply(sync, BinaryPrimitives.ReadUInt32LittleEndian(sync));
+            credits.Reserve(delta);
+            var error = Check.Throws<InvalidDataException>(() => credits.Accept(packet));
+            Check.True(error.Message.Contains(captured));
+            Check.Equal(96 - delta, credits.Available);
+
+            // 用同一序号构造合法对照包。若坏包已推进序号，此处就收不到额度。
+            packet[3] = 1;
+            BinaryPrimitives.WriteUInt16LittleEndian(packet.AsSpan(4), (ushort)packet.Length);
+            credits.Accept(packet);
+            credits.Accept(packet);
+            Check.Equal(96, credits.Available);
+            Check.Throws<InvalidDataException>(() => credits.Accept([0x44]));
+        }
     }
 
     private static void CreditSequence()
