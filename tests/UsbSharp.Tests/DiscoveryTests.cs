@@ -18,6 +18,10 @@ internal static class DiscoveryTests
         ("Enumerate: 拒绝无终止符的路径", MissingTerminator),
         ("Enumerate: 拒绝空路径", EmptyPath),
         ("Enumerate: 拒绝超出分配大小的返回长度", InvalidResultLength),
+        ("Enumerate: VID/PID 同时精确匹配且保留多个接口", MatchUsbIds),
+        ("Enumerate: USB ID 属性缺少时跳过，读取失败保留原生错误", UsbIdPropertyErrors),
+        ("Enumerate: 拒绝无效 USB ID 属性类型和长度", InvalidUsbIdProperty),
+        ("System: 按 VID/PID 枚举返回通用 WinUSB 类接口", SystemWinUsbEnumeration),
         ("System: 随机未注册接口类返回空集合", () => Check.Equal(0, UsbDeviceEnumerator.Enumerate(Guid.NewGuid()).Count)),
         ("System: 真实 SetupAPI 枚举 USB 接口但不打开设备", SystemEnumeration),
     ];
@@ -121,6 +125,64 @@ internal static class DiscoveryTests
         Console.WriteLine($"INFO 真实 SetupAPI 返回 {devices.Count} 个 USB 接口；未打开设备。");
     }
 
+    private static void MatchUsbIds()
+    {
+        var fake = new FakeEnumeration("opaque-B", "wrong-vendor", "wrong-product", "opaque-A", "OPAQUE-b");
+        (ushort Vendor, ushort Product)[] ids = [(0xd234, 0x0027), (0x1234, 0x0027), (0xd234, 0x0127),
+            (0xd234, 0x0027), (0xd234, 0x0027)];
+        var result = fake.Run((0xd234, 0x0027), Property((index, key) =>
+            (key == 2 ? ids[index].Vendor : ids[index].Product, 0, 5, 2)));
+        Check.Equal(2, result.Count);
+        Check.Equal("opaque-A", result[0].DevicePath);
+        Check.Equal("opaque-B", result[1].DevicePath);
+        Check.Equal(3, fake.DetailCalls);
+        Check.Equal(1, fake.DestroyCalls);
+    }
+
+    private static void UsbIdPropertyErrors()
+    {
+        var fake = new FakeEnumeration("missing-vendor", "missing-product", "zero-ids");
+        var result = fake.Run((0, 0), Property((index, key) => (0, (index, key) is (0, 2) or (1, 3) ? 1168 : 0, 5, 2)));
+        Check.Equal("zero-ids", result.Single().DevicePath);
+        var denied = new FakeEnumeration("inaccessible");
+        var error = Check.Throws<UsbException>(() => denied.Run((0, 0), Property((_, _) => (0, 5, 0, 0))));
+        Check.Equal(5, error.NativeErrorCode);
+        Check.Equal("SetupDiGetDeviceInterfacePropertyW", error.Operation);
+        Check.Equal(1, denied.DestroyCalls);
+    }
+
+    private static void InvalidUsbIdProperty()
+    {
+        foreach (var (type, size) in new[] { (7u, 2u), (5u, 1u) })
+        {
+            var fake = new FakeEnumeration("bad-property");
+            Check.Throws<InvalidDataException>(() => fake.Run((0, 0), Property((_, _) => (0, 0, type, size))));
+            Check.Equal(1, fake.DestroyCalls);
+        }
+    }
+
+    private static UsbDeviceEnumerator.GetUInt16Property Property(
+        Func<int, uint, (ushort Value, int Error, uint Type, uint Size)> read)
+        => (nint set, ref SpDeviceInterfaceData data, in DevPropKey key, out uint type, out ushort value,
+            uint capacity, out uint required, uint flags) =>
+        {
+            Check.Equal((nint)123, set);
+            Check.Equal(new Guid("95e127b5-79cc-4e83-9c9e-8422187b3e0e"), key.FormatId);
+            Check.True(key.PropertyId is 2 or 3);
+            Check.Equal(2u, capacity);
+            Check.Equal(0u, flags);
+            (value, int error, type, required) = read((int)data.Reserved, key.PropertyId);
+            Marshal.SetLastPInvokeError(error);
+            return error == 0;
+        };
+
+    private static void SystemWinUsbEnumeration()
+    {
+        // 在没有目标板卡的 runner 上也执行系统调用。不能假定机器上恰好有一个匹配。
+        foreach (var info in UsbDeviceEnumerator.Enumerate(0x34b7, 0x6877))
+            Check.Equal(new Guid("dee824ef-729b-4a0e-9c14-b7117d33a817"), info.InterfaceClassGuid);
+    }
+
     private sealed class FakeEnumeration(params string[] paths)
     {
         internal readonly Guid ClassGuid = Guid.NewGuid();
@@ -129,8 +191,9 @@ internal static class DiscoveryTests
         internal bool IncludeTerminator = true, InflateResultLength;
         internal int DestroyCalls, DetailCalls;
 
-        internal IReadOnlyList<UsbDeviceInfo> Run() => UsbDeviceEnumerator.EnumerateCore(
-            ClassGuid, GetSet, Enumerate, Detail, Destroy);
+        internal IReadOnlyList<UsbDeviceInfo> Run((ushort Vendor, ushort Product)? ids = null,
+            UsbDeviceEnumerator.GetUInt16Property? getProperty = null) => UsbDeviceEnumerator.EnumerateCore(
+            ClassGuid, GetSet, Enumerate, Detail, Destroy, ids, getProperty);
 
         private nint GetSet(in Guid classGuid, string? enumerator, nint parent, uint flags)
         {

@@ -6,6 +6,14 @@ using System.Text;
 namespace UsbSharp.Interop
 {
 
+    // DEVPROPKEY (devpropdef.h): GUID fmtid; DWORD pid.
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly struct DevPropKey(Guid formatId, uint propertyId)
+    {
+        internal readonly Guid FormatId = formatId;
+        internal readonly uint PropertyId = propertyId;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct SpDeviceInterfaceData 
     {

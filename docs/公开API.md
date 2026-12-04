@@ -1,18 +1,26 @@
 # UsbSharp 公开 API 设计（本地预览版）
 
-面向使用 Windows WinUSB 驱动的 .NET 11 程序。应用提供设备注册的**接口类 GUID**，从枚举结果选择目标，然后打开会话。库返回字节数，帧边界、超时后的业务重试和重连后的设备初始化由应用协议决定。
+面向使用 Windows WinUSB 驱动的 .NET 11 程序。应用提供设备注册的**接口类 GUID**，或提供 **VID 和 PID**，从枚举结果选择目标，然后打开会话。库返回字节数，帧边界、超时后的业务重试和重连后的设备初始化由应用协议决定。
 
 ## 从发现到读写
 
 | 调用方要做什么 | 本包提供的入口 | 对象由谁持有 |
 | --- | --- | --- |
-| 列出当前设备 | `UsbDeviceEnumerator.Enumerate(Guid)` → `IReadOnlyList<UsbDeviceInfo>` | 快照只有接口路径和接口类 GUID。零个匹配是正常结果。 |
+| 列出当前设备 | `UsbDeviceEnumerator.Enumerate(Guid)` 或 `Enumerate(ushort vendorId, ushort productId)` → `IReadOnlyList<UsbDeviceInfo>` | 快照只有接口路径和接口类 GUID。零个匹配是正常结果。 |
 | 打开目标 | `info.Open()` → `UsbDevice`。已有接口路径可以传给 `UsbDevice.Open(string)` | 每次成功打开都产生独立会话，由调用方 `using` 或 `await using`。枚举成功后设备仍可能被拔出。 |
 | 选择端点 | `device.QueryEndpoints()`，关联接口用 `device.GetAssociatedInterface(index).QueryEndpoints()` | `UsbInterface` 和 `UsbEndpoint` 都属于打开它们的会话。接口随设备关闭。 |
 | 收发 Bulk / Interrupt | `device.Read`、`Write`、`ReadAsync`、`WriteAsync` 均接收 `UsbEndpoint` | 应用按协议匹配方向、传输类型和 `PipeId`。多接口下单凭端点地址不能标识会话及设置。 |
 | 控制请求及描述符 | `ControlTransfer`、`ReadDescriptor`、`ReadConfigurationDescriptor` | 控制传输是同步调用。数据阶段的 `Span<byte>` 和 setup 字段由调用方提供。 |
 | 监听插拔或保持连接 | `UsbDeviceWatcher.WatchAsync`，可选 `UsbDeviceConnection.ApplyAsync` | 每次监听的连接代数独立。按顺序将通知交给 connection，它拥有并关闭返回的会话。 |
 | 配置和恢复 | `Get/SetPipeTimeoutMilliseconds`、`Get/SetPipePolicy`、`GetMaximumTransferSizeBytes`、`SetAlternateSettingAsync`、`AbortPipeAsync`、`RecoverPipeAsync` | 改变备用设置后重新查询该接口的端点。拔插重开后重新查询全部端点。 |
+
+只知道 VID 和 PID 时，可以直接枚举 WinUSB 接口。两个参数均为 16 位无符号数，必须同时匹配。每条结果对应一个接口路径，同型号设备和复合设备的多个 WinUSB 功能都可能产生多条结果。`InterfaceClassGuid` 为通用 WinUSB 接口类 GUID。只有厂商接口类可见时，可使用原有 GUID 重载。
+
+```csharp
+var matches = UsbDeviceEnumerator.Enumerate(vendorId: 0x34B7, productId: 0x6877);
+```
+
+控制台示例可运行 `dotnet run --project samples/UsbSharp.Console -- enumerate 34B7 6877`。枚举直接读取 Windows 定义的两个接口属性。[Windows SDK 属性键定义](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/propkey.h) · [SetupDiGetDeviceInterfacePropertyW](https://learn.microsoft.com/windows/win32/api/setupapi/nf-setupapi-setupdigetdeviceinterfacepropertyw)
 
 例如，应用已经选定设备和初始接口，并从设备协议得知接收端点地址时，可以这样完成一次读取。`inputAddress` 由调用方传入，同一函数可用于不同板卡。
 
