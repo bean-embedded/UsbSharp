@@ -83,6 +83,8 @@ for (int round = 1; round <= 2; round++)
             Array.Sort(waitTicks);
             Array.Sort(roundTripTicks);
             Console.WriteLine(JsonSerializer.Serialize(new {mode,depth,round,validated,bytes,version,sha256,
+                windowTicks = end - start, frequency = Stopwatch.Frequency,
+                sumRoundTripTicks = roundTripTicks.Sum(), sumWaitTicks = waitTicks.Sum(),
                 exchangesPerSecond = validated / Stopwatch.GetElapsedTime(start,end).TotalSeconds,
                 bytesPerExchange = (double)allocated / validated, cpuMsPer10000 = cpu * 10000 / validated,
                 roundTripP99Ms = roundTripTicks[(int)Math.Ceiling(validated*.99)-1] * 1000.0 / Stopwatch.Frequency,
