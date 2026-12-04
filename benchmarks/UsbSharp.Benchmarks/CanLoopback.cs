@@ -60,6 +60,11 @@ internal sealed class CanLoopback
     private static async Task<CanRun> RunUsbSharpAsync(UsbDevice device, int seconds, int window, bool? rawIoOverride,
         CancellationToken token, bool useWorkers, StopTimeline timeline, int readDepth, bool notifyOnce)
     {
+        if (Environment.GetEnvironmentVariable("USBSHARP_NATIVE_COMPLETION") == "device-thread")
+        {
+            device.EnableDeviceCompletionWaitExperiment();
+            Console.WriteLine("NativeCompletion=device-thread");
+        }
         byte[] descriptor = new byte[18];
         if (device.ReadDescriptor(1, 0, 0, descriptor) != 18 ||
             BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(8)) != 0x34B7 ||

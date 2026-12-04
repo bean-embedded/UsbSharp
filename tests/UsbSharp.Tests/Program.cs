@@ -6,6 +6,12 @@ if (!OperatingSystem.IsWindows())
     return 2;
 }
 
+if (args is ["--usb2canfd-device-wait-cancel"])
+{
+    await BoardLifetimeTests.CheckDeviceCompletionWaitAsync();
+    return 0;
+}
+
 if (args is ["--usb2canfd-timeout-progress"])
 {
     await BoardTimeoutProgress.RunAsync();
