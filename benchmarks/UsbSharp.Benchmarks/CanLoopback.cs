@@ -14,6 +14,7 @@ internal sealed class CanLoopback
     private readonly string _backend;
     private readonly bool _rawIo;
     private ReusableReadSession? _readSession;
+    private Func<long>? _readAlternateQueries;
     private readonly Func<CanPipeWorkers>? _createWorkers;
 
     internal CanLoopback(BulkTransfer bulk, string backend, bool rawIo, Func<CanPipeWorkers>? createWorkers = null)
@@ -83,6 +84,16 @@ internal sealed class CanLoopback
         if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, rawIo);
         var loopback = new CanLoopback(Transfer, multiEndpoint ? "UsbSharp multi-endpoint session" : useWorkers ? "UsbSharp synchronous workers" : "UsbSharp", rawIo,
             multiEndpoint ? () => CanPipeWorkers.OpenSession(device, pipes, readDepth) : useWorkers ? () => CanPipeWorkers.Open(device, pipes) : null);
+        if (Environment.GetEnvironmentVariable("USBSHARP_ALT_QUERY") is { } queryMode)
+        {
+            if (queryMode is not ("native" or "reuse")) throw new ArgumentException("未知的备用设置实验模式。");
+            var active = device.ReadActiveConfiguration() ?? throw new IOException("设备没有活动配置。");
+            bool counted = Environment.GetEnvironmentVariable("USBSHARP_COUNT_ALT_QUERY") == "1";
+            device.ConfigureAlternateQueryExperiment(queryMode == "reuse" ? active : null, counted);
+            if (counted) loopback._readAlternateQueries = device.ReadAlternateQueryCount;
+            Console.WriteLine("AlternateStudy=" + JsonSerializer.Serialize(new { Mode = queryMode, Counted = counted,
+                Configuration = active.ConfigurationValue, Descriptor = Convert.ToHexString(active.Raw.Span) }));
+        }
         string? mode = Environment.GetEnvironmentVariable("USBSHARP_READ_SESSION");
         await using var session = mode switch
         {
@@ -214,7 +225,7 @@ internal sealed class CanLoopback
             }));
 
             Task<CanRun> Measure(CanPipeWorkers? mode) => CanLoopbackStream.MeasureAsync(
-                _bulk, _backend, _rawIo, credit, seconds, window, workload, token, mode, timeline, readDepth, _readSession, notifyOnce);
+                _bulk, _backend, _rawIo, credit, seconds, window, workload, token, mode, timeline, readDepth, _readSession, notifyOnce, _readAlternateQueries);
         }, async errors =>
         {
             if (restoreEnabled is bool enabled)
