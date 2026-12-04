@@ -3,7 +3,7 @@ using UsbSharp.Interop;
 namespace UsbSharp;
 
 /// <summary>打开会话中的一个 WinUSB 关联接口。所属 UsbDevice 负责释放接口句柄。</summary>
-public sealed class UsbInterface
+public sealed partial class UsbInterface
 {
     private readonly UsbDevice _device;
 

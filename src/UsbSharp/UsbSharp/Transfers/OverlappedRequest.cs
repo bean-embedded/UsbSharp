@@ -153,6 +153,10 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
 
             Exception? failure = !success
                 ? new UsbException("WinUsb_GetOverlappedResult", error, _pipeId)
+                {
+                    ReportedReadBytes = error == NativeConstants.ERROR_SEM_TIMEOUT && _operation == "WinUsb_ReadPipe" &&
+                        count > 0 && count <= _length ? (int)count : null
+                }
                 : count > (uint)_length ? new InvalidDataException("异步传输完成长度超过缓冲区。") : null;
             Finish(success ? count : 0, failure);
             return true;
