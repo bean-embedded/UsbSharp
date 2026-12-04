@@ -6,8 +6,8 @@ using UsbSharp.Discovery;
 
 int hotQueries = 2048;
 if (args is not ["single" or "session", "1" or "4"] &&
-    !(args is ["single" or "session", "1" or "4", "--hot-queries", var count] &&
-      int.TryParse(count, out hotQueries) && hotQueries is >= 1 and <= 1_000_000)) return 2;
+    !(args is ["single" or "session", "1" or "4", "--hot-queries", var hotCount] &&
+      int.TryParse(hotCount, out hotQueries) && hotQueries is >= 1 and <= 1_000_000)) return 2;
 string mode = args[0];
 int depth = int.Parse(args[1]);
 byte[] command = Usb2CanFdProtocol.BuildQuery(Usb2CanFdProtocol.GetVersion);
