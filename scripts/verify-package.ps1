@@ -18,7 +18,7 @@ $feed = Join-Path $work 'feed'
 $cache = Join-Path $work 'packages'
 New-Item -ItemType Directory -Path $consumer, $feed | Out-Null
 Copy-Item -LiteralPath (Join-Path $root 'global.json') -Destination $work
-foreach ($file in 'PackageConsumer.csproj', 'Program.cs') {
+foreach ($file in 'PackageConsumer.csproj', 'Program.cs', 'ReadExamples.cs') {
     Copy-Item -LiteralPath (Join-Path $root "samples/PackageConsumer/$file") -Destination $consumer
 }
 @"
@@ -50,6 +50,14 @@ try {
     if ($packageId.Count -ne 1 -or $target[$packageId[0]].type -ne 'package') { throw '没有解析到 UsbSharp 包。' }
     $runtimeAssets = $target[$packageId[0]].runtime.Keys
     Write-Host "已解析 $($packageId[0]) -> $($runtimeAssets -join ', ')"
+    $dllAsset = @($runtimeAssets | Where-Object { $_ -like '*/UsbSharp.dll' })[0]
+    $xmlPath = Join-Path $cache ($packageId[0].ToLowerInvariant() + '/' + [IO.Path]::ChangeExtension($dllAsset, 'xml'))
+    [xml]$apiDocs = Get-Content -LiteralPath $xmlPath -Raw -Encoding utf8
+    foreach ($member in 'M:UsbSharp.UsbDevice.OpenReadSession(UsbSharp.UsbEndpoint,System.Int32,System.Int32)',
+        'M:UsbSharp.UsbReadSession.ReadAsync(System.Threading.CancellationToken)', 'P:UsbSharp.UsbReadBlock.Data') {
+        $entry = $apiDocs.SelectSingleNode("//member[@name='$member']")
+        if (!$entry.summary -or !$entry.exception) { throw "公开成员缺少 XML 使用或异常说明：$member" }
+    }
     $appArguments = @($InterfaceClass.ToString('D'))
     if ($Inspect) { $appArguments += '--inspect' }
     & $dotnet 'bin/Release/net11.0-windows/PackageConsumer.dll' @appArguments

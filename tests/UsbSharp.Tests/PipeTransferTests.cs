@@ -695,7 +695,7 @@ internal static unsafe class PipeTransferTests
         Check.Equal(1, fake.TransferCalls);
     }
 
-    private sealed class FakeTransfer : IDisposable
+    internal sealed class FakeTransfer : IDisposable
     {
         internal readonly SafeFileHandle File = new(123, ownsHandle: false);
         internal readonly UsbDevice Device;

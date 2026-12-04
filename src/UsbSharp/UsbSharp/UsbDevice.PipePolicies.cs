@@ -6,12 +6,19 @@ namespace UsbSharp;
 /// <summary>WinUSB 的一字节布尔管道策略。枚举值对应 Windows SDK 的策略编号。</summary>
 public enum UsbBooleanPipePolicy : uint
 {
+    /// <summary>整包写入后发送一个零长度包。</summary>
     ShortPacketTerminate = 1,
+    /// <summary>传输出错后自动尝试清除管道的停顿状态。</summary>
     AutoClearStall = 2,
+    /// <summary>允许在短包后继续读取。</summary>
     IgnoreShortPackets = 4,
+    /// <summary>允许交付部分读取数据。</summary>
     AllowPartialReads = 5,
+    /// <summary>丢弃超出当前读取缓冲区的剩余数据。</summary>
     AutoFlush = 6,
+    /// <summary>启用满足最大包长约束的原始输入模式。</summary>
     RawIo = 7,
+    /// <summary>从挂起恢复时复位管道。</summary>
     ResetPipeOnResume = 9
 }
 
@@ -51,6 +58,7 @@ public sealed partial class UsbDevice
         lock (_lifecycleSync)
         {
             var state = ValidatePipeEndpointLocked(endpoint, PolicyDirection(policy), current);
+            state.CheckReader(endpoint.PipeId);
             lock (_requestSync)
             {
                 if (state.ActivePipes.ContainsKey(endpoint.PipeId))

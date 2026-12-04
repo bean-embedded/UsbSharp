@@ -7,9 +7,13 @@ namespace UsbSharp
     /// <summary>USB 端点支持的传输类型。</summary>
     public enum UsbTransferType
     {
+        /// <summary>控制传输。</summary>
         Control,
+        /// <summary>等时传输。</summary>
         Isochronous,
+        /// <summary>批量传输。</summary>
         Bulk,
+        /// <summary>中断传输。</summary>
         Interrupt
     }
 
@@ -57,15 +61,19 @@ namespace UsbSharp
         /// <summary>端点地址，包含端点号和方向位；不是 QueryPipe 的枚举索引。</summary>
         public byte PipeId { get; }
 
+        /// <summary>端点号，不含方向位。</summary>
         public byte Number => (byte)(PipeId & 0x0f);
 
         /// <summary>是否为从设备到主机的 IN 方向。</summary>
         public bool IsIn => (PipeId & 0x80) != 0;
 
+        /// <summary>是否从主机发往设备。</summary>
         public bool IsOut => !IsIn;
 
+        /// <summary>端点的传输类型。</summary>
         public UsbTransferType TransferType { get; }
 
+        /// <summary>该端点描述的最大包长，单位为字节。</summary>
         public ushort MaximumPacketSize { get; }
 
         /// <summary>WinUSB 返回的原始间隔值；不是统一的毫秒数。</summary>

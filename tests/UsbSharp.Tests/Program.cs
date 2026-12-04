@@ -48,7 +48,7 @@ var tests = NativeTests.Cases.Concat(DiscoveryTests.Cases).Concat(DeviceTests.Ca
     .Concat(OverlappedRequestTests.Cases).Concat(EventCompletionTests.Cases)
     .Concat(DeviceLifetimeTests.Cases).Concat(AssociatedInterfaceTests.Cases)
     .Concat(Usb2CanFdProtocolTests.Cases).Concat(DeviceWatcherTests.Cases)
-    .Concat(BulkInBenchmarkTests.Cases).Concat(CanLoopbackTests.Cases).Concat(PooledBulkReaderTests.Cases).Concat(ReadSessionTests.Cases).ToArray();
+    .Concat(BulkInBenchmarkTests.Cases).Concat(CanLoopbackTests.Cases).Concat(PooledBulkReaderTests.Cases).Concat(ReadSessionTests.Cases).Concat(PublicReaderTests.Cases).ToArray();
 int failures = 0;
 foreach (var test in tests)
 {

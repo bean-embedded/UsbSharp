@@ -428,6 +428,7 @@ namespace UsbSharp
             lock (_lifecycleSync)
             {
                 nint handle = ValidatePipeEndpointLocked(endpoint, isRead: null, getCurrentSetting).Handle;
+                GetInterfaceStateLocked(endpoint.AssociatedInterfaceIndex).CheckReader(endpoint.PipeId);
                 if (!setPolicy(handle, endpoint.PipeId, NativeConstants.PIPE_TRANSFER_TIMEOUT,
                     sizeof(uint), &milliseconds))
                     throw new UsbException("WinUsb_SetPipePolicy", Marshal.GetLastPInvokeError(), endpoint.PipeId);
@@ -486,6 +487,7 @@ namespace UsbSharp
                     {
                         stopBeforeSubmit.ThrowIfCancellationRequested();
                         var state = ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting);
+                        state.CheckReader(endpoint.PipeId);
                         if (isRead && buffer.IsEmpty) return 0;
                         if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);
                         lock (_requestSync)
@@ -590,6 +592,7 @@ namespace UsbSharp
             lock (_lifecycleSync)
             {
                 state = ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting);
+                state.CheckReader(endpoint.PipeId);
                 lastRecovery = state.Recoveries.GetValueOrDefault(endpoint.PipeId);
                 if (isRead && buffer.IsEmpty)
                     return Task.FromResult(0);
@@ -637,6 +640,7 @@ namespace UsbSharp
                 {
                     ObjectDisposedException.ThrowIf(_device.IsDisposed, _device);
                     state.CheckEndpoint(endpoint);
+                    state.CheckReader(pipeId);
                     if (state.Recoveries.GetValueOrDefault(pipeId) != lastRecovery)
                         throw new InvalidOperationException("准备传输期间管道已执行维护，请重新提交。");
                     if (endpoint.IsIn) _device.ValidateRawReadLocked(state, endpoint, (int)length);
@@ -719,6 +723,7 @@ namespace UsbSharp
         private Task BeginClose()
         {
             Task drained;
+            Task[]? readerDrains;
             bool cancelTransfers;
             TaskCompletionSource completion;
             Exception? failure = null;
@@ -728,6 +733,7 @@ namespace UsbSharp
                     return _closeCompletion.Task;
                 completion = _closeCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 Volatile.Write(ref _disposed, 1);
+                readerDrains = CloseReadersLocked();
                 lock (_requestSync)
                 {
                     // 新请求已无法进入。检查计数与安装信号必须一起完成，以免错过最后一次退场。
@@ -752,15 +758,20 @@ namespace UsbSharp
                 }
             }
             // 发起取消的调用已返回，排空完成后才允许释放设备句柄。
-            _ = FinishCloseAsync(drained, completion, failure);
+            _ = FinishCloseAsync(drained, readerDrains, completion, failure);
             return completion.Task;
         }
 
-        private async Task FinishCloseAsync(Task drained, TaskCompletionSource completion, Exception? failure)
+        private async Task FinishCloseAsync(Task drained, Task[]? readerDrains, TaskCompletionSource completion, Exception? failure)
         {
             try
             {
                 await drained.ConfigureAwait(false);
+                if (readerDrains is not null)
+                {
+                    try { await Task.WhenAll(readerDrains).ConfigureAwait(false); }
+                    catch (Exception ex) { failure ??= ex; }
+                }
                 nint interfaceHandle = Interlocked.Exchange(ref _interfaceHandle, 0);
                 try
                 {
@@ -795,6 +806,7 @@ namespace UsbSharp
                 System.Diagnostics.Trace.TraceWarning($"WinUsb_Free 失败，Win32={Marshal.GetLastPInvokeError()}。");
         }
 
+        /// <summary>回收未显式释放的设备资源。</summary>
         ~UsbDevice()
         {
             try
