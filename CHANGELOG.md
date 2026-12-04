@@ -1,0 +1,11 @@
+# 版本变更
+
+## 0.1.0-preview.3
+
+新增 `UsbDevice.OpenReadSession(UsbEndpoint, int blockSize, int depth)`、`UsbReadSession.ReadAsync(CancellationToken)`、`UsbReadSession.DisposeAsync()` 和 `UsbReadBlock.Data` / `Dispose()`。适用于 Bulk / Interrupt IN，可按提交顺序领取并跨 `await` 使用数据块。使用持续读取的管道独占至会话排空。包内附 XML 帮助。[签名及行为契约](docs/阶段10-API规范.md)
+
+Windows x64 / x86 通过无硬件回归，Windows x64 已在 USB2CANFD 上验证。四笔读取中物理拔插仍在阶段 09 的待测清单中。预览包由仓库本地构建，稳定版的许可证与发布元数据待定。
+
+## 0.1.0-preview.2
+
+支持按 VID/PID 枚举 WinUSB 接口。使用单笔读取的应用可将 `PackageReference` 固定为 `0.1.0-preview.2` 回退，包可从该版本的合并提交 `a258149` 构建。

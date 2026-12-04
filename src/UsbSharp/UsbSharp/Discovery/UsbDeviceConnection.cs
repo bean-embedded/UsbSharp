@@ -12,6 +12,7 @@ public sealed class UsbDeviceConnection : IAsyncDisposable
     private bool _removed;
     private bool _disposed;
 
+    /// <summary>按目标接口路径跟踪一次监听中的连接。</summary>
     public UsbDeviceConnection(UsbDeviceInfo target) : this(target, UsbDevice.Open) { }
 
     internal UsbDeviceConnection(UsbDeviceInfo target, Func<string, UsbDevice> open)
@@ -55,6 +56,7 @@ public sealed class UsbDeviceConnection : IAsyncDisposable
         finally { _gate.Release(); }
     }
 
+    /// <summary>关闭并排空当前连接。</summary>
     public async ValueTask DisposeAsync()
     {
         await _gate.WaitAsync().ConfigureAwait(false);

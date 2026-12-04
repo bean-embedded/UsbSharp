@@ -4,11 +4,14 @@ using UsbSharp.Interop;
 
 namespace UsbSharp.Discovery;
 
+/// <summary>设备接口的连接变化类型。</summary>
 public enum UsbDeviceChangeKind
 {
     /// <summary>初始枚举或重扫时已存在。</summary>
     Present,
+    /// <summary>接口已到达。</summary>
     Arrived,
+    /// <summary>接口已移除。</summary>
     Removed,
     /// <summary>通知历史不完整，重扫前原连接编号失效。</summary>
     Invalidated

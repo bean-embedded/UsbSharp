@@ -31,6 +31,7 @@ public sealed partial class UsbDevice
         lock (_lifecycleSync)
         {
             state = ValidatePipeEndpointLocked(endpoint, flush ? true : null, current, allowRecovery: reset);
+            state.CheckReader(endpoint.PipeId);
             lock (_requestSync)
             {
                 if (state.ActivePipes.ContainsKey(endpoint.PipeId))

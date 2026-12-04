@@ -19,6 +19,7 @@ public sealed partial class UsbDevice
             lock (_lifecycleSync)
             {
                 ValidatePipeEndpointLocked(endpoint, true, WinUsbNative.WinUsb_GetCurrentAlternateSetting);
+                state.CheckReader(endpoint.PipeId);
                 ValidateRawReadLocked(state, endpoint, checked((int)length));
                 RegisterPipeRequest(state, endpoint.PipeId);
                 int error;

@@ -1,4 +1,4 @@
-# UsbSharp 公开 API 设计（本地预览版）
+# UsbSharp 公开 API 使用说明（本地预览版）
 
 面向使用 Windows WinUSB 驱动的 .NET 11 程序。应用提供设备注册的**接口类 GUID**，或提供 **VID 和 PID**，从枚举结果选择目标，然后打开会话。库返回字节数，帧边界、超时后的业务重试和重连后的设备初始化由应用协议决定。
 
@@ -58,27 +58,16 @@ static async Task<int> ReadOnceAsync(UsbDeviceInfo info, byte inputAddress,
 - `IsDisposed` 表示关闭已开始。`DisposeAsync` 停止接纳、请求取消、排空原生 I/O 并释放句柄，驱动到达终态前可能持续等待。`Dispose` 同步等待同一过程。需要逐笔结果时还应观察各自的传输任务。
 - `WatchAsync` 通过 `await foreach` 交付通知。`Present` 表示枚举时已在场，`Removed` 和 `Invalidated` 都应结束旧代连接。同一路径再次到达时，从新会话取得端点。连接对象返回的 `UsbDevice` 由连接对象统一释放。
 
-## 待评审的持续读取 API（尚未随包提供）
+## 持续读取会话
 
-单笔 API 继续支持调用方提供缓冲区。对长期并发读取，建议由会话持有固定数量的缓冲区，调用方领取并归还已完成的数据块。以下为候选调用形式。
+从本地包 `0.1.0-preview.3` 起，可用 `UsbReadSession` 和 `UsbReadBlock` 按序读取数据。完整契约见仓库中的 `docs/阶段10-API规范.md`。
 
-```csharp
-await using var reader = device.OpenReadSession(endpoint, blockSize: 4096, depth: 4);
-while (!stop.IsCancellationRequested)
-{
-    using var block = await reader.ReadAsync(stop);
-    Consume(block.Data.Span); // ReadOnlyMemory<byte>，长度等于本次实际读取字节数
-} // 归还这一块，允许该槽再次提交
-```
-
-| 待实现的签名 | 拟定的调用约定 |
+| 入口 | 调用约定 |
 | --- | --- |
-| `UsbReadSession UsbDevice.OpenReadSession(UsbEndpoint endpoint, int blockSize, int depth)` | 支持当前会话上的 Bulk / Interrupt IN。调用方显式指定正整数容量和深度，库按端点能力校验。同一 IN 端点同时只允许一个读取会话，普通读取也不能与它争用数据。其他端点可独立收发。父设备关闭时必须停止子会话。 |
-| `ValueTask<UsbReadBlock> UsbReadSession.ReadAsync(CancellationToken token = default)` | 单消费者，每次等待只消费一次。成功块按提交顺序交付。该令牌取消本次领取，未领取的数据保持可读，关闭会话才停止原生读取。任意槽的原生失败应唤醒等待读取者，保留首次故障并启动整组排空。 |
-| `ReadOnlyMemory<byte> UsbReadBlock.Data` / `void Dispose()` | 只读区在归还前有效。所有块都被领走时暂停重投，归还后恢复。重复归还或旧代数归还不能使同一槽重投两次。 |
-| `ValueTask UsbReadSession.DisposeAsync()` | 停止重投并等待已接纳的原生请求收尾。已交给调用方的数据块保持可读，直到各自归还才释放相应存储。这样持块关闭也有确定的退出路径。 |
-
-公开前需用消费端检验持块关闭、取消领取后再次读取、单槽失败和迟到归还。用相同负载同时记录调用方领取与归还的分配、CPU、吞吐和 P99，再决定块的具体表示。阶段 09 仍有四笔在途读取时物理拔插的验收待执行。
+| `device.OpenReadSession(endpoint, blockSize, depth)` | 独占当前设置的一个 Bulk / Interrupt IN 端点，深度 1–4，每会话数据缓冲区合计最多 64 MiB。第一次有效领取启动预读。 |
+| `await reader.ReadAsync(cancellationToken)` | 单消费者按提交顺序领取成功块。令牌只取消本次领取，取消胜出时下次仍可领取队首。 |
+| `block.Data` 与 `block.Dispose()` | 只读数据可以跨 `await` 使用。块及其副本共享一次归还。 |
+| `await reader.DisposeAsync()` | 停止重投并排空已接纳的原生请求。持块期间可以关闭会话或设备，已交付的数据在归还前保持有效。 |
 
 ## 从本地包运行
 

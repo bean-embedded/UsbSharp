@@ -18,6 +18,11 @@ public sealed partial class UsbDevice
         // 字典写入时同时持有生命周期锁和计数锁，完成线程只在计数锁内读取。
         internal readonly Dictionary<byte, PipeRecovery> Recoveries = [];
         internal readonly Dictionary<byte, uint?> RawReadLimits = [];
+        internal Dictionary<byte, UsbReadSession>? Readers;
+        internal void CheckReader(byte pipe)
+        {
+            if (Readers?.ContainsKey(pipe) == true) throw new InvalidOperationException("此端点由持续读取会话独占。");
+        }
         internal long Generation;
         internal bool Changing;
         // _requestSync 保护每条管道的在途计数和本接口的排空信号。
@@ -59,6 +64,7 @@ public sealed partial class UsbDevice
             ObjectDisposedException.ThrowIf(IsDisposed, this);
             state = GetInterfaceStateLocked(associatedIndex);
             state.CheckAvailable();
+            if (state.Readers is { Count: > 0 }) throw new InvalidOperationException("请先关闭接口上的读取会话。");
             if (state.Recoveries.Values.Any(r => r.Busy))
                 throw new InvalidOperationException("请等待接口的管道维护结束后再切换设置。");
             lock (_requestSync)
