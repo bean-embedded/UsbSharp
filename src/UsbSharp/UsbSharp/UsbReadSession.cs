@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Threading.Tasks.Sources;
 using UsbSharp.Interop;
 using UsbSharp.Transfers;
 
@@ -19,7 +20,7 @@ public sealed class UsbReadSession : IAsyncDisposable
     private bool _started, _stopped;
     private int _pending;
     private Exception? _fault, _closeError;
-    private Waiter? _waiter;
+    private Waiter? _waiter, _idleWaiter;
 
     internal UsbReadSession(object gate, byte pipe, int size, int depth, OverlappedRequest.SubmitNative submit,
         OverlappedRequest.QueryNative query, OverlappedRequest.CancelNative cancel, Action releaseEndpoint)
@@ -53,26 +54,75 @@ public sealed class UsbReadSession : IAsyncDisposable
                 if (!_stopped && TryTake(out var block)) return new(block);
             }
             if (_closed.Task.IsCompleted) return ValueTask.FromException<UsbReadBlock>(ReadError());
-            var waiter = _waiter = new Waiter(this, cancellationToken);
-            if (!_stopped && cancellationToken.CanBeCanceled)
-                waiter.Registration = cancellationToken.UnsafeRegister(static w => ((Waiter)w!).Cancel(), waiter);
-            return new(waiter.Source.Task);
+            var waiter = _waiter = _idleWaiter ?? new Waiter(this);
+            _idleWaiter = null;
+            return waiter.Begin(_stopped ? default : cancellationToken);
         }
     }
 
-    private sealed class Waiter(UsbReadSession owner, CancellationToken token)
+    private sealed class Waiter(UsbReadSession owner) : IValueTaskSource<UsbReadBlock>
     {
-        internal readonly TaskCompletionSource<UsbReadBlock> Source = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal CancellationTokenRegistration Registration;
-        internal void Cancel()
+        private ManualResetValueTaskSourceCore<UsbReadBlock> _source = new() { RunContinuationsAsynchronously = true };
+        private CancellationTokenRegistration _registration;
+        private CancellationToken _token;
+        private bool _reusable;
+
+        internal ValueTask<UsbReadBlock> Begin(CancellationToken token)
+        {
+            _token = token;
+            _reusable = true;
+            if (token.CanBeCanceled)
+                _registration = token.UnsafeRegister(static w => ((Waiter)w!).Cancel(), this);
+            return new(this, _source.Version);
+        }
+
+        private void Cancel()
         {
             lock (owner._gate)
             {
                 if (owner._waiter != this || owner._stopped) return;
                 owner._waiter = null;
-                Source.TrySetCanceled(token);
+                _source.SetException(new OperationCanceledException(_token));
             }
         }
+
+        internal void Complete(UsbReadBlock block)
+        {
+            Unregister();
+            _source.SetResult(block);
+        }
+
+        internal void Fail(Exception error)
+        {
+            Unregister();
+            _source.SetException(error);
+        }
+
+        private void Unregister()
+        {
+            // 旧取消回调可能已启动并正在等设备锁。此时不能把同一对象交给下一笔。
+            if (_token.CanBeCanceled) _reusable = _registration.Unregister();
+        }
+
+        public UsbReadBlock GetResult(short token)
+        {
+            lock (owner._gate)
+            {
+                if (_source.GetStatus(token) == ValueTaskSourceStatus.Pending) throw new InvalidOperationException("领取尚未完成。");
+                try { return _source.GetResult(token); }
+                finally
+                {
+                    // 旧结果可以晚于下一次领取才被消费。只在 GetResult 后释放结果和递增版本。
+                    _source.Reset();
+                    _token = default;
+                    _registration = default;
+                    if (_reusable && !owner._stopped) owner._idleWaiter ??= this;
+                }
+            }
+        }
+        public ValueTaskSourceStatus GetStatus(short token) => _source.GetStatus(token);
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => _source.OnCompleted(continuation, state, token, flags);
     }
 
     private bool TryTake(out UsbReadBlock block)
@@ -144,8 +194,7 @@ public sealed class UsbReadSession : IAsyncDisposable
             if (_waiter is { } waiter && TryTake(out var block))
             {
                 _waiter = null;
-                waiter.Registration.Unregister();
-                waiter.Source.SetResult(block);
+                waiter.Complete(block);
             }
         }
     }
@@ -188,8 +237,7 @@ public sealed class UsbReadSession : IAsyncDisposable
         if (_waiter is { } waiter)
         {
             _waiter = null;
-            waiter.Registration.Unregister();
-            waiter.Source.SetException(ReadError());
+            waiter.Fail(ReadError());
         }
     }
 
