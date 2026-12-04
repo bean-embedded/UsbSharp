@@ -1,0 +1,16 @@
+{"round":8,"batch":false,"queryFault":true,"HandleCount":255,"PrivateMemorySize64":8388608,"HeapBytes":87656}
+{"round":16,"batch":false,"queryFault":true,"HandleCount":263,"PrivateMemorySize64":9424896,"HeapBytes":127328}
+{"round":24,"batch":false,"queryFault":true,"HandleCount":263,"PrivateMemorySize64":9084928,"HeapBytes":131360}
+{"round":32,"batch":false,"queryFault":true,"HandleCount":262,"PrivateMemorySize64":9662464,"HeapBytes":132272}
+{"round":40,"batch":false,"queryFault":true,"HandleCount":263,"PrivateMemorySize64":9252864,"HeapBytes":132192}
+{"round":48,"batch":false,"queryFault":true,"HandleCount":263,"PrivateMemorySize64":9252864,"HeapBytes":132912}
+{"round":56,"batch":false,"queryFault":true,"HandleCount":263,"PrivateMemorySize64":9269248,"HeapBytes":132984}
+{"round":64,"batch":false,"queryFault":true,"HandleCount":263,"PrivateMemorySize64":9707520,"HeapBytes":146064}
+{"round":8,"batch":true,"queryFault":true,"HandleCount":254,"PrivateMemorySize64":9527296,"HeapBytes":88816}
+{"round":16,"batch":true,"queryFault":true,"HandleCount":261,"PrivateMemorySize64":9809920,"HeapBytes":131472}
+{"round":24,"batch":true,"queryFault":true,"HandleCount":262,"PrivateMemorySize64":9478144,"HeapBytes":136584}
+{"round":32,"batch":true,"queryFault":true,"HandleCount":262,"PrivateMemorySize64":9478144,"HeapBytes":136632}
+{"round":40,"batch":true,"queryFault":true,"HandleCount":262,"PrivateMemorySize64":9478144,"HeapBytes":136576}
+{"round":48,"batch":true,"queryFault":true,"HandleCount":262,"PrivateMemorySize64":10047488,"HeapBytes":136608}
+{"round":56,"batch":true,"queryFault":true,"HandleCount":261,"PrivateMemorySize64":10948608,"HeapBytes":136560}
+{"round":64,"batch":true,"queryFault":true,"HandleCount":261,"PrivateMemorySize64":10956800,"HeapBytes":136408}

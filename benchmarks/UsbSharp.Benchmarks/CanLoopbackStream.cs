@@ -170,7 +170,8 @@ internal static class CanLoopbackStream
                         }
                         count = await report;
                     }
-                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                    catch (OperationCanceledException ex) when (ex.CancellationToken == timeout.Token &&
+                        timeout.IsCancellationRequested && !token.IsCancellationRequested)
                     { throw new TimeoutException("等待周期统计超时。"); }
                     if (count > 0) credit.Accept(statusBuffer.AsSpan(0, count));
                     update = Submit(0x83, statusBuffer);

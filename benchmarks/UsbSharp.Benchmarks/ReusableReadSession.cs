@@ -95,7 +95,8 @@ internal sealed class ReusableReadSession : IAsyncDisposable
         private int _length;
         private bool _completionTaken;
         private bool _cancelAccepted;
-        private Exception? _cancelError;
+        private Exception? _cancelError, _queryError;
+        private Timer? _queryRetry;
         private TaskCompletionSource? _drained;
         internal Slot(ReusableReadSession owner, (OverlappedRequest.SubmitNative, OverlappedRequest.QueryNative,
             OverlappedRequest.CancelNative, Action) io, int size, bool register)
@@ -123,6 +124,7 @@ internal sealed class ReusableReadSession : IAsyncDisposable
                 _completionTaken = false;
                 _cancelAccepted = false;
                 _cancelError = null;
+                _queryError = null;
                 _native[0] = new() { EventHandle = Signal.SafeWaitHandle.DangerousGetHandle() | 1 };
                 bool immediate;
                 int error;
@@ -148,26 +150,59 @@ internal sealed class ReusableReadSession : IAsyncDisposable
             lock (this)
             {
                 if (_state != State.Pending) return;
-                bool ok;
                 uint count;
-                fixed (NativeOverlapped* ov = _native) ok = _io.Query(ov, out count);
-                int error = ok ? 0 : Marshal.GetLastPInvokeError();
-                if (error is NativeConstants.ERROR_IO_INCOMPLETE or NativeConstants.ERROR_IO_PENDING) return;
+                int error;
+                try
+                {
+                    fixed (NativeOverlapped* ov = _native)
+                        error = _io.Query(ov, out count) ? 0 : Marshal.GetLastPInvokeError();
+                }
+                catch (Exception ex)
+                {
+                    _queryError ??= ex;
+                    ScheduleQueryRetry();
+                    return;
+                }
+                if (error is NativeConstants.ERROR_IO_INCOMPLETE or NativeConstants.ERROR_IO_PENDING)
+                {
+                    _queryRetry?.Change(10, Timeout.Infinite);
+                    return;
+                }
                 _io.Release();
-                Exception? failure = error switch
+                Exception? failure = _queryError ?? (error switch
                 {
                     NativeConstants.ERROR_OPERATION_ABORTED when _cancelAccepted => new OperationCanceledException(new CancellationToken(true)),
                     0 when count > _buffer.Length => new InvalidDataException("读取长度超过缓冲区。"),
                     0 => _cancelError,
                     _ => new UsbException("WinUsb_GetOverlappedResult", error)
-                };
+                });
                 if (failure is null) _length = (int)count;
                 Complete(failure);
             }
         }
 
+        // 通知可能已经被消费。仅在查询抛异常后安装单次计时器，直到观察到本笔原生终态。
+        private void ScheduleQueryRetry()
+        {
+            if (_queryRetry is null)
+            {
+                long generation = _generation;
+                _queryRetry = new Timer(_ =>
+                {
+                    lock (this)
+                    {
+                        // Dispose 后仍可能收到已排队的回调。
+                        if (_generation == generation) Observe();
+                    }
+                }, null, Timeout.Infinite, Timeout.Infinite);
+            }
+            _queryRetry.Change(10, Timeout.Infinite);
+        }
+
         private void Complete(Exception? error)
         {
+            _queryRetry?.Dispose();
+            _queryRetry = null;
             _state = State.Complete;
             if (error is null) _result.SetResult(_length); else _result.SetException(error);
             _drained?.TrySetResult();

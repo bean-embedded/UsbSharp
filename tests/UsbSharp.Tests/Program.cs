@@ -35,9 +35,10 @@ if (args.Length > 0 && args[0] == "--usb2canfd-reopen")
     return await BoardReopenTests.RunAsync(args[1], rounds, args.Length == 4);
 }
 
-if (args is ["--usb2canfd-read-session", "registered" or "batch", var count] && int.TryParse(count, out int reopenCount) && reopenCount > 0)
+if (args is ["--usb2canfd-read-session", "registered" or "batch", _, ..] &&
+    (args.Length == 3 || args is [_, _, _, "query-fault"]) && int.TryParse(args[2], out int reopenCount) && reopenCount > 0)
 {
-    await ReadSessionTests.ReopenAsync(args[1] == "batch", reopenCount);
+    await ReadSessionTests.ReopenAsync(args[1] == "batch", reopenCount, queryFault: args.Length == 4);
     return 0;
 }
 
