@@ -1,5 +1,9 @@
 # 版本变更
 
+## 0.1.0-preview.4
+
+支持 Unicode 设备字符串、配置描述符树、BOS 能力、连接速率与 Windows 位置路径。设备和关联接口提供可取消的异步控制传输。型号监听可按 VID/PID 过滤。管道读写新增带可选完成字节数的结果 API。[能力与验收范围](docs/原生libusb-API能力对照.md)
+
 ## 0.1.0-preview.3
 
 新增 `UsbDevice.OpenReadSession(UsbEndpoint, int blockSize, int depth)`、`UsbReadSession.ReadAsync(CancellationToken)`、`UsbReadSession.DisposeAsync()` 和 `UsbReadBlock.Data` / `Dispose()`。适用于 Bulk / Interrupt IN，可按提交顺序领取并跨 `await` 使用数据块。使用持续读取的管道独占至会话排空。包内附 XML 帮助。[签名及行为契约](docs/阶段10-API规范.md)
