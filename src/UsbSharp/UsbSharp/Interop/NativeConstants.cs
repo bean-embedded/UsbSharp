@@ -7,6 +7,7 @@ namespace UsbSharp.Interop
     internal class NativeConstants
     {
         // Windows SDK 的 WinError.h 错误码。使用官方名称，方便直接查文档。
+        internal const int ERROR_SEM_TIMEOUT = 121;         // 驱动传输超时。
         internal const int ERROR_IO_PENDING = 997;          // 已提交，尚未完成。
         internal const int ERROR_IO_INCOMPLETE = 996;       // 非阻塞查询时，结果尚未就绪。
         internal const int ERROR_OPERATION_ABORTED = 995;   // 原生 I/O 被中止。

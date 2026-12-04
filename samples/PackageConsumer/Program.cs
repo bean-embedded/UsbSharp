@@ -22,6 +22,7 @@ if (args.Length == 2)
     }
 
     await using var device = devices[0].Open();
+    await DeviceInspection.InspectAsync(devices[0], device);
     foreach (var endpoint in device.QueryEndpoints())
         Console.WriteLine($"0x{endpoint.PipeId:X2} {endpoint.TransferType} 包长 {endpoint.MaximumPacketSize}");
 }

@@ -7,6 +7,8 @@ namespace UsbSharp
     /// <summary>Windows USB 操作返回的原生错误。</summary>
     public sealed class UsbException:IOException
     {
+        internal int? ReportedReadBytes { get; init; }
+
         /// <summary>Win32 错误码。</summary>
         public int NativeErrorCode { get; }
 

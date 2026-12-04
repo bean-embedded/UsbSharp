@@ -18,7 +18,7 @@ $feed = Join-Path $work 'feed'
 $cache = Join-Path $work 'packages'
 New-Item -ItemType Directory -Path $consumer, $feed | Out-Null
 Copy-Item -LiteralPath (Join-Path $root 'global.json') -Destination $work
-foreach ($file in 'PackageConsumer.csproj', 'Program.cs', 'ReadExamples.cs') {
+foreach ($file in 'PackageConsumer.csproj', 'Program.cs', 'ReadExamples.cs', 'DeviceInspection.cs') {
     Copy-Item -LiteralPath (Join-Path $root "samples/PackageConsumer/$file") -Destination $consumer
 }
 @"

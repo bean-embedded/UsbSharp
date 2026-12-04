@@ -27,6 +27,7 @@ public sealed partial class UsbDevice
         internal bool Changing;
         // _requestSync 保护每条管道的在途计数和本接口的排空信号。
         internal readonly Dictionary<byte, int> ActivePipes = [];
+        internal int ActiveControls;
         internal TaskCompletionSource? Drained;
 
         internal void CheckAvailable()
@@ -54,7 +55,7 @@ public sealed partial class UsbDevice
             WinUsbNative.WinUsb_AbortPipe);
 
     internal async Task SetAlternateSettingCore(byte? associatedIndex, byte settingNumber,
-        SetSettingNative set, AbortPipeNative abort)
+        SetSettingNative set, AbortPipeNative abort, CancellationToken token = default)
     {
         InterfaceState state;
         byte[] pipes;
@@ -62,6 +63,7 @@ public sealed partial class UsbDevice
         lock (_lifecycleSync)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            token.ThrowIfCancellationRequested();
             state = GetInterfaceStateLocked(associatedIndex);
             state.CheckAvailable();
             if (state.Readers is { Count: > 0 }) throw new InvalidOperationException("请先关闭接口上的读取会话。");
@@ -70,7 +72,7 @@ public sealed partial class UsbDevice
             lock (_requestSync)
             {
                 pipes = [.. state.ActivePipes.Keys];
-                state.Drained = pipes.Length == 0 ? null : new(TaskCreationOptions.RunContinuationsAsynchronously);
+                state.Drained = pipes.Length == 0 && state.ActiveControls == 0 ? null : new(TaskCreationOptions.RunContinuationsAsynchronously);
                 drained = state.Drained?.Task ?? Task.CompletedTask;
                 _activeMaintenance++;
             }
@@ -101,6 +103,7 @@ public sealed partial class UsbDevice
                 ObjectDisposedException.ThrowIf(IsDisposed, this);
             }
             // 至此设置调用已接纳。即使随后关闭，会话也会等本次切换退出才释放句柄。
+            token.ThrowIfCancellationRequested();
             if (!set(state.Handle, settingNumber))
                 throw new UsbException("WinUsb_SetCurrentAlternateSetting", Marshal.GetLastPInvokeError());
             lock (_lifecycleSync)

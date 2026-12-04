@@ -10,7 +10,7 @@
 | 打开目标 | `info.Open()` → `UsbDevice`。已有接口路径可以传给 `UsbDevice.Open(string)` | 每次成功打开都产生独立会话，由调用方 `using` 或 `await using`。枚举成功后设备仍可能被拔出。 |
 | 选择端点 | `device.QueryEndpoints()`，关联接口用 `device.GetAssociatedInterface(index).QueryEndpoints()` | `UsbInterface` 和 `UsbEndpoint` 都属于打开它们的会话。接口随设备关闭。 |
 | 收发 Bulk / Interrupt | `device.Read`、`Write`、`ReadAsync`、`WriteAsync` 均接收 `UsbEndpoint` | 应用按协议匹配方向、传输类型和 `PipeId`。多接口下单凭端点地址不能标识会话及设置。 |
-| 控制请求及描述符 | `ControlTransfer`、`ReadDescriptor`、`ReadConfigurationDescriptor` | 控制传输是同步调用。数据阶段的 `Span<byte>` 和 setup 字段由调用方提供。 |
+| 控制请求及描述符 | `ControlTransfer`、`ControlReadAsync` / `ControlWriteAsync`、`ReadDeviceDescriptor`、`ReadActiveConfiguration` | `ControlReadAsync` 和 `ControlWriteAsync` 支持按请求取消。数据阶段的 `Span<byte>` 和 setup 字段由调用方提供。 |
 | 监听插拔或保持连接 | `UsbDeviceWatcher.WatchAsync`，可选 `UsbDeviceConnection.ApplyAsync` | 每次监听的连接代数独立。按顺序将通知交给 connection，它拥有并关闭返回的会话。 |
 | 配置和恢复 | `Get/SetPipeTimeoutMilliseconds`、`Get/SetPipePolicy`、`GetMaximumTransferSizeBytes`、`SetAlternateSettingAsync`、`AbortPipeAsync`、`RecoverPipeAsync` | 改变备用设置后重新查询该接口的端点。拔插重开后重新查询全部端点。 |
 

@@ -10,6 +10,10 @@ namespace UsbSharp.Interop
     {
         [DllImport("winusb.dll", ExactSpelling = true, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool WinUsb_QueryDeviceInformation(nint handle, uint informationType, ref uint length, out byte speed);
+
+        [DllImport("winusb.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool WinUsb_Initialize(SafeFileHandle deviceHandle, out nint interfaceHandle);
 
         [DllImport("winusb.dll", ExactSpelling = true, SetLastError = true)]

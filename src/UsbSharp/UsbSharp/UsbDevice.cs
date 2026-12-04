@@ -575,7 +575,10 @@ namespace UsbSharp
             => Kernel32Native.CancelIoEx(_file!, overlapped);
 
         private unsafe bool QueryAsyncResult(NativeOverlapped* overlapped, out uint count)
-            => WinUsbNative.WinUsb_GetOverlappedResult(_interfaceHandle, overlapped, out count, wait: false);
+        {
+            count = 0;
+            return WinUsbNative.WinUsb_GetOverlappedResult(_interfaceHandle, overlapped, out count, wait: false);
+        }
 
         internal unsafe Task<int> TransferAsyncCore(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer,
             bool isRead, GetCurrentSetting getCurrentSetting, PipeTransferNative transfer,
@@ -675,7 +678,7 @@ namespace UsbSharp
                     if (state.Recoveries.TryGetValue(pipeId, out var recovery))
                         recovery.Drained?.TrySetResult();
                 }
-                if (state.ActivePipes.Count == 0)
+                if (state.ActivePipes.Count == 0 && state.ActiveControls == 0)
                     state.Drained?.TrySetResult();
                 _activeRequests--;
                 SignalDeviceDrainedLocked();

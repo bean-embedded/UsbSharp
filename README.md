@@ -4,11 +4,11 @@ UsbSharp 让 C# 程序通过 Windows 的 WinUSB 驱动访问 USB 设备。你可
 
 ## 安装
 
-应用的目标框架设为 `net11.0-windows`。设备的目标接口需要绑定 WinUSB 驱动。当前提供本地 NuGet 预览包 `0.1.0-preview.3`。在仓库根目录用 .NET 11 SDK 打包，然后给你的项目添加引用。
+应用的目标框架设为 `net11.0-windows`。设备的目标接口需要绑定 WinUSB 驱动。当前提供本地 NuGet 预览包 `0.1.0-preview.4`。在仓库根目录用 .NET 11 SDK 打包，然后给你的项目添加引用。
 
 ```powershell
 dotnet pack src/UsbSharp/UsbSharp/UsbSharp.csproj -c Release -o artifacts/packages
-dotnet add C:/Projects/MyApp/MyApp.csproj package UsbSharp --version 0.1.0-preview.3 --source ./artifacts/packages
+dotnet add C:/Projects/MyApp/MyApp.csproj package UsbSharp --version 0.1.0-preview.4 --source ./artifacts/packages
 ```
 
 ## 查找设备并读取一次
@@ -37,6 +37,21 @@ Console.WriteLine(Convert.ToHexString(buffer.AsSpan(0, count)));
 ```
 
 已知厂商接口类 GUID 时，使用 `UsbDeviceEnumerator.Enumerate(guid)`。如果端点位于关联接口，用 `device.GetAssociatedInterface(0).QueryEndpoints()` 查询。向 OUT 端点发送数据用 `await device.WriteAsync(output, data, token)`，返回值是实际写入的字节数。单笔读写任务结束后才能复用其缓冲区。
+
+## 识别同型号设备
+
+打开候选接口后，可以读取设备声明的序列号。没有序列号时，`info.ReadLocationPaths()` 可返回 Windows 报告的物理位置路径。设备换口后，位置路径可能改变。
+
+```csharp
+var id = device.ReadDeviceDescriptor();
+if (id.SerialNumberIndex != 0)
+{
+    ushort language = device.ReadSupportedLanguageIds()[0];
+    Console.WriteLine(device.ReadStringDescriptor(id.SerialNumberIndex, language));
+}
+```
+
+使用 `ControlReadAsync` 或 `ControlWriteAsync` 可通过 EP0 执行标准、类和厂商请求。`ReadActiveConfiguration()` 返回当前配置的接口和端点树。需要跟踪某个型号时，使用 `UsbDeviceWatcher.WatchAsync(vendorId, productId, token)`。[更多用法与能力对照](docs/原生libusb-API能力对照.md)
 
 ## 持续接收数据
 
@@ -76,6 +91,6 @@ CAN FD 外部回环的历史对照使用 64 字节帧、5 Mbit/s 数据段和深
 
 ## 平台与项目
 
-Windows x64 和 x86 均通过自动化回归。上述板卡性能在 x64 上实测。当前预览包支持 Bulk 和 Interrupt 端点读写，控制传输提供同步接口。[版本变更](CHANGELOG.md) · [持续读取 API 规范](docs/阶段10-API规范.md)
+Windows x64 和 x86 均通过自动化回归。上述板卡性能在 x64 上实测。当前预览包支持 Bulk 和 Interrupt 端点读写，控制传输提供同步和异步接口。[版本变更](CHANGELOG.md) · [持续读取 API 规范](docs/阶段10-API规范.md)
 
 本项目由 Codex 辅助开发。
