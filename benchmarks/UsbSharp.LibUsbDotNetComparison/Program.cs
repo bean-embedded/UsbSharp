@@ -23,6 +23,15 @@ if (args is ["--identity"])
     return 0;
 }
 
+bool waitExperiment = args is [.., "--caller-wait", _];
+bool notifyOnce = waitExperiment && args[^1] == "notify";
+if (waitExperiment)
+{
+    if (args is not ["usbsharp", _, "--read-depth", "4", "--caller-wait", "when-any" or "notify"] &&
+        args is not ["libusbdotnet", _, _, "--read-depth", "4", "--caller-wait", "when-any" or "notify"]) return 2;
+    Console.WriteLine($"CallerWait={args[^1]}");
+    args = args[..^2];
+}
 int readDepth = 1;
 // 深度对照为每个数据 IN 槽投递独立请求，默认命令保持原来的空闲超时策略。
 bool depthComparison = args is [.., "--read-depth", _];
@@ -53,21 +62,24 @@ try
 {
     if (managed)
     {
-        for (int round = 1; round <= rounds; round++)
+        foreach (int duration in waitExperiment ? new[] { 2, seconds } : Enumerable.Repeat(seconds, rounds))
         {
             stop.Token.ThrowIfCancellationRequested();
-            await CanLoopback.RunAsync(seconds, 14, false, null, stop.Token, useWorkers: args[0] == "usbsharp-workers", readDepth: readDepth);
+            await CanLoopback.RunAsync(duration, 14, false, null, stop.Token, useWorkers: args[0] == "usbsharp-workers", readDepth: readDepth, notifyOnce: notifyOnce);
         }
     }
     else
-        await RunLibUsbDotNetAsync(Path.GetFullPath(args[2]), seconds, stop.Token, readDepth, depthComparison);
+    {
+        foreach (int duration in waitExperiment ? new[] { 2, seconds } : new[] { seconds })
+            await RunLibUsbDotNetAsync(Path.GetFullPath(args[2]), duration, stop.Token, readDepth, depthComparison, notifyOnce);
+    }
     return 0;
 }
 catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 130; }
 catch (Exception error) { Console.Error.WriteLine(error); return 1; }
 finally { Console.CancelKeyPress -= cancel; }
 
-static async Task RunLibUsbDotNetAsync(string libraryPath, int seconds, CancellationToken token, int readDepth, bool depthComparison)
+static async Task RunLibUsbDotNetAsync(string libraryPath, int seconds, CancellationToken token, int readDepth, bool depthComparison, bool notifyOnce)
 {
     _ = Usb2CanFdBoard.FindSingle();
     // 两边使用同一 WinUSB 设备。预载指定 libusb，并确认封装实际装入的模块。
@@ -99,7 +111,7 @@ static async Task RunLibUsbDotNetAsync(string libraryPath, int seconds, Cancella
             writers.Add(address, board.OpenEndpointWriter((WriteEndpointID)address));
 
         var benchmark = new CanLoopback(Transfer, $"LibUsbDotNet 3.0.224 / libusb {NativeLibraryVersion.Version}", false);
-        await benchmark.RunBoardAsync(seconds, 14, token, readDepth: readDepth);
+        await benchmark.RunBoardAsync(seconds, 14, token, readDepth: readDepth, notifyOnce: notifyOnce);
 
         async Task<int> Transfer(byte address, Memory<byte> buffer, CancellationToken cancellation)
         {

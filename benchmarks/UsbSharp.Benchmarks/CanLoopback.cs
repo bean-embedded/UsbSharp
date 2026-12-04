@@ -29,7 +29,7 @@ internal sealed class CanLoopback
             e.PipeId == address && e.TransferType == UsbTransferType.Bulk)
         ?? throw new IOException($"接口 {number} 的 Bulk 端点 0x{address:X2} 未找到。");
 
-    internal static async Task<CanRun> RunAsync(int seconds, int window, bool? rawIoOverride, string? nativeDll, CancellationToken token, bool useWorkers = false, int readDepth = 1)
+    internal static async Task<CanRun> RunAsync(int seconds, int window, bool? rawIoOverride, string? nativeDll, CancellationToken token, bool useWorkers = false, int readDepth = 1, bool notifyOnce = false)
     {
         if (readDepth is not (1 or 4) || (readDepth != 1 && (useWorkers || nativeDll is not null)))
             throw new ArgumentOutOfRangeException(nameof(readDepth));
@@ -45,7 +45,7 @@ internal sealed class CanLoopback
 
         var timeline = new StopTimeline();
         var device = UsbDevice.Open(deviceInfo.DevicePath);
-        var run = await CanCleanup.RunAsync(() => RunUsbSharpAsync(device, seconds, window, rawIoOverride, token, useWorkers, timeline, readDepth),
+        var run = await CanCleanup.RunAsync(() => RunUsbSharpAsync(device, seconds, window, rawIoOverride, token, useWorkers, timeline, readDepth, notifyOnce),
             errors => errors.TryAsync("关闭 WinUSB", async () =>
             {
                 timeline.CloseStarted = Stopwatch.GetTimestamp();
@@ -58,7 +58,7 @@ internal sealed class CanLoopback
     }
 
     private static async Task<CanRun> RunUsbSharpAsync(UsbDevice device, int seconds, int window, bool? rawIoOverride,
-        CancellationToken token, bool useWorkers, StopTimeline timeline, int readDepth)
+        CancellationToken token, bool useWorkers, StopTimeline timeline, int readDepth, bool notifyOnce)
     {
         byte[] descriptor = new byte[18];
         if (device.ReadDescriptor(1, 0, 0, descriptor) != 18 ||
@@ -86,7 +86,7 @@ internal sealed class CanLoopback
             _ => throw new ArgumentException("读取会话实验支持 registered 或 batch 异步模式。")
         };
         loopback._readSession = session;
-        return await CanCleanup.RunAsync(() => loopback.RunBoardAsync(seconds, window, token, timeline, readDepth),
+        return await CanCleanup.RunAsync(() => loopback.RunBoardAsync(seconds, window, token, timeline, readDepth, notifyOnce),
             errors => errors.TryAsync("恢复 RAW_IO", () =>
             {
                 if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, previous);
@@ -170,7 +170,7 @@ internal sealed class CanLoopback
         return credit.Enabled.Value;
     }
 
-    internal async Task<CanRun> RunBoardAsync(int seconds, int window, CancellationToken token, StopTimeline? timeline = null, int readDepth = 1)
+    internal async Task<CanRun> RunBoardAsync(int seconds, int window, CancellationToken token, StopTimeline? timeline = null, int readDepth = 1, bool notifyOnce = false)
     {
         string firmware = Usb2CanFdProtocol.DescribeVersion(await Command(6, []));
         Console.WriteLine(firmware);
@@ -209,7 +209,7 @@ internal sealed class CanLoopback
             }));
 
             Task<CanRun> Measure(CanPipeWorkers? mode) => CanLoopbackStream.MeasureAsync(
-                _bulk, _backend, _rawIo, credit, seconds, window, workload, token, mode, timeline, readDepth, _readSession);
+                _bulk, _backend, _rawIo, credit, seconds, window, workload, token, mode, timeline, readDepth, _readSession, notifyOnce);
         }, async errors =>
         {
             if (restoreEnabled is bool enabled)
