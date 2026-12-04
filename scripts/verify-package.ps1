@@ -50,8 +50,9 @@ try {
     if ($packageId.Count -ne 1 -or $target[$packageId[0]].type -ne 'package') { throw '没有解析到 UsbSharp 包。' }
     $runtimeAssets = $target[$packageId[0]].runtime.Keys
     Write-Host "已解析 $($packageId[0]) -> $($runtimeAssets -join ', ')"
-    $options = if ($Inspect) { @('--inspect') } else { @() }
-    & $dotnet 'bin/Release/net11.0-windows/PackageConsumer.dll' $InterfaceClass.ToString('D') @options
+    $appArguments = @($InterfaceClass.ToString('D'))
+    if ($Inspect) { $appArguments += '--inspect' }
+    & $dotnet 'bin/Release/net11.0-windows/PackageConsumer.dll' @appArguments
     if ($LASTEXITCODE -ne 0) { throw '消费项目运行失败。' }
 } finally { Pop-Location }
 
