@@ -30,3 +30,5 @@ python -B ./analyze.py ./repeat.jsonl
 ```
 
 运行器复用同一份调用方，只在每笔往返结束后将已有的 `readBegin - begin` 累加。采集前按版本核对待测 DLL，复算时按版本再次与原版记录核对哈希。缺轮、顺序不符或库哈希不匹配均以失败退出。[调用方](../../../../public-read-session/Program.cs) · [采集脚本](../measure.ps1)
+
+后续复用了同一份基线 DLL 进行四进程位置对照。48 组的热态 OUT 中间减首尾为 +0.012 µs/查询，中间较快 24 组。[单一基线的位置对照](../position-control/README.md)
