@@ -26,10 +26,24 @@ if (Math.Abs(end - start - result.GetProperty("ElapsedSeconds").GetDouble() * 10
 var events = trace.Events.FilterByTime(start, end);
 var stacks = new Dictionary<CallStackIndex, int>();
 var threads = new Dictionary<int, int>();
+bool countSwitches = row.TryGetProperty("spin", out _);
+long blocked = 0, readied = 0, switchedIn = 0;
 int nonProcess = 0;
 foreach (var entry in events)
 {
-    if (entry.ProcessID != pid || entry is not SampledProfileTraceData sample || entry.TimeStampRelativeMSec >= end) continue;
+    if (entry.TimeStampRelativeMSec >= end) continue;
+    if (countSwitches)
+    {
+        if (entry is CSwitchTraceData sw)
+        {
+            if (sw.NewProcessID == pid) switchedIn++;
+            if (sw.OldThreadState == System.Diagnostics.ThreadState.Wait &&
+                trace.Threads.GetThread(sw.OldThreadID, sw.TimeStampRelativeMSec)?.Process.ProcessID == pid) blocked++;
+        }
+        else if (entry is DispatcherReadyThreadTraceData ready &&
+            trace.Threads.GetThread(ready.AwakenedThreadID, ready.TimeStampRelativeMSec)?.Process.ProcessID == pid) readied++;
+    }
+    if (entry.ProcessID != pid || entry is not SampledProfileTraceData sample) continue;
     if (sample.NonProcess) { nonProcess++; continue; }
     if (sample.Count != 1) throw new InvalidDataException($"Unexpected CPU sample weight {sample.Count}");
     var index = sample.CallStackIndex();
@@ -79,9 +93,12 @@ if (args.Length == 3)
     using var gzip = new System.IO.Compression.GZipStream(file, System.IO.Compression.CompressionLevel.Optimal);
     JsonSerializer.Serialize(gzip, paths.Select(p => new { p.Key.Group, p.Key.Stack, Samples = p.Value }));
 }
+if (countSwitches && (blocked == 0 || readied == 0 || switchedIn == 0))
+    throw new InvalidDataException("Missing scheduler events in spin diagnostic window");
 double sampledUs = samples * intervalUs / transfers;
 Console.WriteLine(JsonSerializer.Serialize(new { pid, Mode = row.GetProperty("mode").GetString(), Block = row.GetProperty("block").GetInt32(),
     Transfers = transfers, StartMs = start, EndMs = end, IntervalUs = intervalUs, Samples = samples, WithStack = withStack,
+    Scheduler = countSwitches ? new { Blocked = blocked, Readied = readied, SwitchedIn = switchedIn } : null,
     NonProcess = nonProcess, EventsLost = trace.EventsLost, Threads = threads, SampledUs = sampledUs, ProcessUs = processUs,
     ResidualUs = processUs - sampledUs, Groups = totals.ToDictionary(g => g.Key, g => new { Samples = g.Value,
         Us = g.Value * intervalUs / transfers, Top = paths.Where(p => p.Key.Group == g.Key).OrderByDescending(p => p.Value)

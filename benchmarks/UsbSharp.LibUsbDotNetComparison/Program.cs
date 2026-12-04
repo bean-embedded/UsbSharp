@@ -8,6 +8,17 @@ using LibUsbDotNet.LibUsb;
 using LibUsbDotNet.Main;
 using UsbSharp.Benchmarks;
 
+// 只在宿主策略实验中读取 .NET 11 实际使用的工作线程信号量。
+if (args is ["--spin-identity", ..])
+{
+    var worker = typeof(ThreadPool).Assembly.GetType("System.Threading.PortableThreadPool+WorkerThread", throwOnError: true)!;
+    var semaphore = worker.GetField("s_semaphore", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null)
+        ?? throw new NotSupportedException("无法验证当前运行时的线程池信号量。");
+    var spin = semaphore.GetType().GetField("_maxSpinCount", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(semaphore);
+    using var file = File.OpenRead(typeof(UsbSharp.UsbDevice).Assembly.Location);
+    Console.WriteLine($"SpinIdentity={spin} Pid={Environment.ProcessId} UsbSharp={Convert.ToHexString(SHA256.HashData(file))} Runtime={Environment.Version}");
+    args = args[1..];
+}
 if (args is ["--identity"])
 {
     var library = typeof(UsbSharp.UsbDevice).Assembly;
