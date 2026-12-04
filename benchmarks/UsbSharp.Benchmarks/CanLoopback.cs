@@ -13,6 +13,7 @@ internal sealed class CanLoopback
     private readonly BulkTransfer _bulk;
     private readonly string _backend;
     private readonly bool _rawIo;
+    private Func<TaskSessionAdapter>? _openTaskSession;
     private ReusableReadSession? _readSession;
     private readonly Func<CanPipeWorkers>? _createWorkers;
 
@@ -81,8 +82,13 @@ internal sealed class CanLoopback
         bool previous = device.GetPipePolicy(rx, UsbBooleanPipePolicy.RawIo);
         bool rawIo = rawIoOverride ?? previous;
         if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, rawIo);
-        var loopback = new CanLoopback(Transfer, multiEndpoint ? "UsbSharp multi-endpoint session" : useWorkers ? "UsbSharp synchronous workers" : "UsbSharp", rawIo,
+        bool taskDelivery = Environment.GetEnvironmentVariable("USBSHARP_SESSION_TASKS") == "1";
+        if (taskDelivery && (multiEndpoint || useWorkers || notifyOnce || readDepth != 4))
+            throw new ArgumentException("Task 交付实验使用深度 4 的 WhenAny 收发循环。");
+        var loopback = new CanLoopback(Transfer, taskDelivery ? "UsbSharp session Task delivery" : multiEndpoint ? "UsbSharp multi-endpoint session" : useWorkers ? "UsbSharp synchronous workers" : "UsbSharp", rawIo,
             multiEndpoint ? () => CanPipeWorkers.OpenSession(device, pipes, readDepth) : useWorkers ? () => CanPipeWorkers.Open(device, pipes) : null);
+        if (taskDelivery) loopback._openTaskSession = () => new TaskSessionAdapter(readDepth,
+            wake => SessionAdapter.Open(device, pipes, wake, readDepth));
         string? mode = Environment.GetEnvironmentVariable("USBSHARP_READ_SESSION");
         await using var session = mode switch
         {
@@ -205,6 +211,7 @@ internal sealed class CanLoopback
             var credit = await Sync();
             await Enable(true);
             var workload = new CanWorkload(firmware, clock, Convert.ToHexString(loop));
+            using var taskSession = _openTaskSession?.Invoke();
             if (_createWorkers is null) return await Measure(null);
             var workers = _createWorkers();
             return await CanCleanup.RunAsync(() => Measure(workers), errors => errors.TryAsync("恢复管道超时", () =>
@@ -214,7 +221,7 @@ internal sealed class CanLoopback
             }));
 
             Task<CanRun> Measure(CanPipeWorkers? mode) => CanLoopbackStream.MeasureAsync(
-                _bulk, _backend, _rawIo, credit, seconds, window, workload, token, mode, timeline, readDepth, _readSession, notifyOnce);
+                _bulk, _backend, _rawIo, credit, seconds, window, workload, token, mode, timeline, readDepth, _readSession, notifyOnce, taskSession);
         }, async errors =>
         {
             if (restoreEnabled is bool enabled)
