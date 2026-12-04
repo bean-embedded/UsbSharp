@@ -34,6 +34,14 @@ def previous(capture):
             for arm, key in [('base', 'bp'), ('candidate', 'cp')]}
 
 
+def verify_dlls(actual, expected):
+    for arm in ('base', 'candidate'):
+        if len(expected[arm]) != 1 or actual[arm] != expected[arm]:
+            raise ValueError(f'{arm} DLL SHA-256 mismatch: expected {expected[arm]}, got {actual[arm]}')
+    if actual['base'] == actual['candidate']:
+        raise ValueError('baseline and candidate DLLs are identical')
+
+
 def summarize(path, previous_dlls):
     rows = [json.loads(line) for line in path.read_text(encoding='utf-8-sig').splitlines()]
     order = [(i, arm, rnd) for i in range(1, 25)
@@ -42,8 +50,7 @@ def summarize(path, previous_dlls):
     assert all(len({r[field] for r in rows}) == 1 for field in ('runnerSha256', 'sdk'))
     assert all(len({r['result'][field] for r in rows}) == 1 for field in ('frequency', 'version', 'bytes'))
     dlls = {arm: {r['result']['sha256'] for r in rows if r['arm'] == arm} for arm in ('base', 'candidate')}
-    assert all(len(v) == 1 for v in dlls.values()) and dlls['base'] != dlls['candidate']
-    print('DLLs match previous uninstrumented baseline and candidate:', dlls == previous_dlls)
+    verify_dlls(dlls, previous_dlls)
     print('validated replies:', sum(r['result']['validated'] for r in rows))
     windows = {(r['pair'], r['arm'], r['result']['round']): metrics(r['result']) for r in rows}
     pairs = {}
