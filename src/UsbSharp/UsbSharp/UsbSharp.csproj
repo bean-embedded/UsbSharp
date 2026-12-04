@@ -8,10 +8,13 @@
     <Version>0.1.0-preview.4</Version>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <Description>面向 Windows WinUSB 设备的发现、热插拔和同步、异步传输。</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <Copyright>Copyright (c) 2026 BeanPaste</Copyright>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
 
   <ItemGroup>
+    <None Include="../../../LICENSE" Pack="true" PackagePath="/" />
     <None Include="../../../docs/公开API.md" Pack="true" PackagePath="README.md" />
     <InternalsVisibleTo Include="UsbSharp.Tests" />
     <InternalsVisibleTo Include="UsbSharp.Benchmarks" />

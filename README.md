@@ -93,4 +93,4 @@ CAN FD 外部回环的历史对照使用 64 字节帧、5 Mbit/s 数据段和深
 
 Windows x64 和 x86 均通过自动化回归。上述板卡性能在 x64 上实测。当前预览包支持 Bulk 和 Interrupt 端点读写，控制传输提供同步和异步接口。[版本变更](CHANGELOG.md) · [持续读取 API 规范](docs/阶段10-API规范.md)
 
-本项目由 Codex 辅助开发。
+本项目由 Codex 辅助开发，采用 [MIT 许可证](LICENSE)。
