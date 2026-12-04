@@ -1,3 +1,4 @@
+using System.Threading.Channels;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text.Json;
@@ -117,10 +118,13 @@ internal static class CanLoopbackStream
     }
 
     internal static async Task<CanRun> MeasureAsync(CanLoopback.BulkTransfer bulk, string backend, bool rawIo,
-        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null, StopTimeline? timeline = null, int readDepth = 1, ReusableReadSession? session = null)
+        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null, StopTimeline? timeline = null, int readDepth = 1, ReusableReadSession? session = null, bool notifyOnce = false)
     {
         if (readDepth is not (1 or 4) || (workers is not null && readDepth != 1))
             throw new ArgumentOutOfRangeException(nameof(readDepth));
+        if (notifyOnce && (workers is not null || session is not null || readDepth != 4))
+            throw new ArgumentException("完成通知实验使用深度 4 的普通异步读写。");
+        var signal = notifyOnce ? new CompletionSignal() : null;
         const int blockBytes = 4096;
         var inBuffers = new byte[readDepth][];
         var reads = new CanPending[readDepth];
@@ -128,7 +132,7 @@ internal static class CanLoopbackStream
         if (session is null) for (int i = 0; i < readDepth; i++) inBuffers[i] = new byte[blockBytes];
         var operations = session is null ? null : new ReusableReadSession.Operation?[readDepth];
         // 一个协调循环独占此数组。非队首成功后留在原槽，失败则立即唤醒循环。
-        var waitSet = readDepth > 1 ? new Task[readDepth + 3] : null;
+        var waitSet = readDepth > 1 && !notifyOnce ? new Task[readDepth + 3] : null;
         int head = 0;
         byte[] outBuffer = new byte[7 * TxSize], statusBuffer = new byte[512];
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -162,13 +166,26 @@ internal static class CanLoopbackStream
                     int count;
                     try
                     {
-                        var report = update.WaitAsync(timeout.Token);
-                        if (waitSet is not null)
+                        if (signal is not null)
                         {
-                            while (!report.IsCompleted) await WaitForReadOrControl(report, includeHead: false);
+                            while (!update.IsCompleted)
+                            {
+                                CheckReadFailures();
+                                await signal.WaitAsync(timeout.Token);
+                            }
                             CheckReadFailures();
+                            count = update.GetResult();
                         }
-                        count = await report;
+                        else
+                        {
+                            var report = update.WaitAsync(timeout.Token);
+                            if (waitSet is not null)
+                            {
+                                while (!report.IsCompleted) await WaitForReadOrControl(report, includeHead: false);
+                                CheckReadFailures();
+                            }
+                            count = await report;
+                        }
                     }
                     catch (OperationCanceledException ex) when (ex.CancellationToken == timeout.Token &&
                         timeout.IsCancellationRequested && !token.IsCancellationRequested)
@@ -199,9 +216,10 @@ internal static class CanLoopbackStream
             var clock = Stopwatch.StartNew();
             using var timer = CancellationTokenSource.CreateLinkedTokenSource(token);
             Task alarm = Task.Delay(TimeSpan.FromSeconds(seconds), timer.Token);
+            signal?.Watch(alarm);
             while (true)
             {
-                if (waitSet is not null) CheckReadFailures();
+                if (readDepth > 1) CheckReadFailures();
                 token.ThrowIfCancellationRequested();
                 if (!stopping && clock.Elapsed.TotalSeconds >= seconds)
                 {
@@ -218,6 +236,7 @@ internal static class CanLoopbackStream
                     JetBrains.Profiler.Api.MeasureProfiler.StopCollectingData();
 #endif
                     alarm = Task.Delay(TimeSpan.FromSeconds(3), timer.Token);
+                    signal?.Watch(alarm);
                     wakeDeadline = Stopwatch.GetTimestamp() + 3 * Stopwatch.Frequency;
                 }
                 if (stopping && (!write.Active && receiver.Frames == issued || alarm.IsCompleted)) break;
@@ -269,7 +288,13 @@ internal static class CanLoopbackStream
                     }
                 }
                 if (stopping && !write.Active && receiver.Frames == issued) break;
-                if (workers is not null) workers.WaitForCompletion(wakeDeadline);
+                if (signal is not null)
+                {
+                    // 尚有可按序消费的结果时继续收割，给状态及 OUT 每轮同样的处理机会。
+                    if (!reads[head].IsCompleted && !update.IsCompleted && !(write.Active && write.IsCompleted) && !alarm.IsCompleted)
+                        await signal.WaitAsync(token);
+                }
+                else if (workers is not null) workers.WaitForCompletion(wakeDeadline);
                 else if (waitSet is not null) await WaitForReadOrControl(update.Task!, includeHead: true, alarm, write.Task);
                 else if (!write.Active) await Task.WhenAny(reads[head].Task!, update.Task!, alarm);
                 else await Task.WhenAny(reads[head].Task!, update.Task!, write.Task!, alarm);
@@ -318,8 +343,13 @@ internal static class CanLoopbackStream
 #endif
         return result;
 
-        CanPending Submit(byte address, Memory<byte> buffer) => workers is null
-            ? new CanPending(bulk(address, buffer, stop.Token)) : workers.Submit(address, buffer, stop.Token);
+        CanPending Submit(byte address, Memory<byte> buffer)
+        {
+            if (workers is not null) return workers.Submit(address, buffer, stop.Token);
+            var task = bulk(address, buffer, stop.Token);
+            signal?.Watch(task);
+            return new CanPending(task);
+        }
 
         void SubmitRead(int slot)
         {
@@ -331,7 +361,7 @@ internal static class CanLoopbackStream
                 operations![slot] = operation;
                 reads[slot] = new CanPending(operation.Completion.AsTask());
             }
-            if (waitSet is not null) ThrowIfFailed(reads[slot].Task!);
+            if (readDepth > 1) ThrowIfFailed(reads[slot].Task!);
         }
 
         static void ThrowIfFailed(Task<int> read)
@@ -360,6 +390,24 @@ internal static class CanLoopbackStream
         }
 
     }
+}
+
+// 单消费者。容量为一的信号保留在检查就绪状态与开始等待之间到达的完成通知。
+internal sealed class CompletionSignal
+{
+    private readonly Channel<byte> _channel = Channel.CreateBounded<byte>(
+        new BoundedChannelOptions(1) { SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite });
+    private readonly Action _wake;
+    internal CompletionSignal() => _wake = () => _channel.Writer.TryWrite(0);
+
+    internal void Watch(Task task)
+    {
+        var awaiter = task.ConfigureAwait(false).GetAwaiter();
+        if (awaiter.IsCompleted) _wake();
+        else awaiter.UnsafeOnCompleted(_wake);
+    }
+
+    internal ValueTask<byte> WaitAsync(CancellationToken token) => _channel.Reader.ReadAsync(token);
 }
 
 // 每次成功的 UsbSharp 回环使用独立的单调时间轴，直到设备释放后才发布完整结果。
