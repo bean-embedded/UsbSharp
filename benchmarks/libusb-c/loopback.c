@@ -256,8 +256,12 @@ struct slot {
     int64_t submitted;
 };
 
+static unsigned callbacks;
+static int64_t (*switches)(void);
+
 static void LIBUSB_CALL completed(struct libusb_transfer *transfer)
 {
+    callbacks++;
     struct slot *slot = transfer->user_data;
     slot->status = transfer->status;
     slot->length = transfer->actual_length;
@@ -365,33 +369,37 @@ static bool cancel_and_drain(libusb_context *ctx, struct slot *slots, int count)
 }
 
 static bool measure(libusb_context *ctx, libusb_device_handle *device, struct credit *credit,
-                    int seconds, int window, bool raw_io)
+                    int seconds, int window, bool raw_io, int depth)
 {
-    enum { INPUT, STATUS, OUTPUT, SLOTS };
-    uint8_t input[RX_BUFFER], status[512], output[BATCH * TX_SIZE];
+    enum { STATUS, OUTPUT, INPUT, MAX_READS = 4 };
+    int head = 0, count = INPUT + depth;
+    uint8_t input[MAX_READS][RX_BUFFER], status[512], output[BATCH * TX_SIZE];
     int64_t latency[SAMPLE_LIMIT];
     int samples = 0, issued = 0, confirmed = 0, batch = 0;
     int window_rx = 0, window_tx = 0;
+    unsigned transfers = 0, waits = 0, wakes = 0, harvested = 0;
+    int64_t cs_start = 0, cs_end = 0;
     uint64_t window_bytes = 0;
     uint32_t before[COUNTERS] = { 0 };
     int64_t deadline = 0, finish = 0;
     double cpu_start = 0, cpu_window = 0;
     bool measuring = false, finished = false, ok = false;
-    struct slot slots[SLOTS] = { 0 };
+    struct slot slots[INPUT + MAX_READS] = { 0 };
     struct rx_state rx = { .highest = -1 };
     // At 5 Mbit/s, transmitting 64 payload bytes alone caps the rate below 10,000 frames/s.
     int max_frames = (seconds + 4) * 16384;
     rx.seen = calloc((size_t)(max_frames + 7) / 8, 1);
     if (!rx.seen) goto done;
-    uint8_t *buffers[] = { input, status, output };
-    int lengths[] = { sizeof input, sizeof status, sizeof output };
-    uint8_t endpoints[] = { CAN_IN, STATUS_IN, CAN_OUT };
-    for (int i = 0; i < SLOTS; i++) {
+    for (int i = 0; i < count; i++) {
+        uint8_t endpoint = i == STATUS ? STATUS_IN : i == OUTPUT ? CAN_OUT : CAN_IN;
+        uint8_t *buffer = i == STATUS ? status : i == OUTPUT ? output : input[i - INPUT];
+        int length = i == STATUS ? sizeof status : i == OUTPUT ? sizeof output : RX_BUFFER;
         slots[i].transfer = libusb_alloc_transfer(0);
         if (!slots[i].transfer) goto done;
-        libusb_fill_bulk_transfer(slots[i].transfer, device, endpoints[i], buffers[i], lengths[i], completed, &slots[i], 0);
+        libusb_fill_bulk_transfer(slots[i].transfer, device, endpoint, buffer, length, completed, &slots[i], 0);
     }
-    if (!submit(&slots[INPUT]) || !submit(&slots[STATUS])) goto done;
+    for (int i = 0; i < depth; i++) if (!submit(&slots[INPUT + i])) goto done;
+    if (!submit(&slots[STATUS])) goto done;
 
     int64_t wait_report = now() + 4 * frequency;
     int final_report = 0;
@@ -405,25 +413,30 @@ static bool measure(libusb_context *ctx, libusb_device_handle *device, struct cr
             window_tx = confirmed;
             window_bytes = rx.bytes;
             cpu_window = cpu_ms() - cpu_start;
+            if (switches) cs_end = switches();
         }
-        if (slots[INPUT].ready) {
-            if (!result_ok(&slots[INPUT])) goto done;
-            int length = slots[INPUT].length;
-            if (measuring && !finished && slots[INPUT].submitted >= deadline - (int64_t)seconds * frequency &&
+        if (slots[INPUT + head].ready) {
+            if (measuring && !finished) transfers++;
+            if (!result_ok(&slots[INPUT + head])) goto done;
+            int length = slots[INPUT + head].length;
+            if (measuring && !finished && slots[INPUT + head].submitted >= deadline - (int64_t)seconds * frequency &&
                 length > 0 && samples < SAMPLE_LIMIT)
-                latency[samples++] = stamp - slots[INPUT].submitted;
-            if (!receive(&rx, credit->session, issued, input, length)) {
+                latency[samples++] = stamp - slots[INPUT + head].submitted;
+            if (!receive(&rx, credit->session, issued, input[head], length)) {
                 fprintf(stderr, "Invalid CAN RX sequence or payload\n");
                 goto done;
             }
-            if (!submit(&slots[INPUT])) goto done;
+            if (!submit(&slots[INPUT + head])) goto done;
+            head = (head + 1) % depth;
         }
         if (slots[STATUS].ready) {
+            if (measuring && !finished) transfers++;
             if (!result_ok(&slots[STATUS])) goto done;
             if (!accept_status(credit, status, slots[STATUS].length)) goto done;
             if (!submit(&slots[STATUS])) goto done;
         }
         if (slots[OUTPUT].ready) {
+            if (measuring && !finished) transfers++;
             slots[OUTPUT].ready = false;
             if (!result_ok(&slots[OUTPUT])) goto done;
             if (slots[OUTPUT].length != batch * TX_SIZE) {
@@ -434,6 +447,7 @@ static bool measure(libusb_context *ctx, libusb_device_handle *device, struct cr
         }
         if (!measuring && credit->reports) {
             memcpy(before, credit->counters, sizeof before);
+            if (switches) cs_start = switches();
             cpu_start = cpu_ms();
             deadline = now() + (int64_t)seconds * frequency;
             measuring = true;
@@ -480,42 +494,51 @@ static bool measure(libusb_context *ctx, libusb_device_handle *device, struct cr
                 if (!submit(&slots[OUTPUT])) goto done;
             }
         }
-        if (!events(ctx)) goto done;
+        if (!slots[INPUT + head].ready) {
+            unsigned before_callbacks = callbacks;
+            if (!events(ctx)) goto done;
+            if (measuring && !finished && now() < deadline) {
+                unsigned n = callbacks - before_callbacks;
+                waits++; wakes += n != 0; harvested += n;
+            }
+        }
     }
 
 done:;
     int64_t drain_start = now();
-    bool drained = cancel_and_drain(ctx, slots, SLOTS);
+    bool drained = cancel_and_drain(ctx, slots, count);
     double drain_ms = milliseconds(now() - drain_start);
     if (ok && drained) {
         qsort(latency, (size_t)samples, sizeof latency[0], compare_ticks);
         double p50 = samples > 0 ? milliseconds(latency[(samples + 1) / 2 - 1]) : 0;
         double p99 = samples > 0 ? milliseconds(latency[(samples * 99 + 99) / 100 - 1]) : 0;
         const struct libusb_version *version = libusb_get_version();
-        printf("{\"Backend\":\"C + libusb %u.%u.%u\",\"RawIo\":%s,\"Seconds\":%d,\"Window\":%d,"
+        printf("{\"Backend\":\"C + libusb %u.%u.%u\",\"RawIo\":%s,\"Seconds\":%d,\"Window\":%d,\"RxDepth\":%d,"
                "\"TxConfirmed\":%d,\"RxVerified\":%d,\"Missing\":%d,\"Duplicates\":%d,"
                "\"Board\":{\"Admitted\":%" PRIu32 ",\"Completed\":%" PRIu32 ",\"TxDropped\":%" PRIu32 ",\"Failed\":%" PRIu32
                ",\"Received\":%" PRIu32 ",\"RxDropped\":%" PRIu32 "},"
                "\"FramesPerSecond\":%.1f,\"UsbInMiBps\":%.6f,\"UsbOutMiBps\":%.6f,"
                "\"RxLatencySamples\":%d,\"RxP50Milliseconds\":%.4f,\"RxP99Milliseconds\":%.4f,"
+               "\"WindowTransfers\":%u,\"Waits\":%u,\"Wakes\":%u,\"Harvested\":%u,\"ContextSwitches\":%lld,"
                "\"ProcessCpuMilliseconds\":%.3f,\"DrainMilliseconds\":%.4f}\n",
-               version->major, version->minor, version->micro, raw_io ? "true" : "false", seconds, window,
+               version->major, version->minor, version->micro, raw_io ? "true" : "false", seconds, window, depth,
                confirmed, rx.count, confirmed - rx.count, rx.duplicates,
                credit->counters[ADMITTED] - before[ADMITTED], credit->counters[COMPLETED] - before[COMPLETED],
                credit->counters[TX_DROPPED] - before[TX_DROPPED], credit->counters[TX_FAILED] - before[TX_FAILED],
                credit->counters[RECEIVED] - before[RECEIVED], credit->counters[RX_DROPPED] - before[RX_DROPPED],
                (double)window_rx / seconds, (double)window_bytes / (seconds * 1048576.0),
-               (double)window_tx * TX_SIZE / (seconds * 1048576.0), samples, p50, p99, cpu_window, drain_ms);
+               (double)window_tx * TX_SIZE / (seconds * 1048576.0), samples, p50, p99, transfers, waits, wakes, harvested,
+               (long long)(switches && cs_start >= 0 && cs_end >= cs_start ? cs_end-cs_start : -1), cpu_window, drain_ms);
         ok = rx.count > 0 && rx.count == confirmed && rx.duplicates == 0 && rx.tail_size == 0 &&
             board_matches(before, credit->counters, (uint32_t)confirmed, (uint32_t)rx.count);
         if (!ok) fprintf(stderr, "CAN loopback accounting mismatch\n");
     }
-    for (int i = 0; i < SLOTS; i++) if (slots[i].transfer) libusb_free_transfer(slots[i].transfer);
+    for (int i = 0; i < count; i++) if (slots[i].transfer) libusb_free_transfer(slots[i].transfer);
     free(rx.seen);
     return ok && drained;
 }
 
-static bool run(libusb_context *ctx, libusb_device_handle *device, int seconds, int window, bool raw_io)
+static bool run(libusb_context *ctx, libusb_device_handle *device, int seconds, int window, bool raw_io, int depth)
 {
     uint8_t version[6], module[71], original[25], watchdog[5], loop[22];
     if (!command(device, 6, NULL, 0, version, -1) || memcmp(version, "AUS", 3) != 0 ||
@@ -544,7 +567,7 @@ static bool run(libusb_context *ctx, libusb_device_handle *device, int seconds, 
     if (!read_enabled(device, &enabled) || stopped()) goto restore;
     struct credit credit = { 0 };
     if (enable(device, false) && configure(device, loop) && sync_credit(device, &credit) && enable(device, true))
-        ok = measure(ctx, device, &credit, seconds, window, raw_io);
+        ok = measure(ctx, device, &credit, seconds, window, raw_io, depth);
 
     if (!enable(device, false)) ok = false;
     if (!wait_idle(device) && !command(device, 15, channel, 1, NULL, 0)) ok = false;
@@ -591,6 +614,16 @@ static bool read_int(const char *argument, int max, int *result)
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--check-accounting") == 0) return check_accounting() ? 0 : 1;
+    if (getenv("USBSHARP_SWITCH_PROBE")) {
+        HMODULE helper = LoadLibraryExA("switches.dll", NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!helper) return 2;
+        FARPROC address = GetProcAddress(helper, "switches");
+        memcpy(&switches, &address, sizeof switches);
+        if (!switches) return 2;
+    }
+    const char *depth_arg = getenv("USBSHARP_READ_DEPTH");
+    int depth = 1;
+    if (depth_arg && (!read_int(depth_arg, 4, &depth) || (depth != 1 && depth != 4))) return 2;
     int seconds, window;
     if ((argc != 4 && argc != 5) || (argc == 5 && strcmp(argv[4], "trace-status") != 0) ||
         !read_int(argv[1], 300, &seconds) || !read_int(argv[2], 96, &window) ||
@@ -610,7 +643,10 @@ int main(int argc, char **argv)
     if (device) {
         int iface = 0;
         for (; iface < 3; iface++) if (!usb_ok(libusb_claim_interface(device, iface), "libusb_claim_interface")) break;
-        if (iface == 3) ok = run(ctx, device, seconds, window, strcmp(argv[3], "raw-on") == 0);
+        if (iface == 3) {
+            bool raw_io = strcmp(argv[3], "raw-on") == 0;
+            ok = (!depth_arg || run(ctx, device, 2, window, raw_io, depth)) && run(ctx, device, seconds, window, raw_io, depth);
+        }
         while (iface > 0) libusb_release_interface(device, --iface);
         libusb_close(device);
     }
