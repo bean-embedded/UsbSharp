@@ -80,35 +80,38 @@ try
         finally { Console.CancelKeyPress -= cancel; }
         return 0;
     }
-    if (args.Length != 2 || args[0] is not ("enumerate" or "open" or "pipes"))
+    if (args.Length > 0 && args[0] == "enumerate")
     {
-        Console.Error.WriteLine("用法：enumerate <设备接口类 GUID> | open <设备接口路径> | pipes <设备接口路径> | usb2canfd-bulk [设备接口路径] | stream-in <设备接口路径> <接口索引> <IN 地址> <块字节数> <深度> <秒数> | watch <设备接口类 GUID> [秒] | usb2canfd-watch [秒 [设备接口路径]]");
-        return 2;
-    }
-
-    if (args[0] == "enumerate")
-    {
-        if (!Guid.TryParse(args[1], out Guid interfaceClassGuid))
+        IReadOnlyList<UsbDeviceInfo> devices;
+        if (args.Length == 2 && Guid.TryParse(args[1], out var guid))
+            devices = UsbDeviceEnumerator.Enumerate(guid);
+        else if (args.Length == 3 && args[1].Length is >= 1 and <= 4 && args[2].Length is >= 1 and <= 4 &&
+            ushort.TryParse(args[1], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var vid) &&
+            ushort.TryParse(args[2], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var pid))
+            devices = UsbDeviceEnumerator.Enumerate(vid, pid);
+        else
         {
-            Console.Error.WriteLine("设备接口类 GUID 格式无效。");
+            Console.Error.WriteLine("用法：enumerate <设备接口类 GUID> 或 enumerate <VID> <PID>（1～4 位十六进制，如 34B7 6877）");
             return 2;
         }
-
-        var devices = UsbDeviceEnumerator.Enumerate(interfaceClassGuid);
         foreach (var device in devices)
             Console.WriteLine(device.DevicePath);
         Console.WriteLine($"共 {devices.Count} 个设备接口。");
+        return 0;
     }
-    else
+    if (args.Length != 2 || args[0] is not ("open" or "pipes"))
     {
-        using var device = UsbDevice.Open(args[1]);
-        Console.WriteLine($"已打开 WinUSB 接口：{device.DevicePath}");
-        if (args[0] == "pipes")
-        {
-            foreach (UsbEndpoint endpoint in device.QueryEndpoints())
-                Console.WriteLine($"0x{endpoint.PipeId:X2} {(endpoint.IsIn ? "IN" : "OUT")} " +
-                    $"{endpoint.TransferType} MPS={endpoint.MaximumPacketSize} Interval={endpoint.Interval}");
-        }
+        Console.Error.WriteLine("用法：enumerate <设备接口类 GUID> | enumerate <VID> <PID> | open <设备接口路径> | pipes <设备接口路径> | usb2canfd-bulk [设备接口路径] | stream-in <设备接口路径> <接口索引> <IN 地址> <块字节数> <深度> <秒数> | watch <设备接口类 GUID> [秒] | usb2canfd-watch [秒 [设备接口路径]]");
+        return 2;
+    }
+
+    using var opened = UsbDevice.Open(args[1]);
+    Console.WriteLine($"已打开 WinUSB 接口：{opened.DevicePath}");
+    if (args[0] == "pipes")
+    {
+        foreach (UsbEndpoint endpoint in opened.QueryEndpoints())
+            Console.WriteLine($"0x{endpoint.PipeId:X2} {(endpoint.IsIn ? "IN" : "OUT")} " +
+                $"{endpoint.TransferType} MPS={endpoint.MaximumPacketSize} Interval={endpoint.Interval}");
     }
 
     return 0;
