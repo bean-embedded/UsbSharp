@@ -28,6 +28,7 @@ for (int round = 1; round <= 2; round++)
     var roundTripTicks = new long[exchanges];
     int bytes = 0;
     string? version = null;
+    long sumOutTicks = 0;
     long start = Stopwatch.GetTimestamp();
     double cpu = process.TotalProcessorTime.TotalMilliseconds;
     long allocated = GC.GetTotalAllocatedBytes(true);
@@ -59,6 +60,7 @@ for (int round = 1; round <= 2; round++)
                 Accept(block.Data.Span);
             }
             roundTripTicks[validated++] = Stopwatch.GetTimestamp() - begin;
+            sumOutTicks += readBegin - begin;
         }
         void Accept(ReadOnlySpan<byte> reply)
         {
@@ -84,7 +86,7 @@ for (int round = 1; round <= 2; round++)
             Array.Sort(roundTripTicks);
             Console.WriteLine(JsonSerializer.Serialize(new {mode,depth,round,validated,bytes,version,sha256,
                 windowTicks = end - start, frequency = Stopwatch.Frequency,
-                sumRoundTripTicks = roundTripTicks.Sum(), sumWaitTicks = waitTicks.Sum(),
+                sumRoundTripTicks = roundTripTicks.Sum(), sumWaitTicks = waitTicks.Sum(), sumOutTicks,
                 exchangesPerSecond = validated / Stopwatch.GetElapsedTime(start,end).TotalSeconds,
                 bytesPerExchange = (double)allocated / validated, cpuMsPer10000 = cpu * 10000 / validated,
                 roundTripP99Ms = roundTripTicks[(int)Math.Ceiling(validated*.99)-1] * 1000.0 / Stopwatch.Frequency,
