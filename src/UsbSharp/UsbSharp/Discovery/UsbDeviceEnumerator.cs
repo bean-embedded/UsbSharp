@@ -11,7 +11,7 @@ namespace UsbSharp.Discovery
     public static class UsbDeviceEnumerator
     {
         // Windows 的通用 WinUSB 设备接口类及 propkey.h 的 PKEY_DeviceInterface_WinUsb_Usb{Vendor,Product}Id。
-        private static readonly Guid WinUsbInterfaceClass = new("dee824ef-729b-4a0e-9c14-b7117d33a817");
+        internal static readonly Guid WinUsbInterfaceClass = new("dee824ef-729b-4a0e-9c14-b7117d33a817");
         private static readonly Guid WinUsbPropertySet = new("95e127b5-79cc-4e83-9c9e-8422187b3e0e");
         private static readonly DevPropKey VendorIdKey = new(WinUsbPropertySet, 2);
         private static readonly DevPropKey ProductIdKey = new(WinUsbPropertySet, 3);
@@ -114,6 +114,27 @@ namespace UsbSharp.Discovery
             {
                 destroySet(set);
             }
+        }
+
+        // 到达只查询通知携带的路径。极短暂的接口可能在读取属性前已经移除。
+        internal static bool MatchesWinUsbArrival(string path, ushort vendorId, ushort productId)
+        {
+            nint set = SetupApiNative.SetupDiCreateDeviceInfoList(0, 0);
+            if (set == -1) throw new UsbException("SetupDiCreateDeviceInfoList", Marshal.GetLastPInvokeError());
+            try
+            {
+                var data = new SpDeviceInterfaceData { Size = (uint)Marshal.SizeOf<SpDeviceInterfaceData>() };
+                if (!SetupApiNative.SetupDiOpenDeviceInterfaceW(set, path, 0, ref data))
+                    throw new UsbException("SetupDiOpenDeviceInterfaceW", Marshal.GetLastPInvokeError());
+                return data.InterfaceClassGuid == WinUsbInterfaceClass &&
+                    MatchesId(set, ref data, VendorIdKey, vendorId, SetupApiNative.GetInterfaceUInt16Property) &&
+                    MatchesId(set, ref data, ProductIdKey, productId, SetupApiNative.GetInterfaceUInt16Property);
+            }
+            catch (UsbException ex) when (ex.NativeErrorCode is 2 or 1167 or 1168 or 433 or unchecked((int)0xe0000225))
+            {
+                return false;
+            }
+            finally { SetupApiNative.SetupDiDestroyDeviceInfoList(set); }
         }
 
         private static bool MatchesId(nint set, ref SpDeviceInterfaceData data, in DevPropKey key,

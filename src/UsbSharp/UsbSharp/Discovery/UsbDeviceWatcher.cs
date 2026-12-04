@@ -28,9 +28,17 @@ public static class UsbDeviceWatcher
     public static IAsyncEnumerable<UsbDeviceChange> WatchAsync(Guid interfaceClass, CancellationToken cancellationToken = default)
         => WatchCore(interfaceClass, CfgMgrNotification.Register, UsbDeviceEnumerator.Enumerate, cancellationToken);
 
+    /// <summary>监听指定 VID/PID 的通用 WinUSB 接口。移除通知使用到达时保存的路径和代数。</summary>
+    public static IAsyncEnumerable<UsbDeviceChange> WatchAsync(ushort vendorId, ushort productId, CancellationToken cancellationToken = default)
+    {
+        IReadOnlyList<UsbDeviceInfo> Enumerate(Guid _) => UsbDeviceEnumerator.Enumerate(vendorId, productId);
+        return WatchCore(UsbDeviceEnumerator.WinUsbInterfaceClass, CfgMgrNotification.Register, Enumerate, cancellationToken,
+            path => UsbDeviceEnumerator.MatchesWinUsbArrival(path, vendorId, productId));
+    }
+
     internal static async IAsyncEnumerable<UsbDeviceChange> WatchCore(Guid interfaceClass,
         Func<Guid, UsbNotificationQueue, IDisposable> register, Func<Guid, IReadOnlyList<UsbDeviceInfo>> enumerate,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
+        [EnumeratorCancellation] CancellationToken cancellationToken, Func<string, bool>? matchesArrival = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var queue = new UsbNotificationQueue();
@@ -76,6 +84,7 @@ public static class UsbDeviceWatcher
                     }
                     break;
                 case NoticeKind.Arrival:
+                    if (active.ContainsKey(notice.Path!) || (matchesArrival is not null && !matchesArrival(notice.Path!))) break;
                     var info = new UsbDeviceInfo(notice.Path!, interfaceClass);
                     if (Add(info, UsbDeviceChangeKind.Arrived) is { } added) yield return added;
                     break;

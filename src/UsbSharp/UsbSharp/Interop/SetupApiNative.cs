@@ -7,6 +7,18 @@ namespace UsbSharp.Interop
 {
     internal static unsafe class SetupApiNative
     {
+        [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+        internal static extern nint SetupDiCreateDeviceInfoList(nint classGuid, nint parent);
+
+        [DllImport("setupapi.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool SetupDiOpenDeviceInterfaceW(nint set, string path, uint flags, ref SpDeviceInterfaceData data);
+
+        [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool SetupDiGetDevicePropertyW(nint set, ref SpDevInfoData node, in DevPropKey key,
+            out uint type, byte* buffer, uint capacity, out uint size, uint flags);
+
         [DllImport("setupapi.dll",EntryPoint ="SetupDiGetClassDevsW",ExactSpelling =true,CharSet =CharSet.Unicode,SetLastError =true)]
         internal static extern nint SetupDiGetClassDevs(in Guid classGuid,string? enumerator,nint parent,uint flags);
 
