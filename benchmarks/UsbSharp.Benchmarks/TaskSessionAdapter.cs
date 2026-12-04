@@ -21,8 +21,11 @@ internal sealed class TaskSessionAdapter : IDisposable
     private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _closing;
 
-    internal TaskSessionAdapter(int depth, Func<WaitHandle, MultiEndpointSession> open)
+    internal CompletionSignal? ScanSignal { get; }
+
+    internal TaskSessionAdapter(int depth, Func<WaitHandle, MultiEndpointSession> open, bool notifyAfterScan = false)
     {
+        if (notifyAfterScan) ScanSignal = new CompletionSignal();
         _buffers = new byte[2 + depth][];
         _leases = new Request?[_buffers.Length];
         _owner = new Thread(() => Run(open)) { IsBackground = true, Name = "WinUSB Task session" };
@@ -96,6 +99,7 @@ internal sealed class TaskSessionAdapter : IDisposable
             bool cancelled = false;
             while (true)
             {
+                bool published = false;
                 bool closing;
                 while (true)
                 {
@@ -105,14 +109,14 @@ internal sealed class TaskSessionAdapter : IDisposable
                         closing = _closing;
                         if (!_queue.TryDequeue(out request)) break;
                     }
-                    if (closing) { request.SetCanceled(request.Token); continue; }
+                    if (closing) { request.SetCanceled(request.Token); published = true; continue; }
                     try
                     {
                         slots[request.Index].Submit(request.Length, request.Token);
                         pending[request.Index] = request;
                     }
-                    catch (OperationCanceledException e) { request.SetCanceled(e.CancellationToken); }
-                    catch (Exception e) { request.SetException(e); }
+                    catch (OperationCanceledException e) { request.SetCanceled(e.CancellationToken); published = true; }
+                    catch (Exception e) { request.SetException(e); published = true; }
                 }
                 if (closing && !cancelled) { session.CancelPending(); cancelled = true; }
                 bool inFlight = false;
@@ -121,10 +125,12 @@ internal sealed class TaskSessionAdapter : IDisposable
                     if (pending[i] is not { } request) continue;
                     if (!slots[i].IsCompleted) { inFlight = true; continue; }
                     pending[i] = null;
+                    published = true;
                     try { request.SetResult(slots[i].Result()); }
                     catch (OperationCanceledException e) { request.SetCanceled(e.CancellationToken); }
                     catch (Exception e) { request.SetException(e); }
                 }
+                if (published) ScanSignal?.Notify();
                 if (closing && !inFlight) break;
                 session.Wait(Timeout.Infinite);
             }
@@ -140,7 +146,7 @@ internal sealed class TaskSessionAdapter : IDisposable
                     foreach (var request in _leases) request?.TrySetException(failure);
             }
             if (failure is null) _ended.SetResult();
-            else { _ready.TrySetException(failure); _ended.SetException(failure); }
+            else { ScanSignal?.Notify(); _ready.TrySetException(failure); _ended.SetException(failure); }
         }
     }
 
