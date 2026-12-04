@@ -580,6 +580,16 @@ namespace UsbSharp
             return WinUsbNative.WinUsb_GetOverlappedResult(_interfaceHandle, overlapped, out count, wait: false);
         }
 
+        internal void EnableDeviceCompletionWaitExperiment()
+        {
+            lock (_lifecycleSync)
+            {
+                ObjectDisposedException.ThrowIf(IsDisposed, this);
+                if (_asyncEvents is not null) throw new InvalidOperationException("请在第一次异步管道传输前选择等待方式。");
+                _asyncEvents = new PipeEventPool(new DeviceCompletionWait());
+            }
+        }
+
         internal unsafe Task<int> TransferAsyncCore(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer,
             bool isRead, GetCurrentSetting getCurrentSetting, PipeTransferNative transfer,
             QueryOverlappedNative? query = null, OverlappedRequest.RegisterWait? registerWait = null,

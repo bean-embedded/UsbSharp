@@ -34,11 +34,14 @@ internal static unsafe class DeviceLifetimeTests
         ("Cancel: 最终传输失败优先于取消入口失败", () => CancelOutcome(5, 31)),
         ("Cancel: 定向取消与设备关闭并发时保留句柄直到收尾", CloseDuringTargetedCancel),
         ("Cancel: 取消已完成请求不再访问原生指针", LateCancellation),
-        ("System: 真实立即读取的事件复用后，过期通知不能结束新读取", SystemPoolReuse),
+        ("System: 真实立即读取的事件复用后，过期通知不能结束新读取", () => SystemPoolReuse(false)),
+        ("System: 集中等待复用事件后，迟到信号仍需查询原生终态", () => SystemPoolReuse(true)),
         ("System: 池化读取定向取消后，关闭会话排空其余真实 I/O", SystemPoolCancelAndClose),
         ("System: 同一命名管道的两次真实读取仅取消指定请求", SystemTargetedCancel),
-        ("System: 四笔同端点读取定向取消一笔，其余三笔按提交顺序收到短读", SystemFourReadCancel),
-        ("System: 关闭会话等待四笔真实读取到达终态并解除固定", SystemFourReadClose),
+        ("System: 四笔同端点读取定向取消一笔，其余三笔按提交顺序收到短读", () => SystemFourReadCancel(false)),
+        ("System: 集中等待时第三笔单独取消，队首挂起，其余读取按序排空", () => SystemFourReadCancel(true)),
+        ("System: 关闭会话等待四笔真实读取到达终态并解除固定", () => SystemFourReadClose(false)),
+        ("System: 集中等待的关闭操作等待查询和解除固定", () => SystemFourReadClose(true)),
         ("AsyncPipes: 公开读写拒绝无效端点和已关闭会话", PublicValidation),
         ("AsyncPipes: 挂起读取写入指定切片并返回短读长度", ReadSlice),
         ("AsyncPipes: 写入只读切片并报告短写，不补发", WriteSlice),
@@ -972,8 +975,9 @@ internal static unsafe class DeviceLifetimeTests
         Check.Equal((byte)0xA5, first.Memory.GetSpan()[0]);
     });
 
-    private static void SystemPoolReuse() => WithSystemPipe((fake, server) =>
+    private static void SystemPoolReuse(bool centralized) => WithSystemPipe((fake, server) =>
     {
+        if (centralized) fake.Device.EnableDeviceCompletionWaitExperiment();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         server.WriteAsync(new byte[] { 0x41 }, deadline.Token).AsTask().GetAwaiter().GetResult();
         var first = fake.CreateRequest();
@@ -1023,14 +1027,25 @@ internal static unsafe class DeviceLifetimeTests
         Check.True(fake.File.IsClosed);
     });
 
-    private static void SystemFourReadCancel() => WithSystemPipe((fake, server) =>
+    private static void SystemFourReadCancel(bool centralized) => WithSystemPipe((fake, server) =>
     {
         using var stop = new CancellationTokenSource();
-        Request[] reads = StartFourReads(fake, stop.Token);
+        if (centralized) fake.Device.EnableDeviceCompletionWaitExperiment();
+        int target = centralized ? 2 : 1;
+        Request[] reads = StartFourReads(fake, stop.Token, target);
+        var completionThreads = new Thread?[reads.Length];
+        if (centralized)
+        {
+            for (int i = 0; i < reads.Length; i++)
+            {
+                int slot = i;
+                reads[i].BeforeQueryReturn = () => completionThreads[slot] = Thread.CurrentThread;
+            }
+        }
         stop.Cancel();
-        AssertCanceled(reads[1].Task!, stop.Token);
-        Check.Equal(1, reads[1].Memory.UnpinCalls);
-        foreach (int i in new[] { 0, 2, 3 })
+        AssertCanceled(reads[target].Task!, stop.Token);
+        Check.Equal(1, reads[target].Memory.UnpinCalls);
+        foreach (int i in Enumerable.Range(0, reads.Length).Where(i => i != target))
         {
             Check.True(!reads[i].Task!.IsCompleted && reads[i].Memory.IsPinned);
             server.WriteByte((byte)(0x41 + i));
@@ -1038,10 +1053,16 @@ internal static unsafe class DeviceLifetimeTests
             Check.Equal((byte)(0x41 + i), reads[i].Memory.GetSpan()[0]);
             Check.Equal(1, reads[i].Memory.UnpinCalls);
         }
+        if (centralized)
+        {
+            Check.Equal("UsbSharp native completions", completionThreads[0]?.Name);
+            Check.True(completionThreads.All(thread => thread == completionThreads[0]));
+        }
     });
 
-    private static void SystemFourReadClose() => WithSystemPipe((fake, _) =>
+    private static void SystemFourReadClose(bool centralized) => WithSystemPipe((fake, _) =>
     {
+        if (centralized) fake.Device.EnableDeviceCompletionWaitExperiment();
         Request[] reads = StartFourReads(fake);
         using var queryEntered = new ManualResetEventSlim();
         using var allowQuery = new ManualResetEventSlim();
@@ -1068,13 +1089,13 @@ internal static unsafe class DeviceLifetimeTests
         Check.True(fake.File.IsClosed && fake.FreeCalls == 1);
     });
 
-    private static Request[] StartFourReads(FakeDevice fake, CancellationToken secondToken = default)
+    private static Request[] StartFourReads(FakeDevice fake, CancellationToken targetToken = default, int target = 1)
     {
         var reads = new Request[4];
         for (int i = 0; i < reads.Length; i++)
         {
             reads[i] = fake.CreateRequest();
-            reads[i].Start(token: i == 1 ? secondToken : default, pooled: true);
+            reads[i].Start(token: i == target ? targetToken : default, pooled: true);
             Check.True(!reads[i].Task!.IsCompleted && reads[i].Memory.IsPinned);
         }
         Check.Equal(4, reads.Select(read => read.SignalHandle).Distinct().Count());

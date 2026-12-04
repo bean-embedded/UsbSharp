@@ -64,6 +64,36 @@ internal static class BoardLifetimeTests
         }
     }
 
+    internal static async Task CheckDeviceCompletionWaitAsync()
+    {
+        var path = Usb2CanFdBoard.FindSingle().DevicePath;
+        await using var device = UsbDevice.Open(path);
+        device.EnableDeviceCompletionWaitExperiment();
+        var (input, output) = BulkInBenchmarkTests.GetBoardPipes(device);
+        string firmware = await ReadVersionAsync(device, input, output);
+        using var cancelThird = new CancellationTokenSource();
+        var buffers = Enumerable.Range(0, Depth).Select(_ => new TrackedBuffer()).ToArray();
+        var reads = buffers.Select((buffer, i) => device.ReadAsync(input, buffer.Memory,
+            i == 2 ? cancelThird.Token : default)).ToArray();
+        Check.True(reads.All(read => !read.IsCompleted) && buffers.All(buffer => buffer.IsPinned));
+        cancelThird.Cancel();
+        try { await reads[2].WaitAsync(Deadline); throw new InvalidOperationException("第三笔读取没有取消。"); }
+        catch (OperationCanceledException e) when (e.CancellationToken == cancelThird.Token) { }
+        Check.True(!buffers[2].IsPinned);
+        int[] remaining = [0, 1, 3];
+        Check.True(remaining.All(i => !reads[i].IsCompleted && buffers[i].IsPinned));
+        byte[] command = Usb2CanFdProtocol.BuildQuery(Usb2CanFdProtocol.GetVersion);
+        foreach (int i in remaining)
+        {
+            Check.Equal(command.Length, await device.WriteAsync(output, command).WaitAsync(Deadline));
+            int count = await reads[i].WaitAsync(Deadline);
+            Check.Equal(firmware, Usb2CanFdProtocol.DescribeVersion(Usb2CanFdProtocol.ParseReply(
+                Usb2CanFdProtocol.GetVersion, buffers[i].GetSpan()[..count])));
+            Check.True(!buffers[i].IsPinned);
+        }
+        Console.WriteLine($"PASS 四笔 IN 挂起时第三笔独立取消，队首仍挂起，其余三笔按序读回应答。{firmware}");
+    }
+
     internal static async Task<string> ReadBoardVersionAsync(string path)
     {
         var device = UsbDevice.Open(path);
