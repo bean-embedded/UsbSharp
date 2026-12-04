@@ -1,0 +1,25 @@
+diff --git a/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs b/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs
+index dd768ac..775a4ea 100644
+--- a/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs
++++ b/benchmarks/UsbSharp.Benchmarks/CanLoopbackStream.cs
+@@ -8,2 +8,5 @@ internal static class CanLoopbackStream
+ {
++#if USBSHARP_CPU_PROFILE
++    private static int s_profileRound;
++#endif
+     internal const int TxSize = 72, RxSize = 80;
+@@ -188,3 +191,3 @@ internal static class CanLoopbackStream
+ #if USBSHARP_CPU_PROFILE
+-            JetBrains.Profiler.Api.MeasureProfiler.StartCollectingData();
++            if (Interlocked.Increment(ref s_profileRound) == 2) JetBrains.Profiler.Api.MeasureProfiler.StartCollectingData();
+ #endif
+@@ -216,3 +219,3 @@ internal static class CanLoopbackStream
+ #if USBSHARP_CPU_PROFILE
+-                    JetBrains.Profiler.Api.MeasureProfiler.StopCollectingData();
++                    if (s_profileRound == 2) JetBrains.Profiler.Api.MeasureProfiler.StopCollectingData();
+ #endif
+@@ -315,3 +318,3 @@ internal static class CanLoopbackStream
+ #if USBSHARP_CPU_PROFILE
+-        JetBrains.Profiler.Api.MeasureProfiler.SaveData();
++        if (s_profileRound == 2) JetBrains.Profiler.Api.MeasureProfiler.SaveData();
+ #endif
