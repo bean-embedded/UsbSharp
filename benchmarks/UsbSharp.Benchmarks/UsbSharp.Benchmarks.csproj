@@ -13,6 +13,7 @@
     <PackageReference Include="JetBrains.Profiler.Api" Version="1.4.14" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../experiments/multi-endpoint/SessionAdapter.cs" Link="SessionAdapter.cs" />
     <Compile Include="../../samples/UsbSharp.Console/Usb2CanFdBoard.cs" Link="Usb2CanFdBoard.cs" />
     <Compile Include="../../samples/UsbSharp.Console/Usb2CanFdProtocol.cs" Link="Usb2CanFdProtocol.cs" />
     <InternalsVisibleTo Include="UsbSharp.Tests" />

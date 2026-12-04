@@ -120,7 +120,7 @@ internal static class CanLoopbackStream
     internal static async Task<CanRun> MeasureAsync(CanLoopback.BulkTransfer bulk, string backend, bool rawIo,
         CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null, StopTimeline? timeline = null, int readDepth = 1, ReusableReadSession? session = null, bool notifyOnce = false)
     {
-        if (readDepth is not (1 or 4) || (workers is not null && readDepth != 1))
+        if (readDepth is not (1 or 4) || (workers is { Session: null } && readDepth != 1))
             throw new ArgumentOutOfRangeException(nameof(readDepth));
         if (notifyOnce && (workers is not null || session is not null || readDepth != 4))
             throw new ArgumentException("完成通知实验使用深度 4 的普通异步读写。");
@@ -129,12 +129,12 @@ internal static class CanLoopbackStream
         var inBuffers = new byte[readDepth][];
         var reads = new CanPending[readDepth];
         var submitted = new long[readDepth];
-        if (session is null) for (int i = 0; i < readDepth; i++) inBuffers[i] = new byte[blockBytes];
+        if (session is null) for (int i = 0; i < readDepth; i++) inBuffers[i] = workers?.Session?.Buffer(2, i) ?? new byte[blockBytes];
         var operations = session is null ? null : new ReusableReadSession.Operation?[readDepth];
         // 一个协调循环独占此数组。非队首成功后留在原槽，失败则立即唤醒循环。
-        var waitSet = readDepth > 1 && !notifyOnce ? new Task[readDepth + 3] : null;
+        var waitSet = readDepth > 1 && !notifyOnce && workers is null ? new Task[readDepth + 3] : null;
         int head = 0;
-        byte[] outBuffer = new byte[7 * TxSize], statusBuffer = new byte[512];
+        byte[] outBuffer = workers?.Session?.Buffer(1, 0) ?? new byte[7 * TxSize], statusBuffer = workers?.Session?.Buffer(0, 0) ?? new byte[512];
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         using var cancelSession = session is null ? default : stop.Token.UnsafeRegister(static value => ((ReusableReadSession)value!).CancelPending(), session);
         // 协调循环按提交顺序消费数据 IN，短读可能只包含一条 CAN 记录的片段。
@@ -219,7 +219,7 @@ internal static class CanLoopbackStream
             signal?.Watch(alarm);
             while (true)
             {
-                if (readDepth > 1) CheckReadFailures();
+                if (readDepth > 1 && workers is null) CheckReadFailures();
                 token.ThrowIfCancellationRequested();
                 if (!stopping && clock.Elapsed.TotalSeconds >= seconds)
                 {
@@ -343,9 +343,9 @@ internal static class CanLoopbackStream
 #endif
         return result;
 
-        CanPending Submit(byte address, Memory<byte> buffer)
+        CanPending Submit(byte address, Memory<byte> buffer, int slot = 0)
         {
-            if (workers is not null) return workers.Submit(address, buffer, stop.Token);
+            if (workers is not null) return workers.Submit(address, buffer, stop.Token, slot);
             var task = bulk(address, buffer, stop.Token);
             signal?.Watch(task);
             return new CanPending(task);
@@ -354,14 +354,14 @@ internal static class CanLoopbackStream
         void SubmitRead(int slot)
         {
             submitted[slot] = Stopwatch.GetTimestamp();
-            if (session is null) reads[slot] = Submit(0x81, inBuffers[slot]);
+            if (session is null) reads[slot] = Submit(0x81, inBuffers[slot], slot);
             else
             {
                 var operation = session.Submit(slot);
                 operations![slot] = operation;
                 reads[slot] = new CanPending(operation.Completion.AsTask());
             }
-            if (readDepth > 1) ThrowIfFailed(reads[slot].Task!);
+            if (readDepth > 1 && workers is null) ThrowIfFailed(reads[slot].Task!);
         }
 
         static void ThrowIfFailed(Task<int> read)

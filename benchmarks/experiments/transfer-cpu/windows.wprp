@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="UsbSharp">
+  <Profiles>
+    <SystemCollector Id="Kernel" Name="UsbSharp CPU"><BufferSize Value="256"/><Buffers Value="512"/></SystemCollector>
+    <EventCollector Id="Windows" Name="UsbSharp diagnostic events">
+      <BufferSize Value="256"/><Buffers Value="512"/>
+    </EventCollector>
+    <SystemProvider Id="Samples">
+      <Keywords><Keyword Value="ProcessThread"/><Keyword Value="Loader"/><Keyword Value="SampledProfile"/></Keywords>
+      <Stacks><Stack Value="SampledProfile"/></Stacks>
+    </SystemProvider>
+    <EventProvider Id="Benchmark" Name="dd2d0049-3f28-52d4-e8fe-a34af1177d99" Level="5" ProcessExeFilter="dotnet.exe"/>
+    <!-- Loader, JIT, NGen and JIT-to-native maps. Enable at startup for both benchmark processes. -->
+    <EventProvider Id="Clr" Name="e13c0d23-ccbc-4e12-931b-d9cc2eee27e4" Level="5" ProcessExeFilter="dotnet.exe">
+      <Keywords><Keyword Value="0x20038"/></Keywords>
+    </EventProvider>
+    <EventProvider Id="Rundown" Name="a669021c-c450-4609-a035-5af59af4df18" Level="5" ProcessExeFilter="dotnet.exe">
+      <Keywords><Keyword Value="0x20178"/></Keywords>
+    </EventProvider>
+    <Profile Id="UsbWindows.Verbose.File" Name="UsbWindows" Description="UsbSharp window markers and managed methods" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors><SystemCollectorId Value="Kernel"><SystemProviderId Value="Samples"/></SystemCollectorId><EventCollectorId Value="Windows"><EventProviders>
+        <EventProviderId Value="Benchmark"/><EventProviderId Value="Clr"/><EventProviderId Value="Rundown"/>
+      </EventProviders></EventCollectorId></Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

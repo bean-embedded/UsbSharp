@@ -23,6 +23,15 @@ if (args is ["--identity"])
     return 0;
 }
 
+// CPU 差分的两个进程使用相同程序集，记录实际加载的库和窗口提供程序。
+bool cpuDiff = args is ["--cpu-diff", "pool" or "session"];
+bool multiEndpoint = cpuDiff && args[1] == "session";
+if (cpuDiff)
+{
+    using var library = File.OpenRead(typeof(UsbSharp.UsbDevice).Assembly.Location);
+    Console.WriteLine($"CpuDiff={args[1]} Pid={Environment.ProcessId} UsbSharp={Convert.ToHexString(SHA256.HashData(library))} Provider={BenchmarkEvents.Log.Guid}");
+    args = ["usbsharp", "8", "--read-depth", "4"];
+}
 bool waitExperiment = args is [.., "--caller-wait", _];
 bool notifyOnce = waitExperiment && args[^1] == "notify";
 if (waitExperiment)
@@ -62,10 +71,10 @@ try
 {
     if (managed)
     {
-        foreach (int duration in waitExperiment ? new[] { 2, seconds } : Enumerable.Repeat(seconds, rounds))
+        foreach (int duration in waitExperiment || cpuDiff ? new[] { 2, seconds } : Enumerable.Repeat(seconds, rounds))
         {
             stop.Token.ThrowIfCancellationRequested();
-            await CanLoopback.RunAsync(duration, 14, false, null, stop.Token, useWorkers: args[0] == "usbsharp-workers", readDepth: readDepth, notifyOnce: notifyOnce);
+            await CanLoopback.RunAsync(duration, 14, false, null, stop.Token, useWorkers: args[0] == "usbsharp-workers", readDepth: readDepth, notifyOnce: notifyOnce, multiEndpoint: multiEndpoint);
         }
     }
     else
