@@ -21,3 +21,6 @@ jobs:
       - name: 构建并执行 x64 与 x86 回归测试
         shell: pwsh
         run: ./scripts/verify.ps1 -IncludeX86
+      - name: 从本地 NuGet 包构建仓库外示例并枚举设备
+        shell: pwsh
+        run: ./scripts/verify-package.ps1

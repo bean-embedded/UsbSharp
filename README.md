@@ -10,6 +10,8 @@
 
 参考：[global.json 的 SDK 版本和搜索路径规则](https://learn.microsoft.com/en-us/dotnet/core/tools/global-json)。
 
+使用本地 NuGet 包时，请参阅[阶段 10 公开 API 设计及持续读取草案](docs/公开API.md)。
+
 ## 当前用法
 
 ```csharp
@@ -22,7 +24,7 @@ IReadOnlyList<UsbDeviceInfo> devices = UsbDeviceEnumerator.Enumerate(interfaceCl
 
 foreach (UsbDeviceInfo info in devices)
 {
-    using UsbDevice device = UsbDevice.Open(info.DevicePath);
+    using UsbDevice device = info.Open();
     Console.WriteLine(device.DevicePath);
 }
 ```
