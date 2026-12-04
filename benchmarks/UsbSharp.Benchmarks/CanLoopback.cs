@@ -29,7 +29,7 @@ internal sealed class CanLoopback
             e.PipeId == address && e.TransferType == UsbTransferType.Bulk)
         ?? throw new IOException($"接口 {number} 的 Bulk 端点 0x{address:X2} 未找到。");
 
-    internal static async Task<CanRun> RunAsync(int seconds, int window, bool? rawIoOverride, string? nativeDll, CancellationToken token, bool useWorkers = false, int readDepth = 1, bool notifyOnce = false)
+    internal static async Task<CanRun> RunAsync(int seconds, int window, bool? rawIoOverride, string? nativeDll, CancellationToken token, bool useWorkers = false, int readDepth = 1, bool notifyOnce = false, bool multiEndpoint = false)
     {
         if (readDepth is not (1 or 4) || (readDepth != 1 && (useWorkers || nativeDll is not null)))
             throw new ArgumentOutOfRangeException(nameof(readDepth));
@@ -45,7 +45,7 @@ internal sealed class CanLoopback
 
         var timeline = new StopTimeline();
         var device = UsbDevice.Open(deviceInfo.DevicePath);
-        var run = await CanCleanup.RunAsync(() => RunUsbSharpAsync(device, seconds, window, rawIoOverride, token, useWorkers, timeline, readDepth, notifyOnce),
+        var run = await CanCleanup.RunAsync(() => RunUsbSharpAsync(device, seconds, window, rawIoOverride, token, useWorkers, timeline, readDepth, notifyOnce, multiEndpoint),
             errors => errors.TryAsync("关闭 WinUSB", async () =>
             {
                 timeline.CloseStarted = Stopwatch.GetTimestamp();
@@ -58,7 +58,7 @@ internal sealed class CanLoopback
     }
 
     private static async Task<CanRun> RunUsbSharpAsync(UsbDevice device, int seconds, int window, bool? rawIoOverride,
-        CancellationToken token, bool useWorkers, StopTimeline timeline, int readDepth, bool notifyOnce)
+        CancellationToken token, bool useWorkers, StopTimeline timeline, int readDepth, bool notifyOnce, bool multiEndpoint)
     {
         if (Environment.GetEnvironmentVariable("USBSHARP_NATIVE_COMPLETION") == "device-thread")
         {
@@ -81,8 +81,8 @@ internal sealed class CanLoopback
         bool previous = device.GetPipePolicy(rx, UsbBooleanPipePolicy.RawIo);
         bool rawIo = rawIoOverride ?? previous;
         if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, rawIo);
-        var loopback = new CanLoopback(Transfer, useWorkers ? "UsbSharp synchronous workers" : "UsbSharp", rawIo,
-            useWorkers ? () => CanPipeWorkers.Open(device, pipes) : null);
+        var loopback = new CanLoopback(Transfer, multiEndpoint ? "UsbSharp multi-endpoint session" : useWorkers ? "UsbSharp synchronous workers" : "UsbSharp", rawIo,
+            multiEndpoint ? () => CanPipeWorkers.OpenSession(device, pipes, readDepth) : useWorkers ? () => CanPipeWorkers.Open(device, pipes) : null);
         string? mode = Environment.GetEnvironmentVariable("USBSHARP_READ_SESSION");
         await using var session = mode switch
         {

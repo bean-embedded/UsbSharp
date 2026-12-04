@@ -11,6 +11,15 @@ internal sealed class CanPipeWorkers : IDisposable
     private readonly List<Action> _restore = new(3);
     private readonly List<Func<Task>> _abort = new(3);
 
+    internal SessionAdapter? Session { get; private set; }
+
+    internal static CanPipeWorkers OpenSession(UsbDevice device, Dictionary<byte, UsbEndpoint> endpoints, int depth)
+    {
+        var workers = new CanPipeWorkers();
+        try { workers.Session = new SessionAdapter(device, endpoints, workers._completion, depth); return workers; }
+        catch { workers.Dispose(); throw; }
+    }
+
     internal static CanPipeWorkers Open(UsbDevice device, Dictionary<byte, UsbEndpoint> endpoints)
     {
         var workers = new CanPipeWorkers();
@@ -38,8 +47,9 @@ internal sealed class CanPipeWorkers : IDisposable
         }
     }
 
-    internal CanPending Submit(byte address, Memory<byte> buffer, CancellationToken stop)
+    internal CanPending Submit(byte address, Memory<byte> buffer, CancellationToken stop, int slot = 0)
     {
+        if (Session is not null) return Session.Submit(address, slot, buffer, stop);
         var pipe = _pipes[address];
         pipe.Submit(buffer, stop);
         return new CanPending(pipe);
@@ -49,15 +59,18 @@ internal sealed class CanPipeWorkers : IDisposable
     internal void WaitForCompletion(long deadline)
     {
         double remaining = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), deadline).TotalMilliseconds;
-        if (remaining > 0) _completion.WaitOne((int)Math.Ceiling(remaining));
+        if (remaining <= 0) return;
+        int timeout = (int)Math.Ceiling(remaining);
+        if (Session is not null) Session.Wait(timeout);
+        else _completion.WaitOne(timeout);
     }
 
-    internal Task AbortPendingAsync() => Task.WhenAll(_abort.Select(abort => abort()));
+    internal Task AbortPendingAsync() => Session?.Cancel() ?? Task.WhenAll(_abort.Select(abort => abort()));
 
     public void Dispose()
     {
         foreach (var pipe in _pipes.Values) pipe.Dispose();
-        _completion.Dispose();
+        try { Session?.Dispose(); } finally { _completion.Dispose(); }
         List<Exception>? failures = null;
         foreach (var restore in _restore)
         {
@@ -67,7 +80,7 @@ internal sealed class CanPipeWorkers : IDisposable
         if (failures is not null) throw new AggregateException("恢复管道超时失败。", failures);
     }
 
-    internal sealed class Pipe : IDisposable
+    internal sealed class Pipe : IDisposable, ICanPending
     {
         private readonly AutoResetEvent _submit = new(false);
         private readonly ManualResetEventSlim _done = new(true, 0);
@@ -77,7 +90,7 @@ internal sealed class CanPipeWorkers : IDisposable
         private int _count;
         private ExceptionDispatchInfo? _error;
         private volatile bool _closing;
-        internal bool IsCompleted => _done.IsSet;
+        public bool IsCompleted => _done.IsSet;
 
         internal Pipe(byte address, Func<Memory<byte>, CancellationToken, int> transfer, Action wake)
         {
@@ -118,7 +131,7 @@ internal sealed class CanPipeWorkers : IDisposable
             _submit.Set();
         }
 
-        internal int Result(CancellationToken token = default)
+        public int Result(CancellationToken token = default)
         {
             _done.Wait(token);
             _error?.Throw();
@@ -136,13 +149,19 @@ internal sealed class CanPipeWorkers : IDisposable
     }
 }
 
+internal interface ICanPending
+{
+    bool IsCompleted { get; }
+    int Result(CancellationToken token = default);
+}
+
 // 普通模式保存独立 Task，工作线程模式借用端点槽，调用方在再次投递前消费结果。
 internal readonly struct CanPending
 {
     internal Task<int>? Task { get; }
-    private readonly CanPipeWorkers.Pipe? _pipe;
+    private readonly ICanPending? _pipe;
     internal CanPending(Task<int> task) => Task = task;
-    internal CanPending(CanPipeWorkers.Pipe pipe) => _pipe = pipe;
+    internal CanPending(ICanPending pipe) => _pipe = pipe;
     internal bool Active => Task is not null || _pipe is not null;
     internal bool IsCompleted => Task?.IsCompleted ?? _pipe!.IsCompleted;
     internal int GetResult() => Task is null ? _pipe!.Result() : Task.GetAwaiter().GetResult();
