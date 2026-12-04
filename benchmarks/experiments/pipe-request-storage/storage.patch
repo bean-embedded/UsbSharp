@@ -1,0 +1,188 @@
+diff --git a/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.cs b/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.cs
+index c4d6b9b..3742fe5 100644
+--- a/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.cs
++++ b/src/UsbSharp/UsbSharp/Transfers/OverlappedRequest.cs
+@@ -51,10 +51,12 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
+             _slot = pool?.Rent();
+             _event = _slot is null ? createdEvent = new ManualResetEvent(false) : _slot.Event;
+             // 尾部 1 字节仅为空传输提供有效地址，不计入 BufferLength。
+-            allocated = (NativeOverlapped*)NativeMemory.AllocZeroed((nuint)sizeof(NativeOverlapped) + 1);
++            if (_slot is null) allocated = (NativeOverlapped*)NativeMemory.Alloc((nuint)sizeof(NativeOverlapped) + 1);
++            var storage = _slot is null ? allocated : _slot.Storage;
++            NativeMemory.Clear(storage, (nuint)sizeof(NativeOverlapped) + 1);
+             // 此组件走事件通知；最低位置 1，禁止该次 I/O 再向已绑定的 IOCP 投递指针。
+-            allocated->EventHandle = _event.SafeWaitHandle.DangerousGetHandle() | 1;
+-            _overlapped = allocated;
++            storage->EventHandle = _event.SafeWaitHandle.DangerousGetHandle() | 1;
++            _overlapped = storage;
+             _pin = pin;
+         }
+         catch
+@@ -191,7 +193,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
+ 
+     private void ReleaseResources()
+     {
+-        NativeMemory.Free(_overlapped);
++        if (_slot is null) NativeMemory.Free(_overlapped);
+         _overlapped = null;
+         MemoryHandle pin = _pin;
+         _pin = default;
+diff --git a/src/UsbSharp/UsbSharp/Transfers/PipeEventPool.cs b/src/UsbSharp/UsbSharp/Transfers/PipeEventPool.cs
+index 54af23f..1ec1358 100644
+--- a/src/UsbSharp/UsbSharp/Transfers/PipeEventPool.cs
++++ b/src/UsbSharp/UsbSharp/Transfers/PipeEventPool.cs
+@@ -1,3 +1,5 @@
++using System.Runtime.InteropServices;
++
+ namespace UsbSharp.Transfers;
+ 
+ /// <summary>会话内复用事件及其线程池等待，每个在途请求独占一个槽。</summary>
+@@ -33,13 +35,15 @@ internal sealed class PipeEventPool : IDisposable
+         }
+     }
+ 
+-    internal sealed class Slot : IDisposable
++    internal sealed unsafe class Slot : IDisposable
+     {
+         // 等待注册只持有当前目标。槽空闲时，回调不会把整个设备会话保活。
+         private sealed class Target { internal OverlappedRequest? Request; }
+         private readonly Target _target = new();
+         private readonly PipeEventPool _pool;
+         private readonly RegisteredWaitHandle _wait;
++        private nint _storage;
++        internal NativeOverlapped* Storage => (NativeOverlapped*)_storage;
+         internal AutoResetEvent Event { get; } = new(false);
+ 
+         internal Slot(PipeEventPool pool)
+@@ -47,11 +51,13 @@ internal sealed class PipeEventPool : IDisposable
+             _pool = pool;
+             try
+             {
++                // 尾部一字节供长度为零的传输借用。
++                _storage = (nint)NativeMemory.Alloc((nuint)sizeof(NativeOverlapped) + 1);
+                 // 每个信号只有这一处等待者。结果查询始终 bWait=false，不会再次消费事件。
+                 _wait = ThreadPool.UnsafeRegisterWaitForSingleObject(Event, static (state, _) =>
+                     Volatile.Read(ref ((Target)state!).Request)?.OnSignal(), _target, Timeout.Infinite, false);
+             }
+-            catch { Event.Dispose(); throw; }
++            catch { Dispose(); throw; }
+         }
+ 
+         internal void Attach(OverlappedRequest request) => Volatile.Write(ref _target.Request, request);
+@@ -63,16 +69,18 @@ internal sealed class PipeEventPool : IDisposable
+         }
+ 
+         // 调用方丢弃未关闭的空闲会话时，也要解除长驻等待。
+-        ~Slot()
++        ~Slot() => Release();
++
++        private void Release()
+         {
+             _wait?.Unregister(null);
+             Event?.Dispose();
++            NativeMemory.Free((void*)Interlocked.Exchange(ref _storage, 0));
+         }
+ 
+         public void Dispose()
+         {
+-            _wait.Unregister(null);
+-            Event.Dispose();
++            Release();
+             GC.SuppressFinalize(this);
+         }
+     }
+diff --git a/tests/UsbSharp.Tests/EventCompletionTests.cs b/tests/UsbSharp.Tests/EventCompletionTests.cs
+index 113af72..a9c7c2a 100644
+--- a/tests/UsbSharp.Tests/EventCompletionTests.cs
++++ b/tests/UsbSharp.Tests/EventCompletionTests.cs
+@@ -33,6 +33,8 @@ internal static unsafe class EventCompletionTests
+         ("EventWait: 不依赖调用方同步上下文", SynchronizationContext),
+         ("EventWait: 异常完成长度仍清理等待", InvalidCount),
+         ("EventPool: 复用事件收到过期通知时等待新请求的原生终态", ReusedEvent),
++        ("EventPool: 每次借用的原生请求已清零且空写地址有效", ReusedStorage),
++        ("System: 四笔真实管道读取分别取消、排空并再次提交", FourSystemReads),
+         ("EventPool: 缓存有界，关闭期间仍由在途请求独占事件", ClosePool),
+         ("EventPool: 丢弃会话时常驻等待可被回收", ForgottenPool),
+         ("System: 命名管道真实挂起读取由事件完成", SystemPipeRead),
+@@ -362,6 +364,81 @@ internal static unsafe class EventCompletionTests
+         Check.Equal(2, memory.UnpinCalls);
+     }
+ 
++    private static void ReusedStorage()
++    {
++        using var pool = new PipeEventPool();
++        nint previous = 0;
++        for (int i = 0; i < 2; i++)
++        {
++            using var request = new OverlappedRequest(Memory<byte>.Empty, "write", pool: pool);
++            int count = request.Start((buffer, length, ov) =>
++            {
++                if (previous != 0) Check.Equal(previous, (nint)ov);
++                previous = (nint)ov;
++                Check.Equal(0u, length);
++                Check.True(buffer == (byte*)(ov + 1) && *buffer == 0);
++                Check.True(ov->InternalLow == 0 && ov->InternalHigh == 0 && ov->OffsetLow == 0 && ov->OffsetHigh == 0);
++                Check.Equal(request.CompletionEvent.SafeWaitHandle.DangerousGetHandle() | 1, ov->EventHandle);
++                ov->InternalLow = ov->InternalHigh = 42;
++                ov->OffsetLow = ov->OffsetHigh = 7;
++                *buffer = 0xff;
++                return true;
++            }, static (NativeOverlapped* _, out uint size) => { size = 0; return true; }).GetAwaiter().GetResult();
++            Check.Equal(0, count);
++        }
++    }
++
++    private static void FourSystemReads()
++    {
++        using var pool = new PipeEventPool();
++        string name = $"UsbSharp-{Guid.NewGuid():N}";
++        using var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
++        using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
++        Task connect = server.WaitForConnectionAsync();
++        client.Connect(5000);
++        connect.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
++        var handle = server.SafePipeHandle;
++        var firstAddresses = new HashSet<nint>();
++        for (int round = 0; round < 2; round++)
++        {
++            using var cancel = new CancellationTokenSource();
++            var pending = new List<Task<int>>();
++            var addresses = new HashSet<nint>();
++            var buffers = new byte[4][];
++            try
++            {
++                for (int i = 0; i < 4; i++)
++                {
++                    var request = new OverlappedRequest(buffers[i] = new byte[1], "ReadFile", pool: pool);
++                    pending.Add(request.StartWithNotifications(handle, (h, bytes, size, ov) =>
++                    {
++                        Check.True(addresses.Add((nint)ov));
++                        return PipeIo.ReadFile(h, bytes, size, null, ov);
++                    }, (NativeOverlapped* ov, out uint size) => PipeIo.GetOverlappedResult(handle, ov, out size, false),
++                    null, i == 2 ? cancel.Token : default, ov => PipeIo.CancelIoEx(handle, ov)));
++                }
++                cancel.Cancel();
++                var canceled = Check.Throws<OperationCanceledException>(() => pending[2].WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult());
++                Check.Equal(cancel.Token, canceled.CancellationToken);
++                if (round == 0) firstAddresses = addresses;
++                else Check.True(firstAddresses.SetEquals(addresses));
++                client.Write([1, 2, 3]);
++                foreach (int i in new[] { 0, 1, 3 }) Check.Equal(1, pending[i].WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult());
++                Check.True(new byte[] { buffers[0][0], buffers[1][0], buffers[3][0] }.SequenceEqual(new byte[] { 1, 2, 3 }));
++            }
++            finally
++            {
++                PipeIo.CancelIoEx(handle, null);
++                foreach (var task in pending)
++                {
++                    try { task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult(); }
++                    catch (IOException) when (task.IsCompleted) { }
++                    catch (OperationCanceledException) when (task.IsCanceled) { }
++                }
++            }
++        }
++    }
++
+     private static void ClosePool()
+     {
+         using var pool = new PipeEventPool();

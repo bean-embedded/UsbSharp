@@ -1,0 +1,4 @@
+{"commit":"4db59ce9e5bfac13261811009934dcfe697276f1","depth":1,"allocations":14936,"frees":14938,"transfers":14936,"verifiedFrames":27567}
+{"commit":"4db59ce9e5bfac13261811009934dcfe697276f1","depth":4,"allocations":14987,"frees":14988,"transfers":14987,"verifiedFrames":27673}
+{"commit":"64dd1e8ce7bf2750503fdc2a0720fbb26017f8c5","depth":1,"allocations":1,"frees":0,"transfers":14966,"verifiedFrames":27632}
+{"commit":"64dd1e8ce7bf2750503fdc2a0720fbb26017f8c5","depth":4,"allocations":2,"frees":1,"transfers":14970,"verifiedFrames":27639}

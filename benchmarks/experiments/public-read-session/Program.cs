@@ -4,10 +4,12 @@ using System.Text.Json;
 using UsbSharp;
 using UsbSharp.Discovery;
 
-if (args is not ["single" or "session", "1" or "4"]) return 2;
+int hotQueries = 2048;
+if (args is not ["single" or "session", "1" or "4"] &&
+    !(args is ["single" or "session", "1" or "4", "--hot-queries", var hotCount] &&
+      int.TryParse(hotCount, out hotQueries) && hotQueries is >= 1 and <= 1_000_000)) return 2;
 string mode = args[0];
 int depth = int.Parse(args[1]);
-const int exchanges = 2048;
 byte[] command = Usb2CanFdProtocol.BuildQuery(Usb2CanFdProtocol.GetVersion);
 var info = UsbDeviceEnumerator.Enumerate(0x34b7, 0x6877).Single();
 using var process = Process.GetCurrentProcess();
@@ -15,6 +17,7 @@ using var assembly = File.OpenRead(typeof(UsbDevice).Assembly.Location);
 string sha256 = Convert.ToHexString(SHA256.HashData(assembly));
 for (int round = 1; round <= 2; round++)
 {
+    int exchanges = round == 1 ? 2048 : hotQueries;
     await using var device = info.Open();
     var pipes = device.GetAssociatedInterface(0).QueryEndpoints();
     var input = pipes.Single(e => e.PipeId == 0x82 && e.TransferType == UsbTransferType.Bulk);
@@ -28,6 +31,7 @@ for (int round = 1; round <= 2; round++)
     var roundTripTicks = new long[exchanges];
     int bytes = 0;
     string? version = null;
+    long sumOutTicks = 0;
     long start = Stopwatch.GetTimestamp();
     double cpu = process.TotalProcessorTime.TotalMilliseconds;
     long allocated = GC.GetTotalAllocatedBytes(true);
@@ -59,6 +63,7 @@ for (int round = 1; round <= 2; round++)
                 Accept(block.Data.Span);
             }
             roundTripTicks[validated++] = Stopwatch.GetTimestamp() - begin;
+            sumOutTicks += readBegin - begin;
         }
         void Accept(ReadOnlySpan<byte> reply)
         {
@@ -83,6 +88,8 @@ for (int round = 1; round <= 2; round++)
             Array.Sort(waitTicks);
             Array.Sort(roundTripTicks);
             Console.WriteLine(JsonSerializer.Serialize(new {mode,depth,round,validated,bytes,version,sha256,
+                windowTicks = end - start, frequency = Stopwatch.Frequency,
+                sumRoundTripTicks = roundTripTicks.Sum(), sumWaitTicks = waitTicks.Sum(), sumOutTicks,
                 exchangesPerSecond = validated / Stopwatch.GetElapsedTime(start,end).TotalSeconds,
                 bytesPerExchange = (double)allocated / validated, cpuMsPer10000 = cpu * 10000 / validated,
                 roundTripP99Ms = roundTripTicks[(int)Math.Ceiling(validated*.99)-1] * 1000.0 / Stopwatch.Frequency,

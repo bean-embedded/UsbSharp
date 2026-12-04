@@ -6,6 +6,7 @@ using Fake = PipeTransferTests.FakeTransfer;
 internal static unsafe class PublicReaderTests
 {
     internal static readonly (string Name, Action Run)[] Cases = [
+        ("Reader: 已完成的旧领取可在新领取之后取结果", Unconsumed),
         ("Reader: 反序完成、归还与持块背压", Order), ("Reader: 领取取消不丢块，持块关闭设备", Cancellation),
         ("Reader: 查询异常无第二个事件也能排空", () => Fault(true)), ("Reader: 非队首故障及后续领取保留首次错误", () => Fault(false)),
         ("Reader: 推送中途失败并排空", PartialStart), ("Reader: 容量、端点、普通读取与维护互斥", Admission),
@@ -33,6 +34,26 @@ internal static unsafe class PublicReaderTests
         End(r.DisposeAsync().AsTask()); c.Dispose(); d.Dispose(); e.Dispose(); f.Dispose();
         default(UsbReadBlock).Dispose(); Check.Throws<ObjectDisposedException>(() => _ = default(UsbReadBlock).Data);
     }
+    private static void Unconsumed()
+    {
+        using var io = new Driver();
+        var reader = io.Open(2);
+        using var cancel = new CancellationTokenSource();
+        var cancelled = reader.ReadAsync(cancel.Token);
+        cancel.Cancel();
+        var first = reader.ReadAsync();
+        io.Finish(0);
+        Check.True(SpinWait.SpinUntil(() => first.IsCompletedSuccessfully, 4000));
+        var second = reader.ReadAsync();
+        io.Finish(1);
+        using var b = End(second.AsTask());
+        using var a = first.GetAwaiter().GetResult();
+        Check.Equal((byte)0, a.Data.Span[0]);
+        Check.Equal((byte)1, b.Data.Span[0]);
+        Check.Equal(cancel.Token, Check.Throws<OperationCanceledException>(() => cancelled.GetAwaiter().GetResult()).CancellationToken);
+        End(reader.DisposeAsync().AsTask());
+    }
+
     private static void Cancellation()
     {
         using var io = new Driver(); var r = io.Open(2);
