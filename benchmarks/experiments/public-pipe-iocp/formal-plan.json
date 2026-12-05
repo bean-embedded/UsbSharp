@@ -1,0 +1,14 @@
+{
+  "workload": "USB2CANFD-S CAN FD loopback, 64-byte frames, depth 4, window 14, RAW_IO off",
+  "warmSeconds": 2,
+  "hotSeconds": 8,
+  "spinLimit": 0,
+  "caller": "when-any",
+  "usbsharp": "Public UsbDevice.Open, ReadAsync and WriteAsync with the opt-in Windows thread pool backend; normal per-transfer alternate-setting checks",
+  "control": "LibUsbDotNet 3.0.224 + libusb 1.0.30",
+  "orders": ["UL", "LU", "LU", "UL", "LU", "UL", "UL", "LU", "UL", "LU", "LU", "UL"],
+  "threshold": 1.5,
+  "primary": "median across blocks of LibUsbDotNet process CPU per completed USB transfer divided by UsbSharp process CPU per completed USB transfer",
+  "lowerBoundOrder": 3,
+  "decision": "Pass if the third-smallest of the 12 ratios is at least 1.5 and all frame and board integrity checks pass. Report throughput, allocation, read P99 and drain by group."
+}
