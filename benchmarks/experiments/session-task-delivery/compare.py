@@ -24,6 +24,7 @@ RECEIPT = 'scan-cancel-once'
 
 
 def caller_for(arm, delivery):
+    if arm == 'I': return 'indexed-wait-hit'
     if arm == 'H': return 'reuse-wait-hit'
     if arm == 'F': return 'fixed-consumer'
     if arm == 'A': return 'direct'
@@ -34,7 +35,9 @@ def caller_for(arm, delivery):
 def check(row, header):
     arm, result = row['arm'], row['result']
     delivery = header.get('delivery', 'task')
-    if arm == 'H':
+    if arm == 'I':
+        backend = 'UsbSharp session indexed wait hit'
+    elif arm == 'H':
         backend = 'UsbSharp session wait hit'
     elif arm == 'F':
         backend = 'UsbSharp session fixed consumer'

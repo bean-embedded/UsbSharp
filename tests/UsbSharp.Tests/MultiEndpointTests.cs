@@ -11,8 +11,11 @@ internal static unsafe class MultiEndpointTests
         ("多端点会话：同管道保持顺序，其他管道可先交付，缓冲区可复用", OrderedPipes),
         ("多端点会话：取消先作用于全部在途请求，再逐笔排空", CancelAndDrain),
         ("多端点会话：查询失败且等待令牌取消时，仍确认终态", QueryFailure),
-        ("WaitAny：队列唤醒、超时不命中 USB，多槽同醒保持实际结果", WaitHitAndOtherSlots),
-        ("WaitAny：非终态后等下一次事件，旧序号不能命中新投递", WaitHitIncomplete),
+        ("WaitAny：队列唤醒、超时不命中 USB，多槽同醒保持实际结果", () => WaitHitAndOtherSlots(false)),
+        ("WaitAny：非终态后等下一次事件，旧序号不能命中新投递", () => WaitHitIncomplete(false)),
+        ("下标等待：队列唤醒和多个端点同醒", () => WaitHitAndOtherSlots(true)),
+        ("下标等待：未到终态继续等待，重投拒绝旧序号", () => WaitHitIncomplete(true)),
+        ("下标等待：同一端点队首轮换，命中当前槽及提交序号", IndexedHeadRotation),
         ("Task 交付：消费后才能重投，旧任务不能归还新请求的缓冲区", () => TaskBufferLease(false)),
         ("扫描通知：检查就绪后先到的唯一信号可消费，旧 Task 不能归还新请求", () => TaskBufferLease(true)),
         ("Task 交付：关闭后各任务等待原生取消终态并在所有者线程排空", () => TaskDrain(false)),
@@ -69,13 +72,13 @@ internal static unsafe class MultiEndpointTests
         static bool Cancel(NativeOverlapped* ov) => Kernel32Native.SetEvent(ov->EventHandle & ~1);
     }
 
-    private static void WaitHitAndOtherSlots()
+    private static void WaitHitAndOtherSlots(bool indexedWait)
     {
         int releases = 0;
         using var wake = new AutoResetEvent(false);
         using var session = new MultiEndpointSession([Pipe(0x81, 2), Pipe(0x01, 1)],
             pipe => (Submit, (NativeOverlapped* ov, out uint n) => { n = pipe.PipeId == 1 ? 3u : 2u; return true; },
-                ov => Kernel32Native.SetEvent(ov->EventHandle & ~1), () => releases++), wake);
+                ov => Kernel32Native.SetEvent(ov->EventHandle & ~1), () => releases++), wake, indexedWait);
         var counters = new MultiEndpointSession.PollCounters();
         var reads = new[] { session.GetSlot(0, 0), session.GetSlot(0, 1), session.GetSlot(1, 0) };
         foreach (var slot in reads) slot.Submit(8, default);
@@ -98,12 +101,12 @@ internal static unsafe class MultiEndpointTests
         static bool Submit(byte* b, uint n, NativeOverlapped* ov) { Marshal.SetLastPInvokeError(997); return false; }
     }
 
-    private static void WaitHitIncomplete()
+    private static void WaitHitIncomplete(bool indexedWait)
     {
         int queries = 0, releases = 0;
         using var queried = new ManualResetEventSlim();
         using var session = new MultiEndpointSession([Pipe(0x81, 1)],
-            _ => (Submit, Query, ov => Kernel32Native.SetEvent(ov->EventHandle & ~1), () => releases++));
+            _ => (Submit, Query, ov => Kernel32Native.SetEvent(ov->EventHandle & ~1), () => releases++), indexedWait: indexedWait);
         var slot = session.GetSlot(0, 0);
         slot.Submit(8, default);
         slot.Signal.Set();
@@ -136,6 +139,37 @@ internal static unsafe class MultiEndpointTests
             if (++queries == 1) { n = 0; queried.Set(); Marshal.SetLastPInvokeError(996); return false; }
             n = 6; return true;
         }
+    }
+
+    private static void IndexedHeadRotation()
+    {
+        using var session = new MultiEndpointSession([Pipe(0x83, 1), Pipe(0x81, 2)],
+            _ => (Submit, Query, ov => Kernel32Native.SetEvent(ov->EventHandle & ~1), () => { }), indexedWait: true);
+        var first = session.GetSlot(1, 0);
+        var next = session.GetSlot(1, 1);
+        first.Submit(8, default);
+        next.Submit(8, default);
+        next.Signal.Set();
+        Check.Equal(default(MultiEndpointSession.WaitHit), session.WaitForSlot(0));
+        first.Signal.Set();
+        var old = Consume(first);
+        first.Submit(8, default);
+        Check.True(!first.CheckReady(old, null));
+        Consume(next);
+        first.Signal.Set();
+        var latest = Consume(first);
+        Check.True(old.Sequence != latest.Sequence);
+
+        MultiEndpointSession.WaitHit Consume(MultiEndpointSession.Slot expected)
+        {
+            var hit = session.WaitForSlot(0);
+            Check.Equal(new MultiEndpointSession.WaitHit(expected, expected.Sequence), hit);
+            Check.True(expected.CheckReady(hit, null));
+            Check.Equal(8, expected.Result());
+            return hit;
+        }
+        static bool Submit(byte* b, uint n, NativeOverlapped* ov) { Marshal.SetLastPInvokeError(997); return false; }
+        static bool Query(NativeOverlapped* ov, out uint n) { n = 8; return true; }
     }
 
     private static void CancelAndDrain()
