@@ -6,7 +6,7 @@ from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
 
-from measure import APP, HERE, ROOT, SPIN, cpu, hash_file, measure_process, validate
+from explore import APP, HERE, ROOT, SPIN, cpu, hash_file, measure_process, validate
 
 SWITCH = 'UsbSharp.WinUsb.UseThreadPoolIo'
 PLAN = json.loads((HERE / 'formal-plan.json').read_bytes())
