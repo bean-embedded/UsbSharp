@@ -1,4 +1,4 @@
-"""Compare direct and Task delivery with two public API controls on the same board."""
+"""Compare direct, cross-thread, public API and LibUsbDotNet delivery on the same board."""
 import argparse
 from datetime import datetime, timezone
 import json
@@ -20,10 +20,21 @@ BACKENDS = {
 }
 
 
+RECEIPT = 'scan-cancel-once'
+
+
+def caller_for(arm, delivery):
+    if arm == 'A': return 'direct'
+    if arm == 'B' and delivery == RECEIPT: return RECEIPT
+    return 'when-any'
+
+
 def check(row, header):
     arm, result = row['arm'], row['result']
-    if (result['Backend'] != BACKENDS[arm] or row['spin'] != 0 or row['dll'] != header['sha256']['UsbSharp.dll']
-            or row['caller'] != ('direct' if arm == 'A' else 'when-any') or '原位定时及模式已读回' not in row['restored']):
+    delivery = header.get('delivery', 'task')
+    backend = 'UsbSharp session scan cancel once' if arm == 'B' and delivery == RECEIPT else BACKENDS[arm]
+    if (result['Backend'] != backend or row['spin'] != 0 or row['dll'] != header['sha256']['UsbSharp.dll']
+            or row['caller'] != caller_for(arm, delivery) or not row['runtime'].startswith('11.') or '原位定时及模式已读回' not in row['restored']):
         raise ValueError('Unexpected backend, caller, runtime setting, DLL or board readback')
     # Reuse the common frame, board counter and USB depth checks after checking the actual backend.
     control = 'C' if arm == 'D' else 'A'
@@ -34,12 +45,13 @@ def check(row, header):
 def run(arm, config, block, header):
     env = {k:v for k,v in os.environ.items() if not k.upper().startswith(('USBSHARP_', 'COMPLUS_THREADPOOL', 'DOTNET_THREADPOOL'))}
     cmd = [CLI if CLI.exists() else 'dotnet', 'exec', '--runtimeconfig', config, APP, '--spin-identity']
+    caller = caller_for(arm, header['delivery'])
     if arm == 'A':
         cmd.extend(['--cpu-diff', 'session'])
     else:
-        if arm == 'B': env['USBSHARP_SESSION_TASKS'] = '1'
+        if arm == 'B' and caller == 'when-any': env['USBSHARP_SESSION_TASKS'] = '1'
         cmd.extend(['libusbdotnet', '8', NATIVE] if arm == 'D' else ['usbsharp', '8'])
-        cmd.extend(['--read-depth', '4', '--caller-wait', 'when-any'])
+        cmd.extend(['--read-depth', '4', '--caller-wait', caller])
     with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
         raw, _ = proc.communicate()
         try: text = raw.decode('utf8')
@@ -50,20 +62,20 @@ def run(arm, config, block, header):
     reports = [json.loads(s) for s in lines if s.startswith('{')]
     restored = [s for s in lines if '原位定时及模式已读回' in s]
     if (not ident or int(ident[2]) != proc.pid or len(reports) != 2 or len(restored) != 2
-            or lines.count('CallerWait=when-any') != (arm != 'A')
+            or [s for s in lines if s.startswith('CallerWait=')] != ([] if arm == 'A' else ['CallerWait='+caller])
             or any(s.startswith('CpuDiff=session ') for s in lines) != (arm == 'A')):
         raise ValueError(text)
     for j, result in enumerate(reports):
         row = dict(block=block, arm=arm, hot=bool(j), pid=proc.pid, dll=ident[3].lower(), runtime=ident[4],
-                   spin=int(ident[1]), caller='direct' if arm=='A' else 'when-any', result=result, restored=restored[j])
+                   spin=int(ident[1]), caller=caller, result=result, restored=restored[j])
         check(row, header)
         yield row
 
 
-def collect(path):
+def collect(path, delivery):
     cfg = json.loads(APP.with_suffix('.runtimeconfig.json').read_bytes())
     cfg['runtimeOptions']['configProperties'][KEY] = 0
-    header = dict(utc=datetime.now(timezone.utc).isoformat(), orders=ORDERS, sha256=snapshot(), config=cfg)
+    header = dict(utc=datetime.now(timezone.utc).isoformat(), orders=ORDERS, delivery=delivery, sha256=snapshot(), config=cfg)
     with TemporaryDirectory() as tmp, path.open('x', encoding='utf8') as out:
         config = Path(tmp) / 'zero.runtimeconfig.json'
         config.write_text(json.dumps(cfg), encoding='utf8')
@@ -76,8 +88,10 @@ def collect(path):
         if snapshot() != header['sha256']: raise ValueError('Measured files changed')
 
 
-def summarize(path):
+def summarize(path, delivery):
     header, *rows = map(json.loads, path.read_bytes().splitlines())
+    if header.get('delivery', 'task') != delivery:
+        raise ValueError('Wrong delivery mode for the selected experiment')
     expected = [(i,a,h) for i,order in enumerate(ORDERS,1) for a in order for h in (False,True)]
     spin = header['config']['runtimeOptions']['configProperties'][KEY]
     if (type(spin) != int or spin != 0 or tuple(header['orders']) != tuple(ORDERS)
@@ -93,9 +107,18 @@ def summarize(path):
     blocks = range(1,len(ORDERS)+1)
     for arm in BACKENDS:
         results = [runs[i,arm] for i in blocks]
-        metrics = [cpu, lambda r:r['FramesPerSecond'], lambda r:r['RxP99Milliseconds'], lambda r:r['DrainMilliseconds']]
-        print(arm, 'CPU us/transfer, frames/s, P99 ms, drain ms', *(round(median(fn(r) for r in results),4) for fn in metrics))
-    for label,fn in [('B-A',lambda a,b,c,d:b-a),('C-B',lambda a,b,c,d:c-b),('D/C',lambda a,b,c,d:d/c)]:
+        metrics = [cpu, lambda r:r['FramesPerSecond'], lambda r:r['RxP99Milliseconds'],
+                   lambda r:r['DrainMilliseconds'], lambda r:r['ProcessAllocatedBytes']/r['WindowTransfers']]
+        print(arm, 'CPU us/transfer, frames/s, P99 ms, drain ms, B/transfer',
+              *(round(median(fn(r) for r in results),4) for fn in metrics))
+    comparisons = [('B-A', lambda a,b,c,d:b-a), ('D/C', lambda a,b,c,d:d/c)]
+    if delivery == RECEIPT:
+        comparisons.extend([('D/B', lambda a,b,c,d:d/b),
+                            ('B - D/1.5 (us/transfer)', lambda a,b,c,d:b-d/1.5),
+                            ('C - D/1.5 (us/transfer)', lambda a,b,c,d:c-d/1.5)])
+    else:
+        comparisons.append(('C-B', lambda a,b,c,d:c-b))
+    for label,fn in comparisons:
         values = [fn(*(cpu(runs[i,arm]) for arm in 'ABCD')) for i in blocks]
         print(label, [round(v,4) for v in values], 'median', round(median(values),4))
     print('hot transfers', sum(r['WindowTransfers'] for r in runs.values()),
@@ -106,6 +129,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('file', type=Path)
     parser.add_argument('--collect', action='store_true')
+    parser.add_argument('--slot-receipt', action='store_true', help='use #76 scan-cancel-once for arm B')
     args = parser.parse_args()
-    if args.collect: collect(args.file)
-    summarize(args.file)
+    delivery = RECEIPT if args.slot_receipt else 'task'
+    if args.collect: collect(args.file, delivery)
+    summarize(args.file, delivery)

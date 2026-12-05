@@ -35,3 +35,5 @@ python -B "$study/compare.py" "$study/runs.jsonl"
 dotnet build benchmarks/UsbSharp.LibUsbDotNetComparison -c Release -warnaserror
 python -B "$study/compare.py" artifacts/new-session-task.jsonl --collect
 ```
+
+后续在相同四路顺序下复测了 [#76 槽位凭据和公开读写相对 LibUsbDotNet 的 CPU 效率](slot-receipt/README.md)。
