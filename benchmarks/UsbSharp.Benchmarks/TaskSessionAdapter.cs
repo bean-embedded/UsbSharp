@@ -204,6 +204,7 @@ internal sealed class TaskSessionAdapter : IDisposable
                 var slot = slots[i] = i < 2 ? session.GetSlot(i, 0) : session.GetSlot(2, i - 2);
                 _buffers[i] = slot.Buffer;
             }
+            BenchmarkEvents.Log.SessionOwner();
             _ready.SetResult();
             bool cancelled = false;
             while (true)

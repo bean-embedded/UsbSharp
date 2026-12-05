@@ -55,3 +55,5 @@ Get-ChildItem artifacts/new-etls/*.etl | ForEach-Object {
     if ($LASTEXITCODE) { throw "调用栈解析失败 $($_.Name)" }
 }
 ```
+
+[槽位凭据的跨线程交付成本](receipt-delivery/README.md)提供了直接消费和槽位凭据的逐线程调用栈与同窗 CPU 对账。
