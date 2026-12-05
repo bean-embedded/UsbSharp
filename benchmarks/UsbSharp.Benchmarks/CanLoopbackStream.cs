@@ -124,6 +124,7 @@ internal static class CanLoopbackStream
             throw new ArgumentOutOfRangeException(nameof(readDepth));
         if (notifyOnce && (workers is not null || session is not null || readDepth != 4))
             throw new ArgumentException("完成通知实验使用深度 4 的普通异步读写。");
+        var threadProbe = taskSession?.FixedConsumer?.Probe;
         var perTaskSignal = notifyOnce ? new CompletionSignal() : null;
         var signal = taskSession?.ScanSignal ?? perTaskSignal;
         var probe = taskSession is not null && Environment.GetEnvironmentVariable("USBSHARP_RESUME_PROBE") == "1"
@@ -216,6 +217,7 @@ internal static class CanLoopbackStream
             long queriesBefore = readAlternateQueries?.Invoke() ?? 0;
             long allocationBaseline = GC.GetTotalAllocatedBytes(precise: true);
             var cpuBaseline = process.TotalProcessorTime;
+            threadProbe?.Check();
             BenchmarkEvents.Log.WindowStart();
             long windowStart = Stopwatch.GetTimestamp();
             long windowEnd = windowStart + seconds * Stopwatch.Frequency;
@@ -228,6 +230,7 @@ internal static class CanLoopbackStream
             signal?.Watch(alarm);
             while (true)
             {
+                threadProbe?.Check();
                 if (readDepth > 1 && workers is null) CheckReadFailures();
                 token.ThrowIfCancellationRequested();
                 if (!stopping && clock.Elapsed.TotalSeconds >= seconds)
@@ -332,6 +335,7 @@ internal static class CanLoopbackStream
             }
             // 等 OUT 终态后再归还缓冲区。超时视为失败，不能将提交数直接当作发送成功数。
             if (write.Active) throw new TimeoutException("测量结束后 OUT 仍未完成。");
+            threadProbe?.Report();
             if (timeline is not null) timeline.TailComplete = Stopwatch.GetTimestamp();
             timer.Cancel();
             await NextReport(confirmed);
@@ -420,16 +424,16 @@ internal static class CanLoopbackStream
 }
 
 // 单消费者。容量为一的信号保留在检查就绪状态与开始等待之间到达的完成通知。
-internal sealed class CompletionSignal
+internal class CompletionSignal
 {
     private readonly Channel<byte> _channel = Channel.CreateBounded<byte>(
         new BoundedChannelOptions(1) { SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite });
     private readonly Action _wake;
     internal CompletionSignal() => _wake = Notify;
-    internal void Notify() => _channel.Writer.TryWrite(0);
+    internal virtual void Notify() => _channel.Writer.TryWrite(0);
     internal bool HasPending => _channel.Reader.TryPeek(out _);
 
-    internal void Watch(Task task)
+    internal virtual void Watch(Task task)
     {
         var awaiter = task.ConfigureAwait(false).GetAwaiter();
         if (awaiter.IsCompleted) _wake();
@@ -439,7 +443,7 @@ internal sealed class CompletionSignal
     internal CancellationTokenRegistration WakeOnCancellation(CancellationToken token) =>
         token.UnsafeRegister(static state => ((CompletionSignal)state!).Notify(), this);
 
-    internal ValueTask<byte> WaitAsync(CancellationToken token) => _channel.Reader.ReadAsync(token);
+    internal virtual ValueTask<byte> WaitAsync(CancellationToken token) => _channel.Reader.ReadAsync(token);
 }
 
 // 每次成功的 UsbSharp 回环使用独立的单调时间轴，直到设备释放后才发布完整结果。

@@ -24,6 +24,7 @@ RECEIPT = 'scan-cancel-once'
 
 
 def caller_for(arm, delivery):
+    if arm == 'F': return 'fixed-consumer'
     if arm == 'A': return 'direct'
     if arm == 'B' and delivery == RECEIPT: return RECEIPT
     return 'when-any'
@@ -32,7 +33,12 @@ def caller_for(arm, delivery):
 def check(row, header):
     arm, result = row['arm'], row['result']
     delivery = header.get('delivery', 'task')
-    backend = 'UsbSharp session scan cancel once' if arm == 'B' and delivery == RECEIPT else BACKENDS[arm]
+    if arm == 'F':
+        backend = 'UsbSharp session fixed consumer'
+    elif arm == 'B' and delivery == RECEIPT:
+        backend = 'UsbSharp session scan cancel once'
+    else:
+        backend = BACKENDS[arm]
     if (result['Backend'] != backend or row['spin'] != 0 or row['dll'] != header['sha256']['UsbSharp.dll']
             or row['caller'] != caller_for(arm, delivery) or not row['runtime'].startswith('11.') or '原位定时及模式已读回' not in row['restored']):
         raise ValueError('Unexpected backend, caller, runtime setting, DLL or board readback')
@@ -42,8 +48,9 @@ def check(row, header):
                            result=dict(result, Backend=BACKENDS['D' if arm == 'D' else 'C'])))
 
 
-def run(arm, config, block, header):
+def run(arm, config, block, header, probe_tid=False):
     env = {k:v for k,v in os.environ.items() if not k.upper().startswith(('USBSHARP_', 'COMPLUS_THREADPOOL', 'DOTNET_THREADPOOL'))}
+    if probe_tid: env['USBSHARP_CONSUMER_TID'] = '1'
     cmd = [CLI if CLI.exists() else 'dotnet', 'exec', '--runtimeconfig', config, APP, '--spin-identity']
     caller = caller_for(arm, header['delivery'])
     if arm == 'A':
@@ -65,9 +72,12 @@ def run(arm, config, block, header):
             or [s for s in lines if s.startswith('CallerWait=')] != ([] if arm == 'A' else ['CallerWait='+caller])
             or any(s.startswith('CpuDiff=session ') for s in lines) != (arm == 'A')):
         raise ValueError(text)
+    tids = [json.loads(line.split('=', 1)[1]) for line in lines if line.startswith('FixedConsumerTid=')]
+    if len(tids) != (2 if probe_tid else 0): raise ValueError('Unexpected consumer TID report')
     for j, result in enumerate(reports):
         row = dict(block=block, arm=arm, hot=bool(j), pid=proc.pid, dll=ident[3].lower(), runtime=ident[4],
                    spin=int(ident[1]), caller=caller, result=result, restored=restored[j])
+        if probe_tid: row['consumer'] = tids[j]
         check(row, header)
         yield row
 
