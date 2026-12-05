@@ -24,6 +24,8 @@ RECEIPT = 'scan-cancel-once'
 
 
 def caller_for(arm, delivery):
+    if arm == 'I': return 'indexed-wait-hit'
+    if arm == 'H': return 'reuse-wait-hit'
     if arm == 'F': return 'fixed-consumer'
     if arm == 'A': return 'direct'
     if arm == 'B' and delivery == RECEIPT: return RECEIPT
@@ -33,7 +35,11 @@ def caller_for(arm, delivery):
 def check(row, header):
     arm, result = row['arm'], row['result']
     delivery = header.get('delivery', 'task')
-    if arm == 'F':
+    if arm == 'I':
+        backend = 'UsbSharp session indexed wait hit'
+    elif arm == 'H':
+        backend = 'UsbSharp session wait hit'
+    elif arm == 'F':
         backend = 'UsbSharp session fixed consumer'
     elif arm == 'B' and delivery == RECEIPT:
         backend = 'UsbSharp session scan cancel once'
@@ -48,9 +54,10 @@ def check(row, header):
                            result=dict(result, Backend=BACKENDS['D' if arm == 'D' else 'C'])))
 
 
-def run(arm, config, block, header, probe_tid=False):
+def run(arm, config, block, header, probe_tid=False, probe_polls=False):
     env = {k:v for k,v in os.environ.items() if not k.upper().startswith(('USBSHARP_', 'COMPLUS_THREADPOOL', 'DOTNET_THREADPOOL'))}
     if probe_tid: env['USBSHARP_CONSUMER_TID'] = '1'
+    if probe_polls: env['USBSHARP_WAIT_POLLS'] = '1'
     cmd = [CLI if CLI.exists() else 'dotnet', 'exec', '--runtimeconfig', config, APP, '--spin-identity']
     caller = caller_for(arm, header['delivery'])
     if arm == 'A':
@@ -73,11 +80,14 @@ def run(arm, config, block, header, probe_tid=False):
             or any(s.startswith('CpuDiff=session ') for s in lines) != (arm == 'A')):
         raise ValueError(text)
     tids = [json.loads(line.split('=', 1)[1]) for line in lines if line.startswith('FixedConsumerTid=')]
+    polls = [json.loads(line.split('=', 1)[1]) for line in lines if line.startswith('WaitPolls=')]
+    if len(polls) != (2 if probe_polls else 0): raise ValueError('Unexpected wait poll report')
     if len(tids) != (2 if probe_tid else 0): raise ValueError('Unexpected consumer TID report')
     for j, result in enumerate(reports):
         row = dict(block=block, arm=arm, hot=bool(j), pid=proc.pid, dll=ident[3].lower(), runtime=ident[4],
                    spin=int(ident[1]), caller=caller, result=result, restored=restored[j])
         if probe_tid: row['consumer'] = tids[j]
+        if probe_polls: row['polls'] = polls[j]
         check(row, header)
         yield row
 

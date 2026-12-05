@@ -10,20 +10,22 @@ internal sealed unsafe class MultiEndpointSession : IDisposable
     internal readonly record struct Pipe(UsbEndpoint Endpoint, int Capacity, int Depth);
     private readonly Slot[][] _pipes;
     private readonly WaitHandle[] _handles;
+    private readonly WaitHit[]? _indexedHits;
     private bool _disposed;
     private long _nextSequence;
 
     internal delegate (OverlappedRequest.SubmitNative Submit, OverlappedRequest.QueryNative Query,
         OverlappedRequest.CancelNative Cancel, Action Release) Bind(UsbEndpoint endpoint);
 
-    internal MultiEndpointSession(UsbDevice device, ReadOnlySpan<Pipe> pipes, WaitHandle? wake = null)
-        : this(pipes, e => device.BindTransferExperiment(e), wake) { }
+    internal MultiEndpointSession(UsbDevice device, ReadOnlySpan<Pipe> pipes, WaitHandle? wake = null, bool indexedWait = false)
+        : this(pipes, e => device.BindTransferExperiment(e), wake, indexedWait) { }
 
-    internal MultiEndpointSession(ReadOnlySpan<Pipe> pipes, Bind bind, WaitHandle? wake = null)
+    internal MultiEndpointSession(ReadOnlySpan<Pipe> pipes, Bind bind, WaitHandle? wake = null, bool indexedWait = false)
     {
         if (pipes.Length is < 1 or > 62) throw new ArgumentOutOfRangeException(nameof(pipes));
         _pipes = new Slot[pipes.Length][];
         _handles = new WaitHandle[pipes.Length + 1];
+        if (indexedWait) _indexedHits = new WaitHit[pipes.Length];
         _handles[^1] = wake ?? CancellationToken.None.WaitHandle;
         HashSet<(byte?, byte)> seen = [];
         long bytes = 0;
@@ -47,18 +49,47 @@ internal sealed unsafe class MultiEndpointSession : IDisposable
 
     internal Slot GetSlot(int pipe, int slot) => _pipes[pipe][slot];
 
-    internal bool Wait(int milliseconds)
+    internal readonly record struct WaitHit(Slot? Slot, long Sequence);
+
+    internal bool Wait(int milliseconds) => WaitIndex(milliseconds) != WaitHandle.WaitTimeout;
+
+    internal WaitHit WaitForSlot(int milliseconds)
+    {
+        if (_indexedHits is { } hits)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            for (int pipe = 0; pipe < hits.Length; ++pipe)
+            {
+                var first = FirstSlot(_pipes[pipe]);
+                _handles[pipe] = first.Signal;
+                hits[pipe] = new(first, first.Sequence);
+            }
+            int index = WaitHandle.WaitAny(_handles, milliseconds);
+            return (uint)index < (uint)hits.Length ? hits[index] : default;
+        }
+
+        int i = WaitIndex(milliseconds);
+        if ((uint)i >= (uint)_pipes.Length) return default; // timeout or submit queue
+        // The single owner has not rebuilt the wait set or submitted another request yet.
+        foreach (var slot in _pipes[i])
+            if (ReferenceEquals(slot.Signal, _handles[i])) return new(slot, slot.Sequence);
+        throw new InvalidOperationException("等待句柄没有对应槽位。");
+    }
+
+    private int WaitIndex(int milliseconds)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         for (int i = 0; i < _pipes.Length; ++i)
-        {
-            var slots = _pipes[i];
-            var first = slots[0];
-            foreach (var slot in slots)
-                if (slot.Sequence < first.Sequence) first = slot;
-            _handles[i] = first.Signal;
-        }
-        return WaitHandle.WaitAny(_handles, milliseconds) != WaitHandle.WaitTimeout;
+            _handles[i] = FirstSlot(_pipes[i]).Signal;
+        return WaitHandle.WaitAny(_handles, milliseconds);
+    }
+
+    private static Slot FirstSlot(Slot[] slots)
+    {
+        var first = slots[0];
+        foreach (var slot in slots)
+            if (slot.Sequence < first.Sequence) first = slot;
+        return first;
     }
 
     internal void CancelPending()
@@ -85,6 +116,15 @@ internal sealed unsafe class MultiEndpointSession : IDisposable
         }
     }
 
+    // Updated only by the owner, sampled at window boundaries by the consumer.
+    internal sealed class PollCounters
+    {
+        private long _polls, _skipped;
+        internal void Poll() => Interlocked.Increment(ref _polls);
+        internal void Skip() => Interlocked.Increment(ref _skipped);
+        internal (long Polls, long Skipped) Snapshot() => (Interlocked.Read(ref _polls), Interlocked.Read(ref _skipped));
+    }
+
     internal sealed class Slot(MultiEndpointSession owner, byte pipeId, int capacity,
         OverlappedRequest.SubmitNative submit, OverlappedRequest.QueryNative query,
         OverlappedRequest.CancelNative cancel, Action release)
@@ -99,6 +139,19 @@ internal sealed unsafe class MultiEndpointSession : IDisposable
         private int _length;
         private CancellationToken _stop;
         internal bool IsCompleted => Pending && (_observed || (_observed = Signal.WaitOne(0)));
+
+        internal bool CheckReady(WaitHit hit, PollCounters? counters)
+        {
+            if (!Pending) return false;
+            if (_observed) return true;
+            if (ReferenceEquals(hit.Slot, this) && hit.Sequence == Sequence)
+            {
+                counters?.Skip();
+                return _observed = true;
+            }
+            counters?.Poll();
+            return _observed = Signal.WaitOne(0);
+        }
 
         internal void Submit(int length, CancellationToken stop)
         {

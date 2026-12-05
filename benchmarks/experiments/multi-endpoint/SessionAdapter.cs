@@ -14,8 +14,8 @@ internal sealed class SessionAdapter : IDisposable
             .Select(s => new Request(_session.GetSlot(p, s))).ToArray()).ToArray();
     }
 
-    internal static MultiEndpointSession Open(UsbDevice device, Dictionary<byte, UsbEndpoint> endpoints, WaitHandle wake, int depth) =>
-        new(device, [new(endpoints[0x83], 512, 1), new(endpoints[0x01], 7 * CanLoopbackStream.TxSize, 1), new(endpoints[0x81], 4096, depth)], wake);
+    internal static MultiEndpointSession Open(UsbDevice device, Dictionary<byte, UsbEndpoint> endpoints, WaitHandle wake, int depth, bool indexedWait = false) =>
+        new(device, [new(endpoints[0x83], 512, 1), new(endpoints[0x01], 7 * CanLoopbackStream.TxSize, 1), new(endpoints[0x81], 4096, depth)], wake, indexedWait);
 
     internal byte[] Buffer(int pipe, int index) => _session.GetSlot(pipe, index).Buffer;
     internal CanPending Submit(byte address, int index, Memory<byte> buffer, CancellationToken token)

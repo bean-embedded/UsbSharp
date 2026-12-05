@@ -47,10 +47,10 @@ bool waitExperiment = args is [.., "--caller-wait", _];
 bool notifyOnce = waitExperiment && args[^1] == "notify";
 if (waitExperiment)
 {
-    if (args is not ["usbsharp", _, "--read-depth", "4", "--caller-wait", "when-any" or "notify" or "owner-scan" or "slot-receipt" or "scan-cancel-once" or "fixed-consumer"] &&
+    if (args is not ["usbsharp", _, "--read-depth", "4", "--caller-wait", "when-any" or "notify" or "owner-scan" or "slot-receipt" or "scan-cancel-once" or "fixed-consumer" or "reuse-wait-hit" or "indexed-wait-hit"] &&
         args is not ["libusbdotnet", _, _, "--read-depth", "4", "--caller-wait", "when-any" or "notify"]) return 2;
     if (args[^1] == "owner-scan") Environment.SetEnvironmentVariable("USBSHARP_SESSION_TASKS", "owner-notify");
-    if (args[^1] is "slot-receipt" or "scan-cancel-once" or "fixed-consumer") Environment.SetEnvironmentVariable("USBSHARP_SESSION_TASKS", args[^1]);
+    if (args[^1] is "slot-receipt" or "scan-cancel-once" or "fixed-consumer" or "reuse-wait-hit" or "indexed-wait-hit") Environment.SetEnvironmentVariable("USBSHARP_SESSION_TASKS", args[^1]);
     Console.WriteLine($"CallerWait={args[^1]}");
     args = args[..^2];
 }

@@ -214,6 +214,8 @@ internal static class CanLoopbackStream
 #if USBSHARP_CPU_PROFILE
             JetBrains.Profiler.Api.MeasureProfiler.StartCollectingData();
 #endif
+            var counters = taskSession?.PollCounters;
+            var pollStart = counters?.Snapshot() ?? default;
             long queriesBefore = readAlternateQueries?.Invoke() ?? 0;
             long allocationBaseline = GC.GetTotalAllocatedBytes(precise: true);
             var cpuBaseline = process.TotalProcessorTime;
@@ -244,6 +246,12 @@ internal static class CanLoopbackStream
                     txInWindow = confirmed;
                     allocated = GC.GetTotalAllocatedBytes(precise: true) - allocationBaseline;
                     cpuMilliseconds = (process.TotalProcessorTime - cpuBaseline).TotalMilliseconds;
+                    if (counters is not null)
+                    {
+                        var end = counters.Snapshot();
+                        Console.WriteLine("WaitPolls=" + JsonSerializer.Serialize(new { Polls = end.Polls - pollStart.Polls,
+                            Skipped = end.Skipped - pollStart.Skipped, Transfers = windowTransfers }));
+                    }
                     probe?.Report(windowTransfers);
                     if (readAlternateQueries is not null)
                         Console.WriteLine($"AlternateQueries Before={queriesBefore} Window={readAlternateQueries() - queriesBefore}");

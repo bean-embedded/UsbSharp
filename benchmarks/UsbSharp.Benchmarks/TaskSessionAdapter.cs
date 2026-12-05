@@ -111,10 +111,16 @@ internal sealed class TaskSessionAdapter : IDisposable
 
     internal CompletionSignal? ScanSignal { get; }
 
+    private readonly bool _reuseWaitHit;
+    internal MultiEndpointSession.PollCounters? PollCounters { get; }
+
     internal FixedConsumerSignal? FixedConsumer => ScanSignal as FixedConsumerSignal;
 
-    internal TaskSessionAdapter(int depth, Func<WaitHandle, MultiEndpointSession> open, bool notifyAfterScan = false, bool reuseResults = false, bool fixedConsumer = false)
+    internal TaskSessionAdapter(int depth, Func<WaitHandle, MultiEndpointSession> open, bool notifyAfterScan = false, bool reuseResults = false, bool fixedConsumer = false, bool reuseWaitHit = false)
     {
+        _reuseWaitHit = reuseWaitHit;
+        if (reuseWaitHit && !fixedConsumer) throw new ArgumentException("命中复用实验需要固定消费者。", nameof(reuseWaitHit));
+        if (fixedConsumer && Environment.GetEnvironmentVariable("USBSHARP_WAIT_POLLS") == "1") PollCounters = new();
         if (fixedConsumer && !reuseResults) throw new ArgumentException("固定消费者使用槽位凭据。", nameof(fixedConsumer));
         if (notifyAfterScan || reuseResults) ScanSignal = fixedConsumer ? new FixedConsumerSignal() : new CompletionSignal();
         _buffers = new byte[2 + depth][];
@@ -210,6 +216,9 @@ internal sealed class TaskSessionAdapter : IDisposable
             BenchmarkEvents.Log.SessionOwner();
             _ready.SetResult();
             bool cancelled = false;
+            MultiEndpointSession.WaitHit hit = default;
+            var counters = PollCounters;
+            bool checkHitOrCount = _reuseWaitHit || counters is not null;
             while (true)
             {
                 bool published = false;
@@ -236,7 +245,8 @@ internal sealed class TaskSessionAdapter : IDisposable
                 for (int i = 0; i < pending.Length; i++)
                 {
                     if (pending[i] is not { } request) continue;
-                    if (!slots[i].IsCompleted) { inFlight = true; continue; }
+                    bool ready = checkHitOrCount ? slots[i].CheckReady(hit, counters) : slots[i].IsCompleted;
+                    if (!ready) { inFlight = true; continue; }
                     pending[i] = null;
                     published = true;
                     try { request.SetResult(slots[i].Result()); }
@@ -245,7 +255,8 @@ internal sealed class TaskSessionAdapter : IDisposable
                 }
                 if (published) ScanSignal?.Notify();
                 if (closing && !inFlight) break;
-                session.Wait(Timeout.Infinite);
+                if (_reuseWaitHit) hit = session.WaitForSlot(Timeout.Infinite);
+                else session.Wait(Timeout.Infinite);
             }
         }
         catch (Exception e) { failure = e; }
