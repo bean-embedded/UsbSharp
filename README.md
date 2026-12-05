@@ -89,6 +89,8 @@ static async Task CopyInputAsync(UsbDevice device, UsbEndpoint input,
 
 CAN FD 外部回环的历史对照使用 64 字节帧、5 Mbit/s 数据段和深度 4。UsbSharp 单笔异步路径为 **6,874 帧/秒、585 B/笔 USB 传输**，LibUsbDotNet 为 **6,876 帧/秒、718 B/笔**。两者使用相同的组包和校验循环，数值取各 6 个十秒窗口的中位数。[CAN FD 对照条件和原始记录](benchmarks/experiments/libusbdotnet/README.md)
 
+普通 `ReadAsync` / `WriteAsync` 支持可选的 Windows 线程池 I/O 完成方式。USB2CANFD-S 深度 4、零自旋和相同 `Task.WhenAny` 调用方的 12 组配对中，CPU 效率为 LibUsbDotNet 的 **2.177 倍**（中位数）。[启用方式](docs/公开API.md) · [普通管道验收和逐窗记录](benchmarks/experiments/public-pipe-iocp/README.md)
+
 ## 平台与项目
 
 Windows x64 和 x86 均通过自动化回归。上述板卡性能在 x64 上实测。当前预览包支持 Bulk 和 Interrupt 端点读写，控制传输提供同步和异步接口。[版本变更](CHANGELOG.md) · [持续读取 API 规范](docs/阶段10-API规范.md)
