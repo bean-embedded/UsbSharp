@@ -64,11 +64,12 @@ internal static class BoardLifetimeTests
         }
     }
 
-    internal static async Task CheckDeviceCompletionWaitAsync()
+    internal static async Task CheckDeviceCompletionWaitAsync(bool completionPort = false)
     {
         var path = Usb2CanFdBoard.FindSingle().DevicePath;
         await using var device = UsbDevice.Open(path);
-        device.EnableDeviceCompletionWaitExperiment();
+        if (completionPort) Check.True(device.UsesThreadPoolIo);
+        else device.EnableDeviceCompletionWaitExperiment();
         var (input, output) = BulkInBenchmarkTests.GetBoardPipes(device);
         string firmware = await ReadVersionAsync(device, input, output);
         using var cancelThird = new CancellationTokenSource();

@@ -44,6 +44,12 @@ static async Task<int> ReadOnceAsync(UsbDeviceInfo info, byte inputAddress,
 
 上例用于一次性读取。连续收发时，在循环外打开设备并选取端点，再逐笔提交。`QueryEndpoints()` 默认查询备用设置索引 0，传输要求该端点对应的设置当前已激活。关联接口的端点也交给同一个 `UsbDevice` 读写。
 
+## 普通异步管道的 Windows 线程池完成方式
+
+应用可在打开设备前调用 `AppContext.SetSwitch("UsbSharp.WinUsb.UseThreadPoolIo", true)`，也可在应用的 `runtimeconfig.json` 的 `runtimeOptions.configProperties` 中把同名布尔值设为 `true`。新打开的会话通过 Windows 线程池处理 `UsbDevice.ReadAsync` 和 `WriteAsync` 的完成包。默认会话使用事件池。
+
+成功完成包携带实际字节数。会话在解除缓冲区固定、退出设备在途计数和释放请求锁后发布结果。允许同步执行的任务续体可以在 Windows 工作线程上直接运行。应用如需特定线程，应使用自己的调度器或同步上下文。原生失败、取消、驱动超时及其部分字节数继续通过 WinUSB 终态查询处理。
+
 ## 单笔传输的契约
 
 | 调用 | 缓冲区 | 完成时可以依赖的行为 |

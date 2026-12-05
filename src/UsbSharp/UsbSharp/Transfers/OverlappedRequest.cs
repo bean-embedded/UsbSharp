@@ -20,9 +20,11 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
     private enum State { Created, Submitting, Pending, Completed }
 
     // 请求实例只在库内使用；请求锁串行化提交、取消和完成查询。
-    private readonly EventWaitHandle _event;
+    private readonly EventWaitHandle? _event;
+    private readonly PipeCompletionPort? _port;
     private readonly PipeEventPool.Slot? _slot;
-    private readonly int _length;
+    private int _length;
+    private PortOperation? _lease;
     private readonly string _operation;
     private readonly byte? _pipeId;
     private readonly UsbDevice? _unpinOwner;
@@ -31,12 +33,13 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
     private State _state;
 
     internal OverlappedRequest(ReadOnlyMemory<byte> buffer, string operation, byte? pipeId = null, UsbDevice? owner = null,
-        PipeEventPool? pool = null)
-        : base(TaskCreationOptions.RunContinuationsAsynchronously)
+        PipeEventPool? pool = null, PipeCompletionPort? port = null)
+        : base(port is not null ? TaskCreationOptions.None : TaskCreationOptions.RunContinuationsAsynchronously)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(operation);
         _length = buffer.Length;
         _operation = operation;
+        _port = port;
         _pipeId = pipeId;
 
         if (owner is not null && MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(buffer, out _))
@@ -49,11 +52,11 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
             if (_length != 0 && pin.Pointer == null)
                 throw new InvalidOperationException("非空缓冲区的 Pin 未返回有效地址。");
             _slot = pool?.Rent();
-            _event = _slot is null ? createdEvent = new ManualResetEvent(false) : _slot.Event;
+            if (port is null) _event = _slot is null ? createdEvent = new ManualResetEvent(false) : _slot.Event;
             // 尾部 1 字节仅为空传输提供有效地址，不计入 BufferLength。
             allocated = (NativeOverlapped*)NativeMemory.AllocZeroed((nuint)sizeof(NativeOverlapped) + 1);
-            // 此组件走事件通知；最低位置 1，禁止该次 I/O 再向已绑定的 IOCP 投递指针。
-            allocated->EventHandle = _event.SafeWaitHandle.DangerousGetHandle() | 1;
+            // The event backend suppresses IOCP delivery. A port-backed request leaves hEvent zero.
+            if (_event is not null) allocated->EventHandle = _event.SafeWaitHandle.DangerousGetHandle() | 1;
             _overlapped = allocated;
             _pin = pin;
         }
@@ -66,10 +69,50 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
         }
     }
 
-    internal Task<int> Completion => Task;
+    // Only array-backed IOCP operations use this constructor. Each use gets its own
+    // completion source and cancellation identity; the native address is per operation.
+    protected OverlappedRequest(string operation, byte pipeId, PipeCompletionPort port)
+    {
+        _operation = operation;
+        _pipeId = pipeId;
+        _port = port;
+    }
+
+    protected byte PortPipeId => _pipeId!.Value;
+
+    protected void PreparePortArray(ReadOnlyMemory<byte> buffer)
+    {
+        lock (this)
+        {
+            var next = new PortOperation(this);
+            var pin = buffer.Pin();
+            try { _overlapped = (NativeOverlapped*)NativeMemory.AllocZeroed((nuint)sizeof(NativeOverlapped) + 1); }
+            catch { pin.Dispose(); throw; }
+            _pin = pin;
+            _length = buffer.Length;
+            _lease = next;
+            _state = State.Created;
+        }
+    }
+
+    internal sealed class PortOperation(OverlappedRequest request) : TaskCompletionSource<int>, IThreadPoolWorkItem
+    {
+        internal OverlappedRequest Request => request;
+        internal void QueueCancellation() => request._port!.QueueCancellation(this);
+
+        public void Execute()
+        {
+            lock (request)
+            {
+                if (ReferenceEquals(request._lease, this)) request.CancelPending();
+            }
+        }
+    }
+
+    internal Task<int> Completion => _lease?.Task ?? Task;
 
     /// <summary>上层只能借用此事件注册等待，不能关闭、设置或重置它。</summary>
-    internal WaitHandle CompletionEvent => _event;
+    internal WaitHandle CompletionEvent => _event ?? throw new InvalidOperationException("Request uses an I/O completion port.");
 
     /// <summary>投递一次；立即完成时查询结果，挂起时由通知协调器调用 TryComplete。</summary>
     internal Task<int> Start(SubmitNative submit, QueryNative query)
@@ -106,7 +149,9 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
             else
             {
                 _state = State.Pending;
-                if (success)
+                // Even an inline success queues a packet unless skip-on-success is enabled.
+                // Keep OVERLAPPED and the pin alive until that packet has been consumed.
+                if (success && _port is null)
                     TryComplete(query);
             }
             return Completion;
@@ -144,7 +189,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
 
             // 通知协调器先复位再查询，避免查询后复位吞掉刚到达的最终完成信号。
             if (resetEvent)
-                _event.Reset();
+                _event!.Reset();
             // 查询抛异常时不收尾：尚不能确认原生请求结束，上层必须继续协调。
             bool success = query(_overlapped, out uint count);
             int error = success ? 0 : Marshal.GetLastPInvokeError();
@@ -163,8 +208,60 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
         }
     }
 
+    // A successful dequeued packet supplies the actual transfer length. On errors
+    // the caller still queries WinUSB to preserve partial-transfer and cancel details.
+    internal void OnPortPacket(bool hasLength, uint bytes)
+    {
+        // Unpin may synchronously call back into user code. Keep that work off the native callback.
+        if (_unpinOwner is not null)
+            ThreadPool.UnsafeQueueUserWorkItem(static p => p.request.CompletePortPacket(p.hasLength, p.bytes),
+                (request: this, hasLength, bytes), preferLocal: false);
+        else CompletePortPacket(hasLength, bytes);
+    }
+
+    private void CompletePortPacket(bool hasLength, uint bytes)
+    {
+        if (!hasLength) { OnSignal(); return; }
+        Exception? failure;
+        TaskCompletionSource<int> source;
+        lock (this)
+        {
+            if (_state != State.Pending) return;
+            failure = bytes > (uint)_length ? new InvalidDataException("异步传输完成长度超过缓冲区。") : null;
+            source = _lease ?? (TaskCompletionSource<int>)this;
+            failure = Retire(failure);
+            if (_lease is not null && failure is null && _retry is null)
+            {
+                _lease = null;
+                _token = default;
+                _cancellation = default;
+                _cancel = null;
+                _query = null;
+                _cancelAccepted = false;
+                ReturnPortArray();
+            }
+        }
+        Publish(source, bytes, failure);
+    }
+
     private void Finish(uint count, Exception? failure)
     {
+        failure = Retire(failure);
+        TaskCompletionSource<int> source = _lease ?? (TaskCompletionSource<int>)this;
+        if (_port is not null)
+        {
+            // Finish also handles synchronous submission failures and exceptional
+            // re-queries. Those paths hold request locks, so defer publishing.
+            ThreadPool.UnsafeQueueUserWorkItem(static p => Publish(p.source, p.count, p.failure),
+                (source, count, failure), preferLocal: false);
+        }
+        else Publish(source, count, failure);
+    }
+
+    private Exception? Retire(Exception? failure)
+    {
+        // Pending IOCP requests are removed by the dequeue; rejected submissions have no packet.
+        if (_port is not null && _state != State.Pending) _port.Detach(_overlapped);
         _state = State.Completed;
         StopNotifications();
         try { ReleaseResources(); }
@@ -172,10 +269,14 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
         OnReleased();
         if (_cancelAccepted && failure is UsbException { NativeErrorCode: NativeConstants.ERROR_OPERATION_ABORTED })
             failure = new OperationCanceledException("本次管道传输已取消。", failure, _token);
-        failure ??= _coordinationFailure;
-        if (failure is OperationCanceledException) SetFromTask(FailedTask(failure));
-        else if (failure is null) SetResult((int)count);
-        else SetException(failure);
+        return failure ?? _coordinationFailure;
+    }
+
+    private static void Publish(TaskCompletionSource<int> source, uint count, Exception? failure)
+    {
+        if (failure is OperationCanceledException) source.SetFromTask(FailedTask(failure));
+        else if (failure is null) source.SetResult((int)count);
+        else source.SetException(failure);
     }
 
     // 与 async 方法相同：取消任务保留原异常、令牌以及原生错误的 InnerException。
@@ -188,6 +289,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
 
     // 登记过的设备请求在解除固定后退出排空计数。
     protected virtual void OnReleased() { }
+    protected virtual void ReturnPortArray() { }
 
     private void ReleaseResources()
     {
@@ -198,7 +300,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
         try { Unpin(pin); }
         finally
         {
-            if (_slot is null) _event.Dispose();
+            if (_slot is null) _event?.Dispose();
             else _slot.Return();
         }
     }

@@ -6,6 +6,13 @@ if (!OperatingSystem.IsWindows())
     return 2;
 }
 
+if (args is ["--usb2canfd-pipe-port-cancel"])
+{
+    AppContext.SetSwitch("UsbSharp.WinUsb.UseThreadPoolIo", true);
+    await BoardLifetimeTests.CheckDeviceCompletionWaitAsync(completionPort: true);
+    return 0;
+}
+
 if (args is ["--usb2canfd-device-wait-cancel"])
 {
     await BoardLifetimeTests.CheckDeviceCompletionWaitAsync();

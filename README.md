@@ -4,12 +4,14 @@ UsbSharp 让 C# 程序通过 Windows 的 WinUSB 驱动访问 USB 设备。你可
 
 ## 安装
 
-应用的目标框架设为 `net11.0-windows`。设备的目标接口需要绑定 WinUSB 驱动。当前提供本地 NuGet 预览包 `0.1.0-preview.4`。在仓库根目录用 .NET 11 SDK 打包，然后给你的项目添加引用。
+应用的目标框架设为 `net11.0-windows`。设备的目标接口需要绑定 WinUSB 驱动。当前提供本地 NuGet 预览包 `0.1.0-preview.5`。在仓库根目录用 .NET 11 SDK 打包，然后给你的项目添加引用。
 
 ```powershell
 dotnet pack src/UsbSharp/UsbSharp/UsbSharp.csproj -c Release -o artifacts/packages
-dotnet add C:/Projects/MyApp/MyApp.csproj package UsbSharp --version 0.1.0-preview.4 --source ./artifacts/packages
+dotnet add C:/Projects/MyApp/MyApp.csproj package UsbSharp --version 0.1.0-preview.5 --source ./artifacts/packages
 ```
+
+普通 `ReadAsync` / `WriteAsync` 默认使用事件池。要启用 Windows IOCP 后端，请在第一次打开设备前调用 `AppContext.SetSwitch("UsbSharp.WinUsb.UseThreadPoolIo", true)`。每笔读写仍返回独立的 `Task<int>`。[IOCP 使用说明](docs/公开API.md#普通异步管道的-windows-线程池完成方式)
 
 ## 查找设备并读取一次
 
@@ -88,6 +90,8 @@ static async Task CopyInputAsync(UsbDevice device, UsbEndpoint input,
 在这组短报文查询中，持续读取每次约少分配 144 B，单笔读取的吞吐更高。分配含发送、接收、校验和归还，读等待从写任务返回计到应用取得应答。完整往返 P99、首次和热态排空时间见[测量说明及逐轮数据](benchmarks/experiments/public-read-session/README.md)。
 
 CAN FD 外部回环的历史对照使用 64 字节帧、5 Mbit/s 数据段和深度 4。UsbSharp 单笔异步路径为 **6,874 帧/秒、585 B/笔 USB 传输**，LibUsbDotNet 为 **6,876 帧/秒、718 B/笔**。两者使用相同的组包和校验循环，数值取各 6 个十秒窗口的中位数。[CAN FD 对照条件和原始记录](benchmarks/experiments/libusbdotnet/README.md)
+
+普通 `ReadAsync` / `WriteAsync` 支持可选的 Windows 线程池 I/O 完成方式。USB2CANFD-S 深度 4、零自旋和相同 `Task.WhenAny` 调用方的 12 组配对中，CPU 效率为 LibUsbDotNet 的 **2.177 倍**（中位数）。[启用方式](docs/公开API.md) · [普通管道验收和逐窗记录](benchmarks/experiments/public-pipe-iocp/README.md)
 
 ## 平台与项目
 

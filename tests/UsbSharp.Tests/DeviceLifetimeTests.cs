@@ -45,6 +45,15 @@ internal static unsafe class DeviceLifetimeTests
         ("System: 集中等待时第三笔单独取消，队首挂起，其余读取按序排空", () => SystemFourReadCancel(true)),
         ("System: 关闭会话等待四笔真实读取到达终态并解除固定", () => SystemFourReadClose(false)),
         ("System: 集中等待的关闭操作等待查询和解除固定", () => SystemFourReadClose(true)),
+        ("IOCP: 同步返回的读取也收割完成包，保留短读长度", PortInlineRead),
+        ("IOCP: 系统工作线程上阻塞的用户续体不能阻止另一笔公开请求完成", PortBlockedConsumer),
+        ("IOCP: 定向取消第三次读取，其他读取正常交付", () => SystemFourReadCancel(false, port: true)),
+        ("IOCP: 关闭等待真实取消完成和解除固定", () => SystemFourReadClose(false, port: true)),
+        ("IOCP: 错误包查询抛异常后重查并保留原生失败", PortQueryFailure),
+        ("IOCP: 数组提交失败后退还在途计数，下一笔切片短读仍能完成", PortArraySubmitFailure),
+        ("IOCP: 自定义 Pin 切换设置后拒绝旧端点并解除固定", PortReentrantPin),
+        ("IOCP: 已入队的取消回调在同槽重用后只认原 Task", PortLateCancelAfterReuse),
+        ("IOCP: 数组读取定向取消后，同批其他读取可继续完成或关闭排空", PortArrayCancelAndClose),
         ("AsyncPipes: 公开读写拒绝无效端点和已关闭会话", PublicValidation),
         ("AsyncPipes: 挂起读取写入指定切片并返回短读长度", ReadSlice),
         ("AsyncPipes: 写入只读切片并报告短写，不补发", WriteSlice),
@@ -1083,12 +1092,154 @@ internal static unsafe class DeviceLifetimeTests
         Check.True(fake.File.IsClosed);
     });
 
-    private static void SystemFourReadCancel(bool centralized) => WithSystemPipe((fake, server) =>
+    private static void PortInlineRead() => WithSystemPipe((fake, server) =>
+    {
+        fake.Device.EnablePipeCompletionPort();
+        for (int i = 0; i < 32; i++)
+        {
+            server.WriteByte((byte)i);
+            var read = fake.CreateRequest();
+            read.Start(pooled: true);
+            Check.Equal(1, read.Result());
+            Check.True(read.CompletedInline);
+            Check.Equal((byte)i, read.Memory.GetSpan()[0]);
+            Check.Equal(1, read.Memory.UnpinCalls);
+        }
+    }, bufferSize: 4096);
+
+    private static void PortBlockedConsumer() => WithSystemPipe((fake, server) =>
+    {
+        fake.Device.EnablePipeCompletionPort();
+        var first = fake.CreateRequest();
+        var second = fake.CreateRequest();
+        byte[] a = new byte[8], b = new byte[8];
+        var one = first.Start(pooled: true, buffer: a);
+        var two = second.Start(pooled: true, buffer: b);
+        using var entered = new ManualResetEventSlim();
+        var consumer = one.ContinueWith(_ =>
+        {
+            entered.Set();
+            Check.Equal(1, two.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult());
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        server.WriteByte(1);
+        Check.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        server.WriteByte(2);
+        Finish(consumer);
+        Check.Equal((byte)1, a[0]);
+        Check.Equal((byte)2, b[0]);
+    });
+
+    private static void PortArraySubmitFailure() => WithSystemPipe((fake, server) =>
+    {
+        fake.Device.EnablePipeCompletionPort();
+        byte[] data = [0xa1, 0xb2, 0xc3, 0xd4];
+        var rejected = fake.CreateRequest();
+        rejected.ThrowSubmit = true;
+        rejected.Start(pooled: true, buffer: data);
+        Check.Throws<InvalidOperationException>(() => rejected.Result());
+        Check.Equal(1, rejected.SubmitCalls);
+
+        var next = fake.CreateRequest();
+        next.Start(pooled: true, buffer: data.AsMemory(1, 2));
+        server.WriteByte(7);
+        Check.Equal(1, next.Result());
+        Check.True(data.AsSpan().SequenceEqual(new byte[] { 0xa1, 7, 0xc3, 0xd4 }));
+        Finish(fake.Device.DisposeAsync().AsTask());
+    });
+
+    private static void PortLateCancelAfterReuse() => WithSystemPipe((fake, server) =>
+    {
+        var pending = new Queue<IThreadPoolWorkItem>();
+        fake.Device.EnablePipeCompletionPort(pending.Enqueue);
+        using var firstToken = new CancellationTokenSource();
+        using var nextToken = new CancellationTokenSource();
+        byte[] data = new byte[8];
+        var first = fake.CreateRequest();
+        Task<int> completed = first.Start(pooled: true, buffer: data, token: firstToken.Token);
+        firstToken.Cancel();
+        var stale = (OverlappedRequest.PortOperation)pending.Dequeue();
+        server.WriteByte(7);
+        Check.Equal(1, first.Result());
+        var next = fake.CreateRequest();
+        int nativeCancels = 0;
+        var active = next.Start(pooled: true, buffer: data, token: nextToken.Token, cancel: ov =>
+        {
+            nativeCancels++;
+            return Kernel32Native.CancelIoEx(fake.File, ov);
+        });
+        nextToken.Cancel();
+        var current = (OverlappedRequest.PortOperation)pending.Dequeue();
+        Check.True(ReferenceEquals(stale.Request, current.Request));
+        Check.True(!ReferenceEquals(completed, active));
+        stale.Execute();
+        Check.Equal(0, nativeCancels);
+        Check.True(!active.IsCompleted);
+        current.Execute();
+        AssertCanceled(active, nextToken.Token);
+        Check.Equal(1, nativeCancels);
+        Check.Equal(1, completed.GetAwaiter().GetResult());
+    });
+
+    private static void PortArrayCancelAndClose() => WithSystemPipe((fake, server) =>
+    {
+        fake.Device.EnablePipeCompletionPort();
+        using var cancel = new CancellationTokenSource();
+        var head = fake.CreateRequest();
+        var canceled = fake.CreateRequest();
+        var tail = fake.CreateRequest();
+        byte[] first = new byte[8];
+        head.Start(pooled: true, buffer: first);
+        canceled.Start(pooled: true, buffer: new byte[8], token: cancel.Token);
+        tail.Start(pooled: true, buffer: new byte[8]);
+        cancel.Cancel();
+        AssertCanceled(canceled.Task!, cancel.Token);
+        Check.True(!head.Task!.IsCompleted && !tail.Task!.IsCompleted);
+        server.WriteByte(0x53);
+        Check.Equal(1, head.Result());
+        Check.Equal((byte)0x53, first[0]);
+        Finish(fake.Device.DisposeAsync().AsTask());
+        Check.Equal(995, Check.Throws<UsbException>(() => tail.Result()).NativeErrorCode);
+    });
+
+    private static void PortReentrantPin() => WithSystemPipe((fake, _) =>
+    {
+        fake.Device.EnablePipeCompletionPort();
+        var read = fake.CreateRequest();
+        read.Memory.BeforePin = () =>
+        {
+            // The setting change resumes on a different thread. Holding the lifecycle
+            // lock across user Pin would prevent that change from completing.
+            Finish(fake.Device.SetAlternateSettingCore(null, 1, (_, _) => true, (_, _) => true));
+        };
+        read.Start(pooled: true);
+        Check.Throws<InvalidOperationException>(() => read.Result());
+        Check.Equal(0, read.SubmitCalls);
+        Check.Equal(1, read.Memory.UnpinCalls);
+    });
+
+    private static void PortQueryFailure() => WithSystemPipe((fake, server) =>
+    {
+        fake.Device.EnablePipeCompletionPort();
+        var read = fake.CreateRequest();
+        var failure = new IOException("IOCP query failure");
+        int calls = 0;
+        read.BeforeQueryReturn = () => { if (Interlocked.Increment(ref calls) == 1) throw failure; };
+        read.Start(pooled: true);
+        // Error completions consult the native result. Break the pipe, then let
+        // the retry observe the real terminal error before releasing the buffer.
+        server.Dispose();
+        Check.Throws<UsbException>(() => read.Result());
+        Check.Equal(2, calls);
+        Check.Equal(1, read.Memory.UnpinCalls);
+    });
+
+    private static void SystemFourReadCancel(bool centralized, bool port = false) => WithSystemPipe((fake, server) =>
     {
         using var stop = new CancellationTokenSource();
-        if (centralized) fake.Device.EnableDeviceCompletionWaitExperiment();
-        int target = centralized ? 2 : 1;
-        Request[] reads = StartFourReads(fake, stop.Token, target);
+        if (port) fake.Device.EnablePipeCompletionPort();
+        else if (centralized) fake.Device.EnableDeviceCompletionWaitExperiment();
+        int target = centralized || port ? 2 : 1;
+        Request[] reads = StartFourReads(fake, stop.Token, target, port);
         var completionThreads = new Thread?[reads.Length];
         if (centralized)
         {
@@ -1116,10 +1267,11 @@ internal static unsafe class DeviceLifetimeTests
         }
     });
 
-    private static void SystemFourReadClose(bool centralized) => WithSystemPipe((fake, _) =>
+    private static void SystemFourReadClose(bool centralized, bool port = false) => WithSystemPipe((fake, _) =>
     {
-        if (centralized) fake.Device.EnableDeviceCompletionWaitExperiment();
-        Request[] reads = StartFourReads(fake);
+        if (port) fake.Device.EnablePipeCompletionPort();
+        else if (centralized) fake.Device.EnableDeviceCompletionWaitExperiment();
+        Request[] reads = StartFourReads(fake, port: port);
         using var queryEntered = new ManualResetEventSlim();
         using var allowQuery = new ManualResetEventSlim();
         // 暂停一笔读取的结果查询，确认关闭仍保留其缓冲区与设备句柄。
@@ -1145,7 +1297,7 @@ internal static unsafe class DeviceLifetimeTests
         Check.True(fake.File.IsClosed && fake.FreeCalls == 1);
     });
 
-    private static Request[] StartFourReads(FakeDevice fake, CancellationToken targetToken = default, int target = 1)
+    private static Request[] StartFourReads(FakeDevice fake, CancellationToken targetToken = default, int target = 1, bool port = false)
     {
         var reads = new Request[4];
         for (int i = 0; i < reads.Length; i++)
@@ -1154,7 +1306,8 @@ internal static unsafe class DeviceLifetimeTests
             reads[i].Start(token: i == target ? targetToken : default, pooled: true);
             Check.True(!reads[i].Task!.IsCompleted && reads[i].Memory.IsPinned);
         }
-        Check.Equal(4, reads.Select(read => read.SignalHandle).Distinct().Count());
+        if (port) Check.True(reads.All(read => read.SignalHandle == 0));
+        else Check.Equal(4, reads.Select(read => read.SignalHandle).Distinct().Count());
         return reads;
     }
 

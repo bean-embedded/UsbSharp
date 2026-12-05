@@ -68,6 +68,7 @@ internal sealed class CanLoopback
             device.EnableDeviceCompletionWaitExperiment();
             Console.WriteLine("NativeCompletion=device-thread");
         }
+        if (device.UsesThreadPoolIo) Console.WriteLine("NativeCompletion=windows-pool");
         byte[] descriptor = new byte[18];
         if (device.ReadDescriptor(1, 0, 0, descriptor) != 18 ||
             BinaryPrimitives.ReadUInt16LittleEndian(descriptor.AsSpan(8)) != 0x34B7 ||
