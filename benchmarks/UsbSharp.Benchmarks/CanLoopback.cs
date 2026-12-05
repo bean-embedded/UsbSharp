@@ -13,6 +13,7 @@ internal sealed class CanLoopback
     private readonly BulkTransfer _bulk;
     private readonly string _backend;
     private readonly bool _rawIo;
+    private bool _wakeScanOnCancellation;
     private Func<TaskSessionAdapter>? _openTaskSession;
     private ReusableReadSession? _readSession;
     private Func<long>? _readAlternateQueries;
@@ -84,13 +85,15 @@ internal sealed class CanLoopback
         bool rawIo = rawIoOverride ?? previous;
         if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, rawIo);
         string? deliveryMode = Environment.GetEnvironmentVariable("USBSHARP_SESSION_TASKS");
-        bool reuseResults = deliveryMode == "slot-receipt";
+        bool wakeScanOnCancellation = deliveryMode == "scan-cancel-once";
+        bool reuseResults = wakeScanOnCancellation || deliveryMode == "slot-receipt";
         bool ownerNotify = reuseResults || deliveryMode == "owner-notify";
         bool taskDelivery = ownerNotify || deliveryMode == "1";
         if (taskDelivery && (multiEndpoint || useWorkers || notifyOnce || readDepth != 4))
             throw new ArgumentException("会话交付实验需要深度 4 的异步收发循环。");
-        var loopback = new CanLoopback(Transfer, reuseResults ? "UsbSharp session slot receipt" : ownerNotify ? "UsbSharp session owner notification" : taskDelivery ? "UsbSharp session Task delivery" : multiEndpoint ? "UsbSharp multi-endpoint session" : useWorkers ? "UsbSharp synchronous workers" : "UsbSharp", rawIo,
+        var loopback = new CanLoopback(Transfer, wakeScanOnCancellation ? "UsbSharp session scan cancel once" : reuseResults ? "UsbSharp session slot receipt" : ownerNotify ? "UsbSharp session owner notification" : taskDelivery ? "UsbSharp session Task delivery" : multiEndpoint ? "UsbSharp multi-endpoint session" : useWorkers ? "UsbSharp synchronous workers" : "UsbSharp", rawIo,
             multiEndpoint ? () => CanPipeWorkers.OpenSession(device, pipes, readDepth) : useWorkers ? () => CanPipeWorkers.Open(device, pipes) : null);
+        loopback._wakeScanOnCancellation = wakeScanOnCancellation;
         if (taskDelivery) loopback._openTaskSession = () => new TaskSessionAdapter(readDepth,
             wake => SessionAdapter.Open(device, pipes, wake, readDepth), ownerNotify, reuseResults);
         if (Environment.GetEnvironmentVariable("USBSHARP_ALT_QUERY") is { } queryMode)
@@ -235,7 +238,7 @@ internal sealed class CanLoopback
             }));
 
             Task<CanRun> Measure(CanPipeWorkers? mode) => CanLoopbackStream.MeasureAsync(
-                _bulk, _backend, _rawIo, credit, seconds, window, workload, token, mode, timeline, readDepth, _readSession, notifyOnce, taskSession, _readAlternateQueries);
+                _bulk, _backend, _rawIo, credit, seconds, window, workload, token, mode, timeline, readDepth, _readSession, notifyOnce, taskSession, _readAlternateQueries, _wakeScanOnCancellation);
         }, async errors =>
         {
             if (restoreEnabled is bool enabled)
