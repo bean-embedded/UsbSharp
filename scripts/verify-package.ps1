@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $dotnet = Join-Path $root '.dotnet/dotnet.exe'
-if (!(Test-Path -LiteralPath $dotnet)) { $dotnet = (Get-Command dotnet -CommandType Application).Source }
+if (!(Test-Path -LiteralPath $dotnet)) { $dotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source }
 
 # 消费项目、唯一的包源和全新包缓存都在仓库外，保留该目录以便复查。
 $work = Join-Path ([IO.Path]::GetTempPath()) ('UsbSharp-consumer-' + [Guid]::NewGuid().ToString('N'))

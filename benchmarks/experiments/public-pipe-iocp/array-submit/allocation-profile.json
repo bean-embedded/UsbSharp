@@ -1,0 +1,107 @@
+{
+  "identity": "SpinIdentity=0 Pid=27128 UsbSharp=E52CA7BA2DA5086C8A9C90F76B31C71D0D2639F2D06C7E8087EF4CFF8A828E0F Runtime=11.0.0",
+  "sample": {
+    "SampledBytes": 22565096,
+    "Groups": [
+      {
+        "Group": "OtherDevice | PortArrayRequest",
+        "Bytes": 8623760,
+        "Ticks": 81,
+        "Percent": 38.2
+      },
+      {
+        "Group": "Benchmark | CompleteOnInvokePromise`1[System.Threading.Tasks.Task]",
+        "Bytes": 4149888,
+        "Ticks": 39,
+        "Percent": 18.4
+      },
+      {
+        "Group": "RequestStorage | System.Threading.Tasks.Task`1[System.Int32]",
+        "Bytes": 3940104,
+        "Ticks": 37,
+        "Percent": 17.5
+      },
+      {
+        "Group": "Benchmark | System.Threading.Tasks.Task[]",
+        "Bytes": 3296528,
+        "Ticks": 31,
+        "Percent": 14.6
+      },
+      {
+        "Group": "Benchmark | System.Collections.Generic.List`1[System.Object]",
+        "Bytes": 1383752,
+        "Ticks": 13,
+        "Percent": 6.1
+      },
+      {
+        "Group": "Benchmark | System.Object[]",
+        "Bytes": 1064976,
+        "Ticks": 10,
+        "Percent": 4.7
+      },
+      {
+        "Group": "NoStack | System.Text.Json.JsonEncodedText",
+        "Bytes": 106088,
+        "Ticks": 1,
+        "Percent": 0.5
+      }
+    ]
+  },
+  "result": {
+    "Backend": "UsbSharp",
+    "RawIo": false,
+    "Seconds": 12,
+    "Window": 14,
+    "Workload": {
+      "Firmware": "AUS 2.0.3 (386297c Dec  3 2026 10:50:42)",
+      "CanClockHz": 80000000,
+      "ChannelTiming": "2902001D000A00020001000C00030003000000000000"
+    },
+    "RxBlockBytes": 4096,
+    "RxDepth": 4,
+    "MaxTxBatchFrames": 7,
+    "Board": {
+      "Admitted": 83236,
+      "Completed": 83236,
+      "TxDropped": 0,
+      "Failed": 0,
+      "Received": 83236,
+      "RxDropped": 0
+    },
+    "TxConfirmed": 83236,
+    "RxVerified": 83236,
+    "Duplicates": 0,
+    "Echoes": 0,
+    "TailBytes": 0,
+    "WindowFrames": 83222,
+    "ElapsedSeconds": 12.0000485,
+    "UsbInBytes": 6657760,
+    "UsbOutBytes": 5992992,
+    "RxLatencySamples": 4096,
+    "RxMeanMilliseconds": 2.87209150390625,
+    "RxP50Milliseconds": 2.863,
+    "RxP95Milliseconds": 2.9754,
+    "RxP99Milliseconds": 3.0135,
+    "ProcessCpuMilliseconds": 1484.375,
+    "ProcessAllocatedBytes": 22473336,
+    "DrainMilliseconds": 7.3986,
+    "WindowTransfers": 45074,
+    "StopTimingMilliseconds": {
+      "TailFrames": 1.7724,
+      "FinalBoardReport": 994.9029,
+      "NotifyCancellation": 2.1515,
+      "AbortPipes": null,
+      "CollectResults": 5.2471,
+      "PostDrainCleanup": 1313.5533,
+      "DeviceClose": 4.928,
+      "Total": 2322.5552
+    },
+    "Missing": 0,
+    "FramesPerSecond": 6935.1386371480085,
+    "UsbInMiBps": 0.5291090879171759,
+    "UsbOutMiBps": 0.4762782874442653,
+    "CanPayloadMiBps": 0.42328727033374075
+  },
+  "traceSha256": "BB2EA6F74C488E41068D15DA803C7E0AA0B742DB447AA9182F7F9EBDFD0C056F",
+  "restored": "CAN0 原位定时及模式已读回，使能状态已恢复为 False。"
+}

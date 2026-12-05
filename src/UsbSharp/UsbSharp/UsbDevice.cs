@@ -593,13 +593,13 @@ namespace UsbSharp
 
         internal bool UsesThreadPoolIo => _pipePort is not null;
 
-        internal void EnablePipeCompletionPort()
+        internal void EnablePipeCompletionPort(Action<IThreadPoolWorkItem>? dispatchCancellation = null)
         {
             lock (_lifecycleSync)
             {
                 ObjectDisposedException.ThrowIf(IsDisposed, this);
                 if (_asyncEvents is not null || _pipePort is not null) throw new InvalidOperationException("Select the completion backend before the first pipe transfer.");
-                _pipePort = new PipeCompletionPort(_file!);
+                _pipePort = new PipeCompletionPort(_file!, dispatchCancellation);
             }
         }
 
@@ -630,11 +630,27 @@ namespace UsbSharp
             {
                 state = ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting, ordinaryAsync: true);
                 state.CheckReader(endpoint.PipeId);
-                lastRecovery = state.Recoveries.GetValueOrDefault(endpoint.PipeId);
                 if (isRead && buffer.IsEmpty)
                     return Task.FromResult(0);
                 if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);
                 port = registerWait is null ? _pipePort : null;
+                // Array Pin cannot re-enter the device. Keep validation and submission in this
+                // critical section. A MemoryManager may run user code, even if it exposes an array.
+                if (port is not null && !MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(buffer, out _))
+                {
+                    try
+                    {
+                        var idle = state.IdlePortRequests ??= new PortArrayRequest?[32];
+                        int index = endpoint.Number + (isRead ? 16 : 0);
+                        var request = Interlocked.Exchange(ref idle[index], null) ?? new PortArrayRequest(
+                            this, state, endpoint.PipeId, isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe", port, idle, index);
+                        request.Prepare(buffer);
+                        return request.StartWithNotifications((request, transfer, cancellationToken), PortArrayRequest.Submit,
+                            query is null ? _queryAsyncResult : BindQuery(query), null, cancellationToken, cancel);
+                    }
+                    catch (Exception ex) { return OverlappedRequest.FailedTask(ex); }
+                }
+                lastRecovery = state.Recoveries.GetValueOrDefault(endpoint.PipeId);
                 pool = port is null && registerWait is null ? (_asyncEvents ??= new PipeEventPool()) : null;
             }
 
@@ -647,6 +663,39 @@ namespace UsbSharp
                     query is null ? _queryAsyncResult : BindQuery(query), registerWait, cancellationToken, cancel);
             }
             catch (Exception ex) { return OverlappedRequest.FailedTask(ex); }
+        }
+
+        // Only request identity and drain accounting survive the native submit call.
+        // Submit runs synchronously under the lifecycle lock acquired by TransferAsyncCore.
+        private sealed class PortArrayRequest(UsbDevice owner, InterfaceState state, byte pipeId,
+            string operation, PipeCompletionPort port, PortArrayRequest?[] idle, int index)
+            : OverlappedRequest(operation, pipeId, port)
+        {
+            private bool _admitted;
+
+            internal void Prepare(ReadOnlyMemory<byte> buffer) => PreparePortArray(buffer);
+
+            protected override void ReturnPortArray() => Interlocked.CompareExchange(ref idle[index], this, null);
+
+            internal static unsafe bool Submit((PortArrayRequest Request, PipeTransferNative Transfer, CancellationToken Token) args,
+                byte* data, uint length, NativeOverlapped* overlapped)
+            {
+                args.Token.ThrowIfCancellationRequested();
+                return args.Request.SubmitLocked(args.Transfer, data, length, overlapped);
+            }
+
+            private unsafe bool SubmitLocked(PipeTransferNative transfer, byte* data, uint length, NativeOverlapped* overlapped)
+            {
+                owner.RegisterPipeRequest(state, PortPipeId);
+                _admitted = true;
+                return transfer(state.Handle, PortPipeId, data, length, null, overlapped);
+            }
+
+            protected override void OnReleased()
+            {
+                if (_admitted) owner.ReleasePipeRequest(state, PortPipeId);
+                _admitted = false;
+            }
         }
 
         // 测试可以按请求替换查询入口，正式读写共用会话创建时绑定的初始接口查询。

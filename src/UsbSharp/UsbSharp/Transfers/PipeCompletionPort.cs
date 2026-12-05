@@ -12,8 +12,17 @@ internal sealed unsafe class PipeCompletionPort : IDisposable
     private static readonly NativeIoCallback Callback = OnCompletion;
     private bool _closed;
 
-    internal PipeCompletionPort(SafeFileHandle file)
+    private readonly Action<IThreadPoolWorkItem>? _dispatchCancellation;
+
+    internal void QueueCancellation(IThreadPoolWorkItem item)
     {
+        if (_dispatchCancellation is { } dispatch) dispatch(item);
+        else ThreadPool.UnsafeQueueUserWorkItem(item, preferLocal: false);
+    }
+
+    internal PipeCompletionPort(SafeFileHandle file, Action<IThreadPoolWorkItem>? dispatchCancellation = null)
+    {
+        _dispatchCancellation = dispatchCancellation;
         if (!BindIoCompletionCallback(file, Callback, 0))
             throw new UsbException("BindIoCompletionCallback", Marshal.GetLastPInvokeError());
     }

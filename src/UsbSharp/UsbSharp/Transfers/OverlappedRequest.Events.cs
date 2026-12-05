@@ -40,7 +40,9 @@ internal unsafe partial class OverlappedRequest
                 else _slot.Attach(this);
                 token.ThrowIfCancellationRequested();
                 if (token.CanBeCanceled)
-                    _cancellation = token.UnsafeRegister(static state =>
+                    _cancellation = _lease is { } operation
+                        ? token.UnsafeRegister(static state => ((PortOperation)state!).QueueCancellation(), operation)
+                        : token.UnsafeRegister(static state =>
                         ThreadPool.UnsafeQueueUserWorkItem(static request => request.CancelPending(),
                             (OverlappedRequest)state!, preferLocal: false), this);
                 Start(state, submit, query);
