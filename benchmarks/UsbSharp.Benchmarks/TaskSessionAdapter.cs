@@ -111,15 +111,18 @@ internal sealed class TaskSessionAdapter : IDisposable
 
     internal CompletionSignal? ScanSignal { get; }
 
-    internal TaskSessionAdapter(int depth, Func<WaitHandle, MultiEndpointSession> open, bool notifyAfterScan = false, bool reuseResults = false)
+    internal FixedConsumerSignal? FixedConsumer => ScanSignal as FixedConsumerSignal;
+
+    internal TaskSessionAdapter(int depth, Func<WaitHandle, MultiEndpointSession> open, bool notifyAfterScan = false, bool reuseResults = false, bool fixedConsumer = false)
     {
-        if (notifyAfterScan || reuseResults) ScanSignal = new CompletionSignal();
+        if (fixedConsumer && !reuseResults) throw new ArgumentException("固定消费者使用槽位凭据。", nameof(fixedConsumer));
+        if (notifyAfterScan || reuseResults) ScanSignal = fixedConsumer ? new FixedConsumerSignal() : new CompletionSignal();
         _buffers = new byte[2 + depth][];
         _leases = new IRequest?[_buffers.Length];
         if (reuseResults) _results = Enumerable.Range(0, _buffers.Length).Select(i => new ResultSlot(i, ScanSignal!)).ToArray();
         _owner = new Thread(() => Run(open)) { IsBackground = true, Name = "WinUSB Task session" };
         try { _owner.Start(); _ready.Task.GetAwaiter().GetResult(); }
-        catch { if (_owner.IsAlive) _owner.Join(); _wake.Dispose(); throw; }
+        catch { if (_owner.IsAlive) _owner.Join(); _wake.Dispose(); FixedConsumer?.Dispose(); throw; }
     }
 
     internal byte[] Buffer(byte endpoint, int slot = 0) => _buffers[Index(endpoint, slot)];
@@ -265,6 +268,7 @@ internal sealed class TaskSessionAdapter : IDisposable
         Stop();
         _owner.Join();
         _wake.Dispose();
+        FixedConsumer?.Dispose();
         _ended.Task.GetAwaiter().GetResult();
     }
 }

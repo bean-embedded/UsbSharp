@@ -19,6 +19,11 @@ internal static unsafe class MultiEndpointTests
         ("槽位凭据：取消后在原生终态前拒绝归还，终态后保留令牌", () => TaskDrain(true, true)),
         ("扫描等待：检查后唯一一次取消可唤醒消费者，原生请求继续排空", () => TaskDrain(true, true, cancelBetweenCheckAndWait: true)),
         ("扫描诊断：区分内联信号、已完成排队读取和仍挂起的读取", ChannelReadCounters),
+        ("固定消费者：多次扫描合并为一次通知后仍能按序归还全部槽", FixedMergedCompletions),
+        ("固定消费者：板卡静默时外部取消唤醒并等待原生终态", () => FixedIdleDrain(false)),
+        ("固定消费者：板卡静默时统计超时唤醒并等待原生终态", () => FixedIdleDrain(true)),
+        ("固定消费者：热循环在没有完成事件时也能取消排空", () => FixedIdleDrain(false, true)),
+        ("固定消费者：热循环及尾部超时唤醒并等待未完成的写入", () => FixedIdleDrain(true, true)),
         ("槽位凭据：队首在途时交付后槽异常，下一代仍可成功", ReceiptFailure)
     ];
 
@@ -236,6 +241,111 @@ internal static unsafe class MultiEndpointTests
             cancelled.Signal();
             if (permitCompletion.IsSet) Kernel32Native.SetEvent(ov->EventHandle & ~1);
             return true;
+        }
+    }
+
+    private static void FixedMergedCompletions()
+    {
+        using var submitted = new CountdownEvent(2);
+        using var scanned = new AutoResetEvent(false);
+        nint[] handles = new nint[2];
+        int count = 0;
+        using var adapter = new TaskSessionAdapter(2, wake => new MultiEndpointSession(
+            [Pipe(0x83, 1), Pipe(0x01, 1), Pipe(0x81, 2)], _ => (Submit, Query,
+            ov => Kernel32Native.SetEvent(ov->EventHandle & ~1), () => { }), wake), reuseResults: true, fixedConsumer: true);
+        var reads = Enumerable.Range(0, 2).Select(i => adapter.Submit(0x81, i, adapter.Buffer(0x81, i), default)).ToArray();
+        var limit = TimeSpan.FromSeconds(3);
+        Check.True(submitted.Wait(limit));
+        Check.True(reads.All(r => !r.IsCompleted));
+        Check.Throws<InvalidOperationException>(() => adapter.Return(0x81, 0, reads[0]));
+        // Each barrier submit runs only after the previous scan published its signal.
+        for (int i = 0; i < reads.Length; i++)
+        {
+            Kernel32Native.SetEvent(handles[i]);
+            Check.True(SpinWait.SpinUntil(() => reads[i].IsCompleted, limit));
+            byte barrier = i == 0 ? (byte)0x01 : (byte)0x83;
+            adapter.Submit(barrier, 0, adapter.Buffer(barrier), default);
+            Check.True(scanned.WaitOne(limit));
+        }
+        Check.True(adapter.FixedConsumer!.TryWait(1000));
+        Check.True(!adapter.FixedConsumer.TryWait(0));
+        for (int i = 0; i < reads.Length; i++)
+        {
+            Check.Equal(i + 1, reads[i].GetResult());
+            adapter.Return(0x81, i, reads[i]);
+        }
+
+        bool Submit(byte* b, uint n, NativeOverlapped* ov)
+        {
+            if (count < 2) { handles[count++] = ov->EventHandle & ~1; submitted.Signal(); }
+            else scanned.Set();
+            Marshal.SetLastPInvokeError(997); return false;
+        }
+        bool Query(NativeOverlapped* ov, out uint n) { n = (uint)(Array.IndexOf(handles, ov->EventHandle & ~1) + 1); return true; }
+    }
+
+    private static void FixedIdleDrain(bool timeout, bool inWindow = false)
+    {
+        int pending = inWindow ? 6 : 5;
+        using var stop = new CancellationTokenSource();
+        using var submitted = new CountdownEvent(pending);
+        using var cancelled = new CountdownEvent(pending);
+        using var permit = new ManualResetEventSlim();
+        var handles = new System.Collections.Concurrent.ConcurrentQueue<nint>();
+        int released = 0;
+        nint firstReport = 0;
+        bool reportSent = false;
+        using var adapter = new TaskSessionAdapter(4, wake => new MultiEndpointSession(
+            [Pipe(0x83, 1) with { Capacity = 512 }, Pipe(0x01, 1) with { Capacity = 504 }, Pipe(0x81, 4)], endpoint =>
+            ((b, n, ov) => Submit(endpoint.PipeId, b, ov), Query, Cancel,
+            () => Interlocked.Increment(ref released)), wake), reuseResults: true, fixedConsumer: true);
+        byte[] sync = new byte[18];
+        sync[0] = 123; sync[8] = sync[10] = sync[16] = 1;
+        var run = adapter.FixedConsumer!.Run(() => CanLoopbackStream.MeasureAsync((_,_,_) => throw new InvalidOperationException(),
+            "fixed-test", false, CanCredits.FromReply(sync, 123), inWindow && !timeout ? 30 : 1, 14, new("fake", 80_000_000, new string('0', 44)),
+            stop.Token, readDepth: 4, taskSession: adapter, wakeScanOnCancellation: true));
+        try
+        {
+            Check.True(submitted.Wait(TimeSpan.FromSeconds(3)), "在途请求没有全部进入原生层。");
+            if (!timeout) stop.Cancel();
+            Check.True(cancelled.Wait(TimeSpan.FromSeconds(7)));
+            Check.True(!run.IsCompleted && Volatile.Read(ref released) == (inWindow ? 1 : 0));
+        }
+        finally
+        {
+            permit.Set();
+            foreach (var handle in handles) Kernel32Native.SetEvent(handle);
+        }
+        void Finish() => run.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+        if (timeout) Check.Equal(inWindow ? "测量结束后 OUT 仍未完成。" : "等待周期统计超时。", Check.Throws<TimeoutException>(Finish).Message);
+        else Check.Throws<OperationCanceledException>(Finish);
+        Check.Equal(pending + (inWindow ? 1 : 0), released);
+
+        bool Submit(byte pipe, byte* b, NativeOverlapped* ov)
+        {
+            if (inWindow && pipe == 0x83 && !reportSent)
+            {
+                reportSent = true;
+                firstReport = (nint)ov;
+                var report = new Span<byte>(b, 48);
+                report.Clear();
+                report[0] = 0x44; report[1] = 0x43; report[2] = 2; report[3] = 1; report[4] = 48;
+                report[6] = 123; report[10] = 1; report[14] = 2; report[16] = 30;
+                return true;
+            }
+            handles.Enqueue(ov->EventHandle & ~1); submitted.Signal();
+            Marshal.SetLastPInvokeError(997); return false;
+        }
+        bool Cancel(NativeOverlapped* ov)
+        {
+            cancelled.Signal();
+            if (permit.IsSet) Kernel32Native.SetEvent(ov->EventHandle & ~1);
+            return true;
+        }
+        bool Query(NativeOverlapped* ov, out uint n)
+        {
+            if ((nint)ov == firstReport) { firstReport = 0; n = 48; return true; }
+            n = 0; Marshal.SetLastPInvokeError(995); return false;
         }
     }
 

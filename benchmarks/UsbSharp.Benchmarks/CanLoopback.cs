@@ -85,17 +85,18 @@ internal sealed class CanLoopback
         bool rawIo = rawIoOverride ?? previous;
         if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, rawIo);
         string? deliveryMode = Environment.GetEnvironmentVariable("USBSHARP_SESSION_TASKS");
-        bool wakeScanOnCancellation = deliveryMode == "scan-cancel-once";
+        bool fixedConsumer = deliveryMode == "fixed-consumer";
+        bool wakeScanOnCancellation = fixedConsumer || deliveryMode == "scan-cancel-once";
         bool reuseResults = wakeScanOnCancellation || deliveryMode == "slot-receipt";
         bool ownerNotify = reuseResults || deliveryMode == "owner-notify";
         bool taskDelivery = ownerNotify || deliveryMode == "1";
         if (taskDelivery && (multiEndpoint || useWorkers || notifyOnce || readDepth != 4))
             throw new ArgumentException("会话交付实验需要深度 4 的异步收发循环。");
-        var loopback = new CanLoopback(Transfer, wakeScanOnCancellation ? "UsbSharp session scan cancel once" : reuseResults ? "UsbSharp session slot receipt" : ownerNotify ? "UsbSharp session owner notification" : taskDelivery ? "UsbSharp session Task delivery" : multiEndpoint ? "UsbSharp multi-endpoint session" : useWorkers ? "UsbSharp synchronous workers" : "UsbSharp", rawIo,
+        var loopback = new CanLoopback(Transfer, fixedConsumer ? "UsbSharp session fixed consumer" : wakeScanOnCancellation ? "UsbSharp session scan cancel once" : reuseResults ? "UsbSharp session slot receipt" : ownerNotify ? "UsbSharp session owner notification" : taskDelivery ? "UsbSharp session Task delivery" : multiEndpoint ? "UsbSharp multi-endpoint session" : useWorkers ? "UsbSharp synchronous workers" : "UsbSharp", rawIo,
             multiEndpoint ? () => CanPipeWorkers.OpenSession(device, pipes, readDepth) : useWorkers ? () => CanPipeWorkers.Open(device, pipes) : null);
         loopback._wakeScanOnCancellation = wakeScanOnCancellation;
         if (taskDelivery) loopback._openTaskSession = () => new TaskSessionAdapter(readDepth,
-            wake => SessionAdapter.Open(device, pipes, wake, readDepth), ownerNotify, reuseResults);
+            wake => SessionAdapter.Open(device, pipes, wake, readDepth), ownerNotify, reuseResults, fixedConsumer);
         if (Environment.GetEnvironmentVariable("USBSHARP_ALT_QUERY") is { } queryMode)
         {
             if (queryMode is not ("native" or "reuse")) throw new ArgumentException("未知的备用设置实验模式。");
@@ -229,6 +230,7 @@ internal sealed class CanLoopback
             await Enable(true);
             var workload = new CanWorkload(firmware, clock, Convert.ToHexString(loop));
             using var taskSession = _openTaskSession?.Invoke();
+            if (taskSession?.FixedConsumer is { } consumer) return await consumer.Run(() => Measure(null));
             if (_createWorkers is null) return await Measure(null);
             var workers = _createWorkers();
             return await CanCleanup.RunAsync(() => Measure(workers), errors => errors.TryAsync("恢复管道超时", () =>
