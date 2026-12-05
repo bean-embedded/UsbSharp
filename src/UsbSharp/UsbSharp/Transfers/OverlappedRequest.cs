@@ -20,7 +20,8 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
     private enum State { Created, Submitting, Pending, Completed }
 
     // 请求实例只在库内使用；请求锁串行化提交、取消和完成查询。
-    private readonly EventWaitHandle _event;
+    private readonly EventWaitHandle? _event;
+    private readonly PipeCompletionPort? _port;
     private readonly PipeEventPool.Slot? _slot;
     private readonly int _length;
     private readonly string _operation;
@@ -31,12 +32,13 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
     private State _state;
 
     internal OverlappedRequest(ReadOnlyMemory<byte> buffer, string operation, byte? pipeId = null, UsbDevice? owner = null,
-        PipeEventPool? pool = null)
+        PipeEventPool? pool = null, PipeCompletionPort? port = null)
         : base(TaskCreationOptions.RunContinuationsAsynchronously)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(operation);
         _length = buffer.Length;
         _operation = operation;
+        _port = port;
         _pipeId = pipeId;
 
         if (owner is not null && MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(buffer, out _))
@@ -49,17 +51,18 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
             if (_length != 0 && pin.Pointer == null)
                 throw new InvalidOperationException("非空缓冲区的 Pin 未返回有效地址。");
             _slot = pool?.Rent();
-            _event = _slot is null ? createdEvent = new ManualResetEvent(false) : _slot.Event;
+            if (port is null) _event = _slot is null ? createdEvent = new ManualResetEvent(false) : _slot.Event;
             // 尾部 1 字节仅为空传输提供有效地址，不计入 BufferLength。
-            allocated = (NativeOverlapped*)NativeMemory.AllocZeroed((nuint)sizeof(NativeOverlapped) + 1);
-            // 此组件走事件通知；最低位置 1，禁止该次 I/O 再向已绑定的 IOCP 投递指针。
-            allocated->EventHandle = _event.SafeWaitHandle.DangerousGetHandle() | 1;
+            if (port is not null) allocated = port.RentStorage(this);
+            if (allocated == null) allocated = (NativeOverlapped*)NativeMemory.AllocZeroed((nuint)sizeof(NativeOverlapped) + 1);
+            // The event backend suppresses IOCP delivery. A port-backed request leaves hEvent zero.
+            if (_event is not null) allocated->EventHandle = _event.SafeWaitHandle.DangerousGetHandle() | 1;
             _overlapped = allocated;
             _pin = pin;
         }
         catch
         {
-            NativeMemory.Free(allocated);
+            if (port?.ReturnStorage(allocated) != true) NativeMemory.Free(allocated);
             try { _slot?.Return(); createdEvent?.Dispose(); }
             finally { Unpin(pin); }
             throw;
@@ -69,7 +72,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
     internal Task<int> Completion => Task;
 
     /// <summary>上层只能借用此事件注册等待，不能关闭、设置或重置它。</summary>
-    internal WaitHandle CompletionEvent => _event;
+    internal WaitHandle CompletionEvent => _event ?? throw new InvalidOperationException("Request uses an I/O completion port.");
 
     /// <summary>投递一次；立即完成时查询结果，挂起时由通知协调器调用 TryComplete。</summary>
     internal Task<int> Start(SubmitNative submit, QueryNative query)
@@ -106,7 +109,9 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
             else
             {
                 _state = State.Pending;
-                if (success)
+                // Even an inline success queues a packet unless skip-on-success is enabled.
+                // Keep OVERLAPPED and the pin alive until that packet has been consumed.
+                if (success && _port is null)
                     TryComplete(query);
             }
             return Completion;
@@ -144,7 +149,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
 
             // 通知协调器先复位再查询，避免查询后复位吞掉刚到达的最终完成信号。
             if (resetEvent)
-                _event.Reset();
+                _event!.Reset();
             // 查询抛异常时不收尾：尚不能确认原生请求结束，上层必须继续协调。
             bool success = query(_overlapped, out uint count);
             int error = success ? 0 : Marshal.GetLastPInvokeError();
@@ -163,8 +168,33 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
         }
     }
 
+    // A successful dequeued packet supplies the actual transfer length. On errors
+    // the caller still queries WinUSB to preserve partial-transfer and cancel details.
+    internal void OnPortPacket(bool hasLength, uint bytes)
+    {
+        // A user-defined Unpin may synchronously wait for another request. Keep the
+        // port worker available to collect that request, even on another endpoint.
+        if (_unpinOwner is not null)
+            ThreadPool.UnsafeQueueUserWorkItem(static p => p.request.CompletePortPacket(p.hasLength, p.bytes),
+                (request: this, hasLength, bytes), preferLocal: false);
+        else CompletePortPacket(hasLength, bytes);
+    }
+
+    private void CompletePortPacket(bool hasLength, uint bytes)
+    {
+        lock (this)
+        {
+            if (_state != State.Pending) return;
+            if (!hasLength) { OnSignal(); return; }
+            if (bytes > (uint)_length) Finish(0, new InvalidDataException("异步传输完成长度超过缓冲区。"));
+            else Finish(bytes, null);
+        }
+    }
+
     private void Finish(uint count, Exception? failure)
     {
+        // Pending IOCP requests are removed by the dequeue; rejected submissions have no packet.
+        if (_port is not null && _state != State.Pending) _port.Detach(_overlapped);
         _state = State.Completed;
         StopNotifications();
         try { ReleaseResources(); }
@@ -191,14 +221,14 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
 
     private void ReleaseResources()
     {
-        NativeMemory.Free(_overlapped);
+        if (_port?.ReturnStorage(_overlapped) != true) NativeMemory.Free(_overlapped);
         _overlapped = null;
         MemoryHandle pin = _pin;
         _pin = default;
         try { Unpin(pin); }
         finally
         {
-            if (_slot is null) _event.Dispose();
+            if (_slot is null) _event?.Dispose();
             else _slot.Return();
         }
     }

@@ -49,6 +49,7 @@ namespace UsbSharp
         // 每个在途同步请求独占事件，完成后会话保留至多四个供后续请求使用。
         private Stack<ManualResetEvent>? _idleSyncEvents;
         private PipeEventPool? _asyncEvents;
+        private PipeCompletionPort? _pipePort;
         private int _activeRequests;
         private TaskCompletionSource? _requestsDrained;
 
@@ -584,12 +585,22 @@ namespace UsbSharp
             return WinUsbNative.WinUsb_GetOverlappedResult(_interfaceHandle, overlapped, out count, wait: false);
         }
 
+        internal void EnablePipeCompletionPortExperiment(bool packetLengths = false, bool reuseStorage = false)
+        {
+            lock (_lifecycleSync)
+            {
+                ObjectDisposedException.ThrowIf(IsDisposed, this);
+                if (_asyncEvents is not null || _pipePort is not null) throw new InvalidOperationException("Select the completion backend before the first pipe transfer.");
+                _pipePort = new PipeCompletionPort(_file!, packetLengths, reuseStorage);
+            }
+        }
+
         internal void EnableDeviceCompletionWaitExperiment()
         {
             lock (_lifecycleSync)
             {
                 ObjectDisposedException.ThrowIf(IsDisposed, this);
-                if (_asyncEvents is not null) throw new InvalidOperationException("请在第一次异步管道传输前选择等待方式。");
+                if (_asyncEvents is not null || _pipePort is not null) throw new InvalidOperationException("请在第一次异步管道传输前选择等待方式。");
                 _asyncEvents = new PipeEventPool(new DeviceCompletionWait());
             }
         }
@@ -606,6 +617,7 @@ namespace UsbSharp
             InterfaceState state;
             PipeRecovery? lastRecovery;
             PipeEventPool? pool;
+            PipeCompletionPort? port;
             lock (_lifecycleSync)
             {
                 state = ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting, ordinaryAsync: true);
@@ -614,14 +626,15 @@ namespace UsbSharp
                 if (isRead && buffer.IsEmpty)
                     return Task.FromResult(0);
                 if (isRead) ValidateRawReadLocked(state, endpoint, buffer.Length);
-                pool = registerWait is null ? (_asyncEvents ??= new PipeEventPool()) : null;
+                port = registerWait is null ? _pipePort : null;
+                pool = port is null && registerWait is null ? (_asyncEvents ??= new PipeEventPool()) : null;
             }
 
             // Pin 可重入设备，因此提交时再核对端点、策略和关闭状态。
             try
             {
                 var request = new PipeSubmission(this, state, endpoint, lastRecovery, transfer, cancellationToken,
-                    buffer, isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe", pool);
+                    buffer, isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe", pool, port);
                 return request.StartWithNotifications(request, PipeSubmission.Submit,
                     query is null ? _queryAsyncResult : BindQuery(query), registerWait, cancellationToken, cancel);
             }
@@ -634,8 +647,8 @@ namespace UsbSharp
 
         private sealed class PipeSubmission(UsbDevice device, InterfaceState state, UsbEndpoint endpoint,
             PipeRecovery? lastRecovery, PipeTransferNative transfer, CancellationToken token,
-            ReadOnlyMemory<byte> buffer, string operation, PipeEventPool? pool)
-            : OverlappedRequest(buffer, operation, endpoint.PipeId, device, pool)
+            ReadOnlyMemory<byte> buffer, string operation, PipeEventPool? pool, PipeCompletionPort? port)
+            : OverlappedRequest(buffer, operation, endpoint.PipeId, device, pool, port)
         {
             private readonly UsbDevice _device = device;
             private bool _admitted;
@@ -806,6 +819,7 @@ namespace UsbSharp
                 }
                 finally
                 {
+                    _pipePort?.Dispose();
                     _asyncEvents?.Dispose();
                     if (_idleSyncEvents is { } idle)
                         while (idle.TryPop(out var pipeEvent)) pipeEvent.Dispose();

@@ -6,6 +6,13 @@ if (!OperatingSystem.IsWindows())
     return 2;
 }
 
+if (args is ["--usb2canfd-pipe-port-cancel"] or ["--usb2canfd-pipe-port-length-cancel"] or ["--usb2canfd-pipe-port-storage-cancel"])
+{
+    await BoardLifetimeTests.CheckDeviceCompletionWaitAsync(completionPort: true, packetLengths: args[0] != "--usb2canfd-pipe-port-cancel",
+        reuseStorage: args[0].Contains("-storage-"));
+    return 0;
+}
+
 if (args is ["--usb2canfd-device-wait-cancel"])
 {
     await BoardLifetimeTests.CheckDeviceCompletionWaitAsync();
