@@ -4,12 +4,14 @@ UsbSharp 让 C# 程序通过 Windows 的 WinUSB 驱动访问 USB 设备。你可
 
 ## 安装
 
-应用的目标框架设为 `net11.0-windows`。设备的目标接口需要绑定 WinUSB 驱动。当前提供本地 NuGet 预览包 `0.1.0-preview.4`。在仓库根目录用 .NET 11 SDK 打包，然后给你的项目添加引用。
+应用的目标框架设为 `net11.0-windows`。设备的目标接口需要绑定 WinUSB 驱动。当前提供本地 NuGet 预览包 `0.1.0-preview.5`。在仓库根目录用 .NET 11 SDK 打包，然后给你的项目添加引用。
 
 ```powershell
 dotnet pack src/UsbSharp/UsbSharp/UsbSharp.csproj -c Release -o artifacts/packages
-dotnet add C:/Projects/MyApp/MyApp.csproj package UsbSharp --version 0.1.0-preview.4 --source ./artifacts/packages
+dotnet add C:/Projects/MyApp/MyApp.csproj package UsbSharp --version 0.1.0-preview.5 --source ./artifacts/packages
 ```
+
+普通 `ReadAsync` / `WriteAsync` 默认使用事件池。要启用 Windows IOCP 后端，请在第一次打开设备前调用 `AppContext.SetSwitch("UsbSharp.WinUsb.UseThreadPoolIo", true)`。每笔读写仍返回独立的 `Task<int>`。[IOCP 使用说明](docs/公开API.md#普通异步管道的-windows-线程池完成方式)
 
 ## 查找设备并读取一次
 
