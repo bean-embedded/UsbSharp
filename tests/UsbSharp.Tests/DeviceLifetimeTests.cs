@@ -14,7 +14,10 @@ internal static unsafe class DeviceLifetimeTests
     [
         ("Recovery: Pin 期间已恢复管道，旧投递被拒绝", RecoverDuringPin),
         ("Policies: Pin 期间启用 RAW_IO，投递前按最新约束校验", RawIoDuringPin),
-        ("Settings: Pin 期间切换并切回也不会投递旧快照", SwitchDuringPin),
+        ("Settings: Pin 期间切换并切回也不会投递旧快照", () => SwitchDuringPin(false)),
+        ("Settings: 缓存命中后 Pin 期间切换再切回仍拒绝旧端点", () => SwitchDuringPin(true)),
+        ("Settings: 单设置接口在原生确认成功后才复用", CacheAfterConfirmation),
+        ("Settings: 多设置或未枚举接口逐笔查询", QueryWithoutSingleSetting),
         ("Concurrency: IN/OUT 并发准备并逆序完成，各自保留结果", ConcurrentPipes),
         ("Concurrency: 同一管道的超时设置可在两次请求投递之间执行", PolicyBetweenSubmissions),
         ("Concurrency: 配置 OUT 超时期间 IN 请求可报告失败", CompletionDuringPolicy),
@@ -346,9 +349,55 @@ internal static unsafe class DeviceLifetimeTests
         Check.Equal(1, request.Memory.UnpinCalls);
     }
 
-    private static void SwitchDuringPin()
+    private static UsbSharp.Descriptors.UsbConfigurationDescriptor SettingDescriptor(byte number, params byte[] settings)
+    {
+        List<byte> bytes = [9, 2, (byte)(9 + settings.Length * 23), 0, 1, 1, 0, 0x80, 50];
+        foreach (byte setting in settings)
+            bytes.AddRange([9, 4, number, setting, 2, 0xff, 0, 0, 0,
+                7, 5, 0x81, 2, 64, 0, 0, 7, 5, 0x02, 2, 64, 0, 0]);
+        return UsbSharp.Descriptors.UsbConfigurationDescriptor.Parse(bytes.ToArray());
+    }
+
+    private static void CacheAfterConfirmation()
     {
         using var fake = new FakeDevice();
+        fake.Device.ConfigureAlternateQueryExperiment(SettingDescriptor(0, 7), count: true);
+        Request request = fake.CreateRequest();
+        bool Failed(nint handle, out byte setting) { setting = 7; Marshal.SetLastPInvokeError(31); return false; }
+        bool Mismatch(nint handle, out byte setting) { setting = 1; return true; }
+        Check.Throws<UsbException>(() => request.Start(empty: true, current: Failed));
+        Check.Throws<InvalidOperationException>(() => request.Start(empty: true, current: Mismatch));
+        Check.Equal(0, request.Start(empty: true).GetAwaiter().GetResult());
+        // 同一接口的 OUT 命中 IN 确认的设置，命中后仍通过正常提交流程。
+        Request write = fake.CreateRequest();
+        write.Start(isRead: false, current: Failed);
+        write.Complete();
+        Check.Equal(3, write.Result());
+        Check.Equal(3L, fake.Device.ReadAlternateQueryCount());
+    }
+
+    private static void QueryWithoutSingleSetting()
+    {
+        foreach (var descriptor in new[] { SettingDescriptor(0, 7, 1), SettingDescriptor(1, 7) })
+        {
+            using var fake = new FakeDevice();
+            fake.Device.ConfigureAlternateQueryExperiment(descriptor, count: true);
+            Request request = fake.CreateRequest();
+            request.Start(empty: true).GetAwaiter().GetResult();
+            bool Changed(nint h, out byte setting) { setting = 1; return true; }
+            Check.Throws<InvalidOperationException>(() => request.Start(empty: true, current: Changed));
+            Check.Equal(2L, fake.Device.ReadAlternateQueryCount());
+        }
+    }
+
+    private static void SwitchDuringPin(bool reuse)
+    {
+        using var fake = new FakeDevice();
+        if (reuse)
+        {
+            fake.Device.ConfigureAlternateQueryExperiment(SettingDescriptor(0, 7), count: true);
+            fake.CreateRequest().Start(empty: true).GetAwaiter().GetResult();
+        }
         Request request = fake.CreateRequest();
         request.Memory.BeforePin = () =>
         {
@@ -361,6 +410,13 @@ internal static unsafe class DeviceLifetimeTests
         Check.Throws<InvalidOperationException>(() => request.Result());
         Check.Equal(0, request.SubmitCalls);
         Check.Equal(1, request.Memory.UnpinCalls);
+        if (reuse)
+        {
+            Check.Equal(1, fake.SettingCalls);
+            fake.RefreshEndpoints();
+            fake.CreateRequest().Start(empty: true).GetAwaiter().GetResult();
+            Check.Equal(2, fake.SettingCalls);
+        }
     }
 
     private static void ConcurrentPipes()
@@ -1145,12 +1201,19 @@ internal static unsafe class DeviceLifetimeTests
             Device = UsbDevice.OpenCore("lifetime-test", _ => File,
                 (SafeFileHandle opened, out nint handle) => { handle = 456; return true; },
                 Free, SystemIo ? null : Cancel, getReadPolicy ?? Check.RawIoDisabled);
+            (Input, Output) = QueryEndpoints();
+        }
+
+        internal void RefreshEndpoints() => (Input, Output) = QueryEndpoints();
+
+        private (UsbEndpoint, UsbEndpoint) QueryEndpoints()
+        {
             var endpoints = Device.QueryEndpointsCore(0,
                 (nint handle, byte index, out UsbInterfaceDescriptor descriptor) =>
                 { descriptor = new() { AlternateSetting = 7, NumEndpoints = 2 }; return true; },
                 (nint handle, byte setting, byte index, out WinUsbPipeInformation pipe) =>
                 { pipe = new() { PipeType = UsbPipeType.Bulk, PipeId = index == 0 ? (byte)0x81 : (byte)0x02 }; return true; });
-            Input = endpoints[0]; Output = endpoints[1];
+            return (endpoints[0], endpoints[1]);
         }
 
         internal Request CreateRequest() { var request = new Request(this); _requests.Add(request); return request; }
@@ -1225,9 +1288,9 @@ internal static unsafe class DeviceLifetimeTests
         private int _completionSent;
 
         internal Task<int> Start(bool empty = false, bool isRead = true, UsbEndpoint? endpoint = null,
-            ReadOnlyMemory<byte>? buffer = null, CancellationToken token = default, OverlappedRequest.CancelNative? cancel = null, bool pooled = false)
+            ReadOnlyMemory<byte>? buffer = null, CancellationToken token = default, OverlappedRequest.CancelNative? cancel = null, bool pooled = false, UsbDevice.GetCurrentSetting? current = null)
             => Task = owner.Device.TransferAsyncCore(endpoint ?? (isRead ? owner.Input : owner.Output),
-                buffer ?? (empty ? Memory.Memory[..0] : Memory.Memory), isRead, owner.GetCurrent, Submit, Query, pooled ? null : Register, token, cancel);
+                buffer ?? (empty ? Memory.Memory[..0] : Memory.Memory), isRead, current ?? owner.GetCurrent, Submit, Query, pooled ? null : Register, token, cancel);
 
         private RegisteredWaitHandle Register(WaitHandle handle, WaitOrTimerCallback callback, object state)
         {

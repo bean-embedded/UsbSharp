@@ -118,7 +118,7 @@ internal static class CanLoopbackStream
     }
 
     internal static async Task<CanRun> MeasureAsync(CanLoopback.BulkTransfer bulk, string backend, bool rawIo,
-        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null, StopTimeline? timeline = null, int readDepth = 1, ReusableReadSession? session = null, bool notifyOnce = false, TaskSessionAdapter? taskSession = null)
+        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null, StopTimeline? timeline = null, int readDepth = 1, ReusableReadSession? session = null, bool notifyOnce = false, TaskSessionAdapter? taskSession = null, Func<long>? readAlternateQueries = null)
     {
         if (readDepth is not (1 or 4) || (workers is { Session: null } && readDepth != 1))
             throw new ArgumentOutOfRangeException(nameof(readDepth));
@@ -211,6 +211,7 @@ internal static class CanLoopbackStream
 #if USBSHARP_CPU_PROFILE
             JetBrains.Profiler.Api.MeasureProfiler.StartCollectingData();
 #endif
+            long queriesBefore = readAlternateQueries?.Invoke() ?? 0;
             long allocationBaseline = GC.GetTotalAllocatedBytes(precise: true);
             var cpuBaseline = process.TotalProcessorTime;
             BenchmarkEvents.Log.WindowStart();
@@ -239,6 +240,8 @@ internal static class CanLoopbackStream
                     allocated = GC.GetTotalAllocatedBytes(precise: true) - allocationBaseline;
                     cpuMilliseconds = (process.TotalProcessorTime - cpuBaseline).TotalMilliseconds;
                     probe?.Report(windowTransfers);
+                    if (readAlternateQueries is not null)
+                        Console.WriteLine($"AlternateQueries Before={queriesBefore} Window={readAlternateQueries() - queriesBefore}");
 #if USBSHARP_CPU_PROFILE
                     JetBrains.Profiler.Api.MeasureProfiler.StopCollectingData();
 #endif

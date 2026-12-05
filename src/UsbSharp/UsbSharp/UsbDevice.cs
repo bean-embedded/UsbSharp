@@ -437,7 +437,7 @@ namespace UsbSharp
 
         // 管道策略对两个方向都适用，此时 isRead 为 null。
         private InterfaceState ValidatePipeEndpointLocked(UsbEndpoint endpoint, bool? isRead,
-            GetCurrentSetting getCurrentSetting, bool allowRecovery = false)
+            GetCurrentSetting getCurrentSetting, bool allowRecovery = false, bool ordinaryAsync = false)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
             ArgumentNullException.ThrowIfNull(endpoint);
@@ -453,11 +453,15 @@ namespace UsbSharp
 
             InterfaceState state = GetInterfaceStateLocked(endpoint.AssociatedInterfaceIndex);
             state.CheckEndpoint(endpoint, allowRecovery);
+            bool single = ordinaryAsync && _singleAlternates?[endpoint.InterfaceNumber] == endpoint.AlternateSetting;
+            if (single && state.ConfirmedGeneration == state.Generation) return state;
+            if (ordinaryAsync && _countAlternateQueries) _alternateQueries++;
             if (!getCurrentSetting(state.Handle, out byte currentSetting))
                 throw new UsbException("WinUsb_GetCurrentAlternateSetting", Marshal.GetLastPInvokeError(), endpoint.PipeId);
             // QueryEndpoints 使用枚举索引；这里比较描述符里的设置值，而不是枚举索引。
             if (endpoint.AlternateSetting != currentSetting)
                 throw new InvalidOperationException($"端点属于设置 {endpoint.AlternateSetting}，当前激活的是 {currentSetting}。");
+            if (single) state.ConfirmedGeneration = state.Generation;
             return state;
         }
 
@@ -604,7 +608,7 @@ namespace UsbSharp
             PipeEventPool? pool;
             lock (_lifecycleSync)
             {
-                state = ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting);
+                state = ValidatePipeEndpointLocked(endpoint, isRead, getCurrentSetting, ordinaryAsync: true);
                 state.CheckReader(endpoint.PipeId);
                 lastRecovery = state.Recoveries.GetValueOrDefault(endpoint.PipeId);
                 if (isRead && buffer.IsEmpty)
