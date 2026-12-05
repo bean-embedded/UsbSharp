@@ -1,20 +1,108 @@
+using System.Runtime.ExceptionServices;
+
 namespace UsbSharp.Benchmarks;
 
 // 只有所有者线程操作原生会话。调用方处理完结果后显式归还槽。
 internal sealed class TaskSessionAdapter : IDisposable
 {
-    private sealed class Request(int index, int length, CancellationToken token)
-        : TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+    internal interface IRequest
     {
-        internal readonly int Index = index;
-        internal readonly int Length = length;
-        internal readonly CancellationToken Token = token;
+        int Index { get; }
+        int Length { get; }
+        CancellationToken Token { get; }
+        void SetResult(int count);
+        void SetCanceled(CancellationToken token);
+        bool TrySetException(Exception error);
+    }
+
+    private sealed class Request(int index, int length, CancellationToken token)
+        : TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously), IRequest
+    {
+        public int Index { get; } = index;
+        public int Length { get; } = length;
+        public CancellationToken Token { get; } = token;
+    }
+
+    // 仅所有者线程发布结果。负代数表示在途，正代数表示终态，归还后置零。
+    internal sealed class ResultSlot(int index, CompletionSignal signal) : IRequest
+    {
+        public int Index { get; } = index;
+        public int Length { get; private set; }
+        public CancellationToken Token { get; private set; }
+        internal CompletionSignal Signal => signal;
+        private long _generation, _state;
+        private int _count;
+        private ExceptionDispatchInfo? _error;
+
+        internal Receipt Begin(int length, CancellationToken token)
+        {
+            long generation = checked(++_generation);
+            Length = length;
+            Token = token;
+            Volatile.Write(ref _state, -generation);
+            return new(this, generation);
+        }
+
+        public void SetResult(int count)
+        {
+            _count = count;
+            Volatile.Write(ref _state, _generation);
+        }
+
+        public void SetCanceled(CancellationToken token) => TrySetException(new OperationCanceledException(token));
+        public bool TrySetException(Exception error)
+        {
+            if (Volatile.Read(ref _state) >= 0) return false;
+            _error = ExceptionDispatchInfo.Capture(error);
+            Volatile.Write(ref _state, _generation);
+            return true;
+        }
+
+        internal bool IsCompleted(long generation)
+        {
+            long state = Volatile.Read(ref _state);
+            if (state == generation) return true;
+            if (state == -generation) return false;
+            throw new InvalidOperationException("凭据不属于该槽当前的请求。");
+        }
+
+        internal int Result(long generation)
+        {
+            if (!IsCompleted(generation)) throw new InvalidOperationException("本次请求尚未结束。");
+            _error?.Throw();
+            return _count;
+        }
+
+        internal void ThrowIfFailed(long generation)
+        {
+            if (IsCompleted(generation)) _error?.Throw();
+        }
+
+        internal void Release()
+        {
+            Volatile.Write(ref _state, 0);
+            _error = null;
+            Token = default;
+        }
+    }
+
+    // 单消费者持有从提交到消费结束的凭据。槽引用同时标识会话和槽号。
+    internal readonly record struct Receipt(ResultSlot Slot, long Generation)
+    {
+        internal bool IsCompleted => Slot.IsCompleted(Generation);
+        internal int Result() => Slot.Result(Generation);
+        internal async Task<int> WaitAsync(CancellationToken token)
+        {
+            while (!IsCompleted) await Slot.Signal.WaitAsync(token);
+            return Result();
+        }
     }
 
     private readonly object _gate = new();
     private readonly AutoResetEvent _wake = new(false);
-    private readonly Queue<Request> _queue = new();
-    private readonly Request?[] _leases;
+    private readonly Queue<IRequest> _queue = new();
+    private readonly IRequest?[] _leases;
+    private readonly ResultSlot[]? _results;
     private readonly byte[][] _buffers;
     private readonly Thread _owner;
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -23,11 +111,12 @@ internal sealed class TaskSessionAdapter : IDisposable
 
     internal CompletionSignal? ScanSignal { get; }
 
-    internal TaskSessionAdapter(int depth, Func<WaitHandle, MultiEndpointSession> open, bool notifyAfterScan = false)
+    internal TaskSessionAdapter(int depth, Func<WaitHandle, MultiEndpointSession> open, bool notifyAfterScan = false, bool reuseResults = false)
     {
-        if (notifyAfterScan) ScanSignal = new CompletionSignal();
+        if (notifyAfterScan || reuseResults) ScanSignal = new CompletionSignal();
         _buffers = new byte[2 + depth][];
-        _leases = new Request?[_buffers.Length];
+        _leases = new IRequest?[_buffers.Length];
+        if (reuseResults) _results = Enumerable.Range(0, _buffers.Length).Select(i => new ResultSlot(i, ScanSignal!)).ToArray();
         _owner = new Thread(() => Run(open)) { IsBackground = true, Name = "WinUSB Task session" };
         try { _owner.Start(); _ready.Task.GetAwaiter().GetResult(); }
         catch { if (_owner.IsAlive) _owner.Join(); _wake.Dispose(); throw; }
@@ -43,7 +132,7 @@ internal sealed class TaskSessionAdapter : IDisposable
         _ => throw new ArgumentOutOfRangeException(nameof(slot))
     };
 
-    internal Task<int> Submit(byte endpoint, int slot, Memory<byte> buffer, CancellationToken token)
+    internal CanPending Submit(byte endpoint, int slot, Memory<byte> buffer, CancellationToken token)
     {
         int index = Index(endpoint, slot);
         if (buffer.Length > _buffers[index].Length || !_buffers[index].AsMemory(0, buffer.Length).Equals(buffer))
@@ -53,21 +142,41 @@ internal sealed class TaskSessionAdapter : IDisposable
             token.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(_closing, this);
             if (_leases[index] is not null) throw new InvalidOperationException("上一笔请求的缓冲区尚未归还。");
-            var request = new Request(index, buffer.Length, token);
+            IRequest request;
+            CanPending pending;
+            if (_results is not null)
+            {
+                var result = _results[index];
+                pending = new(result.Begin(buffer.Length, token));
+                request = result;
+            }
+            else
+            {
+                var source = new Request(index, buffer.Length, token);
+                pending = new(source.Task);
+                request = source;
+            }
             _leases[index] = request;
             _queue.Enqueue(request);
             _wake.Set();
-            return request.Task;
+            return pending;
         }
     }
 
-    internal void Return(byte endpoint, int slot, Task<int> completed)
+    internal void Return(byte endpoint, int slot, CanPending completed)
     {
         int index = Index(endpoint, slot);
         lock (_gate)
         {
-            if (_leases[index]?.Task != completed || !completed.IsCompleted)
+            bool ownsLease = _leases[index] switch
+            {
+                Request request => request.Task == completed.Task,
+                ResultSlot result => result == completed.Receipt.Slot,
+                _ => false
+            };
+            if (!ownsLease || !completed.IsCompleted)
                 throw new InvalidOperationException("只能在本次请求完成并消费后归还缓冲区。");
+            completed.Receipt.Slot?.Release();
             _leases[index] = null;
         }
     }
@@ -89,7 +198,7 @@ internal sealed class TaskSessionAdapter : IDisposable
         {
             using var session = open(_wake);
             var slots = new MultiEndpointSession.Slot[_leases.Length];
-            var pending = new Request?[slots.Length];
+            var pending = new IRequest?[slots.Length];
             for (int i = 0; i < slots.Length; i++)
             {
                 var slot = slots[i] = i < 2 ? session.GetSlot(i, 0) : session.GetSlot(2, i - 2);
@@ -103,7 +212,7 @@ internal sealed class TaskSessionAdapter : IDisposable
                 bool closing;
                 while (true)
                 {
-                    Request? request;
+                    IRequest? request;
                     lock (_gate)
                     {
                         closing = _closing;
@@ -116,7 +225,7 @@ internal sealed class TaskSessionAdapter : IDisposable
                         pending[request.Index] = request;
                     }
                     catch (OperationCanceledException e) { request.SetCanceled(e.CancellationToken); published = true; }
-                    catch (Exception e) { request.SetException(e); published = true; }
+                    catch (Exception e) { request.TrySetException(e); published = true; }
                 }
                 if (closing && !cancelled) { session.CancelPending(); cancelled = true; }
                 bool inFlight = false;
@@ -128,7 +237,7 @@ internal sealed class TaskSessionAdapter : IDisposable
                     published = true;
                     try { request.SetResult(slots[i].Result()); }
                     catch (OperationCanceledException e) { request.SetCanceled(e.CancellationToken); }
-                    catch (Exception e) { request.SetException(e); }
+                    catch (Exception e) { request.TrySetException(e); }
                 }
                 if (published) ScanSignal?.Notify();
                 if (closing && !inFlight) break;

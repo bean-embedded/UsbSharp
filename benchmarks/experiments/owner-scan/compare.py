@@ -1,4 +1,4 @@
-"""Pair #73 Task.WhenAny with one retained notification per owner scan."""
+"""Paired board measurements of the caller wait loop and per-transfer result delivery."""
 import argparse
 from datetime import datetime, timezone
 import json
@@ -15,8 +15,8 @@ sys.path.insert(0, str(HERE.parent / 'threadpool-spin'))
 from study import APP, CLI, KEY, cpu, digest, validate_workload
 
 SCHEDULE = [('cpu', order) for order in ('BN', 'NB', 'NB', 'BN', 'BN', 'NB')] + [('diagnostic', 'BN'), ('diagnostic', 'NB')]
-CALLER = {'B': 'when-any', 'N': 'owner-scan'}
-BACKEND = {'B': 'UsbSharp session Task delivery', 'N': 'UsbSharp session owner notification'}
+CALLER = {'B': 'when-any', 'N': 'owner-scan', 'R': 'slot-receipt'}
+BACKEND = {'B': 'UsbSharp session Task delivery', 'N': 'UsbSharp session owner notification', 'R': 'UsbSharp session slot receipt'}
 
 
 def hashes():
@@ -30,6 +30,8 @@ def check(row, header):
             or row['dll'] != header['sha256']['UsbSharp.dll'] or '原位定时及模式已读回' not in row['restored']):
         raise ValueError('Mismatched caller, backend, runtime setting, DLL or board readback')
     validate_workload(dict(arm='A', loop='when-any', hot=row['hot'], result=dict(result, Backend='UsbSharp')))
+    if result['ProcessAllocatedBytes'] < 0 or not row['runtime'].startswith('11.'):
+        raise ValueError('Invalid allocation counter or runtime')
     if row['phase'] == 'diagnostic':
         if (not probe or probe['Resumes'] <= 0 or min(probe['BeforeFirst'], probe['Harvested']) < 0
                 or probe['BeforeFirst'] + probe['Harvested'] != probe['Completed'] or probe['Completed'] != result['WindowTransfers']):
@@ -66,15 +68,15 @@ def run(block, phase, arm, config, header):
         yield row
 
 
-def collect(path):
+def collect(path, schedule):
     cfg = json.loads(APP.with_suffix('.runtimeconfig.json').read_bytes())
     cfg['runtimeOptions']['configProperties'][KEY] = 0
-    header = dict(utc=datetime.now(timezone.utc).isoformat(), schedule=SCHEDULE, sha256=hashes(), config=cfg)
+    header = dict(utc=datetime.now(timezone.utc).isoformat(), schedule=schedule, sha256=hashes(), config=cfg)
     with TemporaryDirectory() as tmp, path.open('x', encoding='utf8') as log:
         config = Path(tmp)/'zero.runtimeconfig.json'
         config.write_text(json.dumps(cfg), encoding='utf8')
         print(json.dumps(header), file=log, flush=True)
-        for i, (phase, order) in enumerate(SCHEDULE, 1):
+        for i, (phase, order) in enumerate(schedule, 1):
             for arm in order:
                 for row in run(i, phase, arm, config, header):
                     print(json.dumps(row, ensure_ascii=False), file=log, flush=True)
@@ -82,11 +84,11 @@ def collect(path):
         if hashes() != header['sha256']: raise ValueError('Binaries changed')
 
 
-def summarize(path):
+def summarize(path, schedule):
     header, *rows = map(json.loads, path.read_bytes().splitlines())
-    expected = [(i,p,a,h) for i,(p,o) in enumerate(SCHEDULE,1) for a in o for h in (False,True)]
+    expected = [(i,p,a,h) for i,(p,o) in enumerate(schedule,1) for a in o for h in (False,True)]
     spin = header['config']['runtimeOptions']['configProperties'][KEY]
-    if (type(spin) != int or spin != 0 or header['schedule'] != [list(s) for s in SCHEDULE]
+    if (type(spin) != int or spin != 0 or header['schedule'] != [list(s) for s in schedule]
             or [(r['block'], r['phase'],r['arm'],r['hot']) for r in rows] != expected): raise ValueError('Invalid config or schedule')
     for r in rows:
         check(r, header)
@@ -94,15 +96,16 @@ def summarize(path):
             raise ValueError('Runtime or device workload changed')
     if any(a['pid'] != b['pid'] for a,b in zip(rows[::2],rows[1::2])): raise ValueError('PID changed between windows')
     hot = {(r['block'],r['arm']):r for r in rows if r['hot']}
-    main = [i for i,(phase,order) in enumerate(SCHEDULE,1) if phase == 'cpu']
-    for metric, fn in [('CPU us',cpu),('frames/s',lambda r:r['FramesPerSecond']),('P99 ms',lambda r:r['RxP99Milliseconds']),('drain ms',lambda r:r['DrainMilliseconds'])]:
-        b,n = ([fn(hot[i,a]['result']) for i in main] for a in 'BN')
+    main = [i for i,(phase,order) in enumerate(schedule,1) if phase == 'cpu']
+    arms = schedule[0][1]
+    for metric, fn in [('CPU us',cpu),('managed B/transfer',lambda r:r['ProcessAllocatedBytes']/r['WindowTransfers']),('frames/s',lambda r:r['FramesPerSecond']),('P99 ms',lambda r:r['RxP99Milliseconds']),('drain ms',lambda r:r['DrainMilliseconds'])]:
+        b,n = ([fn(hot[i,a]['result']) for i in main] for a in arms)
         delta = [x-y for x,y in zip(b,n)]
-        print(metric, 'B, N, B-N', *(round(median(v),4) for v in [b,n,delta]), 'pairs', [round(v,4) for v in delta])
+        print(metric, f'{arms[0]}, {arms[1]}, {arms[0]}-{arms[1]}', *(round(median(v),4) for v in [b,n,delta]), 'pairs', [round(v,4) for v in delta])
     for (i,a), r in hot.items():
         if p := r['probe']:
             print('diagnostic', i, a, 'resumes/10k and harvest/resume', round(10000*p['Resumes']/p['Completed'],2),round(p['Harvested']/p['Resumes'],4),p)
-    for arm in CALLER:
+    for arm in arms:
         observations = [row['probe'] for row in hot.values() if row['phase'] == 'diagnostic' and row['arm'] == arm]
         resumes = sum(p['Resumes'] for p in observations)
         transfers = sum(p['Completed'] for p in observations)
@@ -116,6 +119,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('file', type=Path)
     parser.add_argument('--collect', action='store_true')
+    parser.add_argument('--slot-receipt', action='store_true', help='pair owner-scan Tasks (N) with slot receipts (R)')
     args = parser.parse_args()
-    if args.collect: collect(args.file)
-    summarize(args.file)
+    schedule = [(p, o.translate(str.maketrans("BN", "NR"))) for p,o in SCHEDULE] if args.slot_receipt else SCHEDULE
+    if args.collect: collect(args.file, schedule)
+    summarize(args.file, schedule)

@@ -14,7 +14,10 @@ internal static unsafe class MultiEndpointTests
         ("Task 交付：消费后才能重投，旧任务不能归还新请求的缓冲区", () => TaskBufferLease(false)),
         ("扫描通知：检查就绪后先到的唯一信号可消费，旧 Task 不能归还新请求", () => TaskBufferLease(true)),
         ("Task 交付：关闭后各任务等待原生取消终态并在所有者线程排空", () => TaskDrain(false)),
-        ("扫描通知：取消后等待全部原生终态", () => TaskDrain(true))
+        ("扫描通知：取消后等待全部原生终态", () => TaskDrain(true)),
+        ("槽位凭据：唯一的完成早于等待，旧凭据不能读取或归还新一代", () => TaskBufferLease(true, true)),
+        ("槽位凭据：取消后在原生终态前拒绝归还，终态后保留令牌", () => TaskDrain(true, true)),
+        ("槽位凭据：队首在途时交付后槽异常，下一代仍可成功", ReceiptFailure)
     ];
 
     private static MultiEndpointSession.Pipe Pipe(byte id, int depth) => new(
@@ -73,7 +76,7 @@ internal static unsafe class MultiEndpointTests
         bool Query(NativeOverlapped* ov, out uint n) { Check.Equal(5, cancelled.Count); n = 0; Marshal.SetLastPInvokeError(995); return false; }
     }
 
-    private static void TaskBufferLease(bool ownerNotify)
+    private static void TaskBufferLease(bool ownerNotify, bool reuseResults = false)
     {
         using var submitted = new AutoResetEvent(false);
         nint signal = 0;
@@ -83,7 +86,7 @@ internal static unsafe class MultiEndpointTests
             owner = Environment.CurrentManagedThreadId;
             return new MultiEndpointSession([Pipe(0x83, 1), Pipe(0x01, 1), Pipe(0x81, 1)],
                 _ => (Submit, Query, Cancel, () => releases++), wake);
-        }, notifyAfterScan: ownerNotify);
+        }, notifyAfterScan: ownerNotify, reuseResults: reuseResults);
         var data = adapter.Buffer(0x81);
         var first = adapter.Submit(0x81, 0, data, default);
         Check.True(submitted.WaitOne(TimeSpan.FromSeconds(3)));
@@ -95,20 +98,22 @@ internal static unsafe class MultiEndpointTests
             // 消费者已检查过 Task。等唯一的 USB 事件和扫描通知都发布后，才开始读通知。
             var notification = adapter.ScanSignal!;
             Check.True(SpinWait.SpinUntil(() => notification.HasPending, TimeSpan.FromSeconds(3)));
-            Check.True(first.IsCompletedSuccessfully);
+            Check.True(first.IsCompleted);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             notification.WaitAsync(timeout.Token).AsTask().GetAwaiter().GetResult();
             Check.True(!notification.HasPending);
         }
-        Check.Equal(2, first.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        Check.Equal(2, first.WaitAsync(deadline.Token).GetAwaiter().GetResult());
         Check.Equal((byte)1, data[0]);
         Check.Throws<InvalidOperationException>(() => adapter.Submit(0x81, 0, data, default));
         adapter.Return(0x81, 0, first);
         var second = adapter.Submit(0x81, 0, data, default);
         Check.True(submitted.WaitOne(TimeSpan.FromSeconds(3)));
         Kernel32Native.SetEvent(signal);
-        Check.Equal(2, second.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult());
+        Check.Equal(2, second.WaitAsync(deadline.Token).GetAwaiter().GetResult());
         Check.Throws<InvalidOperationException>(() => adapter.Return(0x81, 0, first));
+        if (reuseResults) Check.Throws<InvalidOperationException>(() => first.GetResult());
         adapter.Return(0x81, 0, second);
         Check.Equal(2, releases);
 
@@ -125,7 +130,39 @@ internal static unsafe class MultiEndpointTests
         static bool Cancel(NativeOverlapped* ov) => Kernel32Native.SetEvent(ov->EventHandle & ~1);
     }
 
-    private static void TaskDrain(bool ownerNotify)
+    private static void ReceiptFailure()
+    {
+        var injected = new IOException("第二笔提交失败");
+        int submissions = 0;
+        using var adapter = new TaskSessionAdapter(2, wake => new MultiEndpointSession(
+            [Pipe(0x83, 1), Pipe(0x01, 1), Pipe(0x81, 2)],
+            _ => (Submit, Query, ov => Kernel32Native.SetEvent(ov->EventHandle & ~1), () => { }), wake), reuseResults: true);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var head = adapter.Submit(0x81, 0, adapter.Buffer(0x81, 0), default);
+        var buffer = adapter.Buffer(0x81, 1);
+        var failed = adapter.Submit(0x81, 1, buffer, default);
+        var error = Check.Throws<IOException>(() => failed.WaitAsync(deadline.Token).GetAwaiter().GetResult());
+        Check.True(ReferenceEquals(injected, error));
+        Check.True(ReferenceEquals(injected, Check.Throws<IOException>(failed.ThrowIfFailed)));
+        Check.True(!head.IsCompleted);
+        adapter.Return(0x81, 1, failed);
+        var next = adapter.Submit(0x81, 1, buffer, default);
+        Check.Equal(7, next.WaitAsync(deadline.Token).GetAwaiter().GetResult());
+        adapter.Return(0x81, 1, next);
+
+        bool Submit(byte* b, uint n, NativeOverlapped* ov)
+        {
+            switch (++submissions)
+            {
+                case 1: Marshal.SetLastPInvokeError(997); return false;
+                case 2: throw injected;
+                default: return true;
+            }
+        }
+        static bool Query(NativeOverlapped* ov, out uint n) { n = 7; return true; }
+    }
+
+    private static void TaskDrain(bool ownerNotify, bool reuseResults = false)
     {
         using var stop = new CancellationTokenSource();
         using var submitted = new CountdownEvent(3);
@@ -138,8 +175,8 @@ internal static unsafe class MultiEndpointTests
             owner = Environment.CurrentManagedThreadId;
             return new MultiEndpointSession([Pipe(0x83, 1), Pipe(0x01, 1), Pipe(0x81, 2)],
                 _ => (Submit, Query, Cancel, () => releases++), wake);
-        }, notifyAfterScan: ownerNotify);
-        Task<int>[] tasks = [adapter.Submit(0x81, 0, adapter.Buffer(0x81, 0), stop.Token),
+        }, notifyAfterScan: ownerNotify, reuseResults: reuseResults);
+        CanPending[] tasks = [adapter.Submit(0x81, 0, adapter.Buffer(0x81, 0), stop.Token),
             adapter.Submit(0x81, 1, adapter.Buffer(0x81, 1), stop.Token),
             adapter.Submit(0x83, 0, adapter.Buffer(0x83), stop.Token)];
         using var registration = stop.Token.Register(adapter.Stop);
@@ -149,17 +186,22 @@ internal static unsafe class MultiEndpointTests
             stop.Cancel();
             Check.True(cancelled.Wait(TimeSpan.FromSeconds(3)));
             Check.True(tasks.All(t => !t.IsCompleted));
+            Check.Throws<InvalidOperationException>(() => adapter.Return(0x81, 0, tasks[0]));
         }
         finally
         {
             permitCompletion.Set();
             foreach (var signal in signals) Kernel32Native.SetEvent(signal);
         }
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
         foreach (var task in tasks)
         {
-            var error = Check.Throws<OperationCanceledException>(() => task.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult());
+            var error = Check.Throws<OperationCanceledException>(() => task.WaitAsync(deadline.Token).GetAwaiter().GetResult());
             Check.Equal(stop.Token, error.CancellationToken);
         }
+        adapter.Return(0x81, 0, tasks[0]);
+        adapter.Return(0x81, 1, tasks[1]);
+        adapter.Return(0x83, 0, tasks[2]);
         Check.Equal(3, releases);
 
         bool Submit(byte* b, uint n, NativeOverlapped* ov)
