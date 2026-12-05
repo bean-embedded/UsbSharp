@@ -53,6 +53,7 @@ public sealed partial class UsbDevice
         internal bool Changing;
         // _requestSync 保护每条管道的在途计数和本接口的排空信号。
         internal readonly Dictionary<byte, int> ActivePipes = [];
+        internal PortArrayRequest?[]? IdlePortRequests;
         internal int ActiveControls;
         internal TaskCompletionSource? Drained;
 

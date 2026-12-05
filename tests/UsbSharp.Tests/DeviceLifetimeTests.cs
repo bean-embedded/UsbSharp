@@ -52,6 +52,7 @@ internal static unsafe class DeviceLifetimeTests
         ("IOCP: 错误包查询抛异常后重查并保留原生失败", PortQueryFailure),
         ("IOCP: 数组提交失败后退还在途计数，下一笔切片短读仍能完成", PortArraySubmitFailure),
         ("IOCP: 自定义 Pin 切换设置后拒绝旧端点并解除固定", PortReentrantPin),
+        ("IOCP: 已入队的取消回调在同槽重用后只认原 Task", PortLateCancelAfterReuse),
         ("IOCP: 数组读取定向取消后，同批其他读取可继续完成或关闭排空", PortArrayCancelAndClose),
         ("AsyncPipes: 公开读写拒绝无效端点和已关闭会话", PublicValidation),
         ("AsyncPipes: 挂起读取写入指定切片并返回短读长度", ReadSlice),
@@ -1144,6 +1145,39 @@ internal static unsafe class DeviceLifetimeTests
         Check.Equal(1, next.Result());
         Check.True(data.AsSpan().SequenceEqual(new byte[] { 0xa1, 7, 0xc3, 0xd4 }));
         Finish(fake.Device.DisposeAsync().AsTask());
+    });
+
+    private static void PortLateCancelAfterReuse() => WithSystemPipe((fake, server) =>
+    {
+        var pending = new Queue<IThreadPoolWorkItem>();
+        fake.Device.EnablePipeCompletionPort(pending.Enqueue);
+        using var firstToken = new CancellationTokenSource();
+        using var nextToken = new CancellationTokenSource();
+        byte[] data = new byte[8];
+        var first = fake.CreateRequest();
+        Task<int> completed = first.Start(pooled: true, buffer: data, token: firstToken.Token);
+        firstToken.Cancel();
+        var stale = (OverlappedRequest.PortOperation)pending.Dequeue();
+        server.WriteByte(7);
+        Check.Equal(1, first.Result());
+        var next = fake.CreateRequest();
+        int nativeCancels = 0;
+        var active = next.Start(pooled: true, buffer: data, token: nextToken.Token, cancel: ov =>
+        {
+            nativeCancels++;
+            return Kernel32Native.CancelIoEx(fake.File, ov);
+        });
+        nextToken.Cancel();
+        var current = (OverlappedRequest.PortOperation)pending.Dequeue();
+        Check.True(ReferenceEquals(stale.Request, current.Request));
+        Check.True(!ReferenceEquals(completed, active));
+        stale.Execute();
+        Check.Equal(0, nativeCancels);
+        Check.True(!active.IsCompleted);
+        current.Execute();
+        AssertCanceled(active, nextToken.Token);
+        Check.Equal(1, nativeCancels);
+        Check.Equal(1, completed.GetAwaiter().GetResult());
     });
 
     private static void PortArrayCancelAndClose() => WithSystemPipe((fake, server) =>

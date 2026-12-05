@@ -593,13 +593,13 @@ namespace UsbSharp
 
         internal bool UsesThreadPoolIo => _pipePort is not null;
 
-        internal void EnablePipeCompletionPort()
+        internal void EnablePipeCompletionPort(Action<IThreadPoolWorkItem>? dispatchCancellation = null)
         {
             lock (_lifecycleSync)
             {
                 ObjectDisposedException.ThrowIf(IsDisposed, this);
                 if (_asyncEvents is not null || _pipePort is not null) throw new InvalidOperationException("Select the completion backend before the first pipe transfer.");
-                _pipePort = new PipeCompletionPort(_file!);
+                _pipePort = new PipeCompletionPort(_file!, dispatchCancellation);
             }
         }
 
@@ -640,8 +640,11 @@ namespace UsbSharp
                 {
                     try
                     {
-                        var request = new PortArrayRequest(this, state, endpoint.PipeId, buffer,
-                            isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe", port);
+                        var idle = state.IdlePortRequests ??= new PortArrayRequest?[32];
+                        int index = endpoint.Number + (isRead ? 16 : 0);
+                        var request = Interlocked.Exchange(ref idle[index], null) ?? new PortArrayRequest(
+                            this, state, endpoint.PipeId, isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe", port, idle, index);
+                        request.Prepare(buffer);
                         return request.StartWithNotifications((request, transfer, cancellationToken), PortArrayRequest.Submit,
                             query is null ? _queryAsyncResult : BindQuery(query), null, cancellationToken, cancel);
                     }
@@ -665,10 +668,14 @@ namespace UsbSharp
         // Only request identity and drain accounting survive the native submit call.
         // Submit runs synchronously under the lifecycle lock acquired by TransferAsyncCore.
         private sealed class PortArrayRequest(UsbDevice owner, InterfaceState state, byte pipeId,
-            ReadOnlyMemory<byte> buffer, string operation, PipeCompletionPort port)
-            : OverlappedRequest(buffer, operation, pipeId, port: port)
+            string operation, PipeCompletionPort port, PortArrayRequest?[] idle, int index)
+            : OverlappedRequest(operation, pipeId, port)
         {
             private bool _admitted;
+
+            internal void Prepare(ReadOnlyMemory<byte> buffer) => PreparePortArray(buffer);
+
+            protected override void ReturnPortArray() => Interlocked.CompareExchange(ref idle[index], this, null);
 
             internal static unsafe bool Submit((PortArrayRequest Request, PipeTransferNative Transfer, CancellationToken Token) args,
                 byte* data, uint length, NativeOverlapped* overlapped)
@@ -679,14 +686,15 @@ namespace UsbSharp
 
             private unsafe bool SubmitLocked(PipeTransferNative transfer, byte* data, uint length, NativeOverlapped* overlapped)
             {
-                owner.RegisterPipeRequest(state, pipeId);
+                owner.RegisterPipeRequest(state, PortPipeId);
                 _admitted = true;
-                return transfer(state.Handle, pipeId, data, length, null, overlapped);
+                return transfer(state.Handle, PortPipeId, data, length, null, overlapped);
             }
 
             protected override void OnReleased()
             {
-                if (_admitted) owner.ReleasePipeRequest(state, pipeId);
+                if (_admitted) owner.ReleasePipeRequest(state, PortPipeId);
+                _admitted = false;
             }
         }
 

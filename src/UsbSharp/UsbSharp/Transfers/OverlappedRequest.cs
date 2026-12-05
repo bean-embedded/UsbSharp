@@ -23,7 +23,8 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
     private readonly EventWaitHandle? _event;
     private readonly PipeCompletionPort? _port;
     private readonly PipeEventPool.Slot? _slot;
-    private readonly int _length;
+    private int _length;
+    private PortOperation? _lease;
     private readonly string _operation;
     private readonly byte? _pipeId;
     private readonly UsbDevice? _unpinOwner;
@@ -68,7 +69,47 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
         }
     }
 
-    internal Task<int> Completion => Task;
+    // Only array-backed IOCP operations use this constructor. Each use gets its own
+    // completion source and cancellation identity; the native address is per operation.
+    protected OverlappedRequest(string operation, byte pipeId, PipeCompletionPort port)
+    {
+        _operation = operation;
+        _pipeId = pipeId;
+        _port = port;
+    }
+
+    protected byte PortPipeId => _pipeId!.Value;
+
+    protected void PreparePortArray(ReadOnlyMemory<byte> buffer)
+    {
+        lock (this)
+        {
+            var next = new PortOperation(this);
+            var pin = buffer.Pin();
+            try { _overlapped = (NativeOverlapped*)NativeMemory.AllocZeroed((nuint)sizeof(NativeOverlapped) + 1); }
+            catch { pin.Dispose(); throw; }
+            _pin = pin;
+            _length = buffer.Length;
+            _lease = next;
+            _state = State.Created;
+        }
+    }
+
+    internal sealed class PortOperation(OverlappedRequest request) : TaskCompletionSource<int>, IThreadPoolWorkItem
+    {
+        internal OverlappedRequest Request => request;
+        internal void QueueCancellation() => request._port!.QueueCancellation(this);
+
+        public void Execute()
+        {
+            lock (request)
+            {
+                if (ReferenceEquals(request._lease, this)) request.CancelPending();
+            }
+        }
+    }
+
+    internal Task<int> Completion => _lease?.Task ?? Task;
 
     /// <summary>上层只能借用此事件注册等待，不能关闭、设置或重置它。</summary>
     internal WaitHandle CompletionEvent => _event ?? throw new InvalidOperationException("Request uses an I/O completion port.");
@@ -182,26 +223,39 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
     {
         if (!hasLength) { OnSignal(); return; }
         Exception? failure;
+        TaskCompletionSource<int> source;
         lock (this)
         {
             if (_state != State.Pending) return;
             failure = bytes > (uint)_length ? new InvalidDataException("异步传输完成长度超过缓冲区。") : null;
+            source = _lease ?? (TaskCompletionSource<int>)this;
             failure = Retire(failure);
+            if (_lease is not null && failure is null && _retry is null)
+            {
+                _lease = null;
+                _token = default;
+                _cancellation = default;
+                _cancel = null;
+                _query = null;
+                _cancelAccepted = false;
+                ReturnPortArray();
+            }
         }
-        Publish(bytes, failure);
+        Publish(source, bytes, failure);
     }
 
     private void Finish(uint count, Exception? failure)
     {
         failure = Retire(failure);
+        TaskCompletionSource<int> source = _lease ?? (TaskCompletionSource<int>)this;
         if (_port is not null)
         {
             // Finish also handles synchronous submission failures and exceptional
             // re-queries. Those paths hold request locks, so defer publishing.
-            ThreadPool.UnsafeQueueUserWorkItem(static p => p.request.Publish(p.count, p.failure),
-                (request: this, count, failure), preferLocal: false);
+            ThreadPool.UnsafeQueueUserWorkItem(static p => Publish(p.source, p.count, p.failure),
+                (source, count, failure), preferLocal: false);
         }
-        else Publish(count, failure);
+        else Publish(source, count, failure);
     }
 
     private Exception? Retire(Exception? failure)
@@ -218,11 +272,11 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
         return failure ?? _coordinationFailure;
     }
 
-    private void Publish(uint count, Exception? failure)
+    private static void Publish(TaskCompletionSource<int> source, uint count, Exception? failure)
     {
-        if (failure is OperationCanceledException) SetFromTask(FailedTask(failure));
-        else if (failure is null) SetResult((int)count);
-        else SetException(failure);
+        if (failure is OperationCanceledException) source.SetFromTask(FailedTask(failure));
+        else if (failure is null) source.SetResult((int)count);
+        else source.SetException(failure);
     }
 
     // 与 async 方法相同：取消任务保留原异常、令牌以及原生错误的 InnerException。
@@ -235,6 +289,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
 
     // 登记过的设备请求在解除固定后退出排空计数。
     protected virtual void OnReleased() { }
+    protected virtual void ReturnPortArray() { }
 
     private void ReleaseResources()
     {
