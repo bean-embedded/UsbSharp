@@ -82,13 +82,15 @@ internal sealed class CanLoopback
         bool previous = device.GetPipePolicy(rx, UsbBooleanPipePolicy.RawIo);
         bool rawIo = rawIoOverride ?? previous;
         if (previous != rawIo) device.SetPipePolicy(rx, UsbBooleanPipePolicy.RawIo, rawIo);
-        bool taskDelivery = Environment.GetEnvironmentVariable("USBSHARP_SESSION_TASKS") == "1";
+        string? deliveryMode = Environment.GetEnvironmentVariable("USBSHARP_SESSION_TASKS");
+        bool ownerNotify = deliveryMode == "owner-notify";
+        bool taskDelivery = ownerNotify || deliveryMode == "1";
         if (taskDelivery && (multiEndpoint || useWorkers || notifyOnce || readDepth != 4))
             throw new ArgumentException("Task 交付实验使用深度 4 的 WhenAny 收发循环。");
-        var loopback = new CanLoopback(Transfer, taskDelivery ? "UsbSharp session Task delivery" : multiEndpoint ? "UsbSharp multi-endpoint session" : useWorkers ? "UsbSharp synchronous workers" : "UsbSharp", rawIo,
+        var loopback = new CanLoopback(Transfer, ownerNotify ? "UsbSharp session owner notification" : taskDelivery ? "UsbSharp session Task delivery" : multiEndpoint ? "UsbSharp multi-endpoint session" : useWorkers ? "UsbSharp synchronous workers" : "UsbSharp", rawIo,
             multiEndpoint ? () => CanPipeWorkers.OpenSession(device, pipes, readDepth) : useWorkers ? () => CanPipeWorkers.Open(device, pipes) : null);
         if (taskDelivery) loopback._openTaskSession = () => new TaskSessionAdapter(readDepth,
-            wake => SessionAdapter.Open(device, pipes, wake, readDepth));
+            wake => SessionAdapter.Open(device, pipes, wake, readDepth), ownerNotify);
         string? mode = Environment.GetEnvironmentVariable("USBSHARP_READ_SESSION");
         await using var session = mode switch
         {
