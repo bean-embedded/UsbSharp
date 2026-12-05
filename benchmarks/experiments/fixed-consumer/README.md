@@ -44,3 +44,5 @@ python -B "$study/study.py" artifacts/new-fixed-consumer.jsonl --collect
 ```
 
 后续在相同负载上测量了[复用 WaitAny 命中槽的全进程 CPU 和实际检查次数](wait-hit/README.md)。
+
+[四路下标直取实验](indexed-hit/README.md)比较了提前保存命中快照和返回后反查的净 CPU 成本。后续基线沿用 #79。
