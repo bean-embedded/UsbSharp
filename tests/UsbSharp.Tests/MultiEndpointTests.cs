@@ -11,6 +11,8 @@ internal static unsafe class MultiEndpointTests
         ("多端点会话：同管道保持顺序，其他管道可先交付，缓冲区可复用", OrderedPipes),
         ("多端点会话：取消先作用于全部在途请求，再逐笔排空", CancelAndDrain),
         ("多端点会话：查询失败且等待令牌取消时，仍确认终态", QueryFailure),
+        ("WaitAny：队列唤醒、超时不命中 USB，多槽同醒保持实际结果", WaitHitAndOtherSlots),
+        ("WaitAny：非终态后等下一次事件，旧序号不能命中新投递", WaitHitIncomplete),
         ("Task 交付：消费后才能重投，旧任务不能归还新请求的缓冲区", () => TaskBufferLease(false)),
         ("扫描通知：检查就绪后先到的唯一信号可消费，旧 Task 不能归还新请求", () => TaskBufferLease(true)),
         ("Task 交付：关闭后各任务等待原生取消终态并在所有者线程排空", () => TaskDrain(false)),
@@ -65,6 +67,75 @@ internal static unsafe class MultiEndpointTests
         static bool Submit(byte* b, uint n, NativeOverlapped* ov) { Marshal.SetLastPInvokeError(997); return false; }
         static bool Query(NativeOverlapped* ov, out uint n) { n = 0; return true; }
         static bool Cancel(NativeOverlapped* ov) => Kernel32Native.SetEvent(ov->EventHandle & ~1);
+    }
+
+    private static void WaitHitAndOtherSlots()
+    {
+        int releases = 0;
+        using var wake = new AutoResetEvent(false);
+        using var session = new MultiEndpointSession([Pipe(0x81, 2), Pipe(0x01, 1)],
+            pipe => (Submit, (NativeOverlapped* ov, out uint n) => { n = pipe.PipeId == 1 ? 3u : 2u; return true; },
+                ov => Kernel32Native.SetEvent(ov->EventHandle & ~1), () => releases++), wake);
+        var counters = new MultiEndpointSession.PollCounters();
+        var reads = new[] { session.GetSlot(0, 0), session.GetSlot(0, 1), session.GetSlot(1, 0) };
+        foreach (var slot in reads) slot.Submit(8, default);
+        Check.Equal(default(MultiEndpointSession.WaitHit), session.WaitForSlot(0));
+        wake.Set();
+        var control = session.WaitForSlot(0);
+        Check.Equal(default(MultiEndpointSession.WaitHit), control);
+        foreach (var slot in reads) Check.True(!slot.CheckReady(control, counters) && slot.Pending);
+        Check.Equal((3L, 0L), counters.Snapshot());
+        foreach (var slot in reads) slot.Signal.Set();
+        var hit = session.WaitForSlot(0);
+        Check.True(ReferenceEquals(reads[0], hit.Slot));
+        for (int i = 0; i < reads.Length; ++i)
+        {
+            Check.True(reads[i].CheckReady(hit, counters));
+            Check.Equal(i == 2 ? 3 : 2, reads[i].Result());
+        }
+        Check.Equal((5L, 1L), counters.Snapshot());
+        Check.Equal(3, releases);
+        static bool Submit(byte* b, uint n, NativeOverlapped* ov) { Marshal.SetLastPInvokeError(997); return false; }
+    }
+
+    private static void WaitHitIncomplete()
+    {
+        int queries = 0, releases = 0;
+        using var queried = new ManualResetEventSlim();
+        using var session = new MultiEndpointSession([Pipe(0x81, 1)],
+            _ => (Submit, Query, ov => Kernel32Native.SetEvent(ov->EventHandle & ~1), () => releases++));
+        var slot = session.GetSlot(0, 0);
+        slot.Submit(8, default);
+        slot.Signal.Set();
+        var hit = session.WaitForSlot(0);
+        var counters = new MultiEndpointSession.PollCounters();
+        Check.True(slot.CheckReady(hit, counters));
+        // Run the single owner's blocking result query on a worker, inject only the second signal here.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var result = Task.Run(() => slot.Result(deadline.Token));
+        try
+        {
+            Check.True(queried.Wait(TimeSpan.FromSeconds(3)));
+            Check.True(!result.IsCompleted && Volatile.Read(ref releases) == 0);
+        }
+        finally { slot.Signal.Set(); }
+        Check.Equal(6, result.GetAwaiter().GetResult());
+        Check.Equal(2, queries);
+        Check.Equal(1, releases);
+        slot.Submit(8, default);
+        Check.True(!slot.CheckReady(hit, counters));
+        slot.Signal.Set();
+        Check.True(slot.CheckReady(session.WaitForSlot(0), counters));
+        Check.Equal(6, slot.Result());
+        Check.Equal((1L, 2L), counters.Snapshot());
+        Check.Equal(2, releases);
+
+        static bool Submit(byte* b, uint n, NativeOverlapped* ov) { Marshal.SetLastPInvokeError(997); return false; }
+        bool Query(NativeOverlapped* ov, out uint n)
+        {
+            if (++queries == 1) { n = 0; queried.Set(); Marshal.SetLastPInvokeError(996); return false; }
+            n = 6; return true;
+        }
     }
 
     private static void CancelAndDrain()

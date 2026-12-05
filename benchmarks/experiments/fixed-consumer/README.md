@@ -42,3 +42,5 @@ python -B "$study/study.py" "$study/runs.jsonl"
 dotnet build benchmarks/UsbSharp.LibUsbDotNetComparison -c Release -warnaserror
 python -B "$study/study.py" artifacts/new-fixed-consumer.jsonl --collect
 ```
+
+后续在相同负载上测量了[复用 WaitAny 命中槽的全进程 CPU 和实际检查次数](wait-hit/README.md)。
