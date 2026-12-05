@@ -22,6 +22,7 @@ BACKENDS = {
     'initial': ('pool', 'iocp', 'libusbdotnet'),
     'fast': ('pool', 'iocp-length', 'libusbdotnet'),
     'storage': ('iocp-length', 'iocp-storage', 'libusbdotnet'),
+    'workers': ('iocp-length', 'iocp-workers', 'libusbdotnet'),
 }
 
 
@@ -37,7 +38,7 @@ def validate(row, header, phase):
     if '原位定时及模式已读回' not in row['restored']:
         raise ValueError('Missing configuration readback')
     alt = row.get('alternate')
-    if mode in ('iocp-length', 'iocp-storage'):
+    if mode in ('iocp-length', 'iocp-storage', 'iocp-workers'):
         if not alt or alt['Mode'] != 'reuse' or alt['Counted']:
             raise ValueError('Single-alternate optimization not verified')
     elif alt is not None:
@@ -51,7 +52,7 @@ def measure_process(dotnet, native, cfg, phase, block, arm):
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith(('USBSHARP_', 'COMPLUS_THREADPOOL', 'DOTNET_THREADPOOL'))}
     uses_port = mode.startswith('iocp')
-    reuse_alternate = mode in ('iocp-length', 'iocp-storage')
+    reuse_alternate = mode in ('iocp-length', 'iocp-storage', 'iocp-workers')
     if uses_port:
         env['USBSHARP_NATIVE_COMPLETION'] = mode
     if reuse_alternate:

@@ -48,6 +48,7 @@ internal static unsafe class DeviceLifetimeTests
         ("IOCP: 同步返回的读取也收割完成包，保留短读长度", () => PortInlineRead(false)),
         ("IOCP: 成功完成包提供真实短读字节数", () => PortInlineRead(true)),
         ("IOCP: 24 笔并发读取覆盖固定槽和溢出，终态后再复用", PortStorageOverflow),
+        ("IOCP: 系统工作线程上阻塞的用户续体不能阻止另一笔公开请求完成", PortBlockedConsumer),
         ("IOCP: 定向取消第三次读取，其他读取正常交付", () => SystemFourReadCancel(false, port: true)),
         ("IOCP: 关闭等待真实取消完成和解除固定", () => SystemFourReadClose(false, port: true)),
         ("IOCP: 丢失查询通知时重查终态并交付原始异常", PortQueryFailure),
@@ -1103,6 +1104,28 @@ internal static unsafe class DeviceLifetimeTests
             Check.Equal(1, read.Memory.UnpinCalls);
         }
     }, bufferSize: 4096);
+
+    private static void PortBlockedConsumer() => WithSystemPipe((fake, server) =>
+    {
+        fake.Device.EnablePipeCompletionPortExperiment(packetLengths: true, systemWorkers: true);
+        var first = fake.CreateRequest();
+        var second = fake.CreateRequest();
+        byte[] a = new byte[8], b = new byte[8];
+        var one = first.Start(pooled: true, buffer: a);
+        var two = second.Start(pooled: true, buffer: b);
+        using var entered = new ManualResetEventSlim();
+        var consumer = one.ContinueWith(_ =>
+        {
+            entered.Set();
+            Check.Equal(1, two.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult());
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        server.WriteByte(1);
+        Check.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        server.WriteByte(2);
+        Finish(consumer);
+        Check.Equal((byte)1, a[0]);
+        Check.Equal((byte)2, b[0]);
+    });
 
     private static void PortStorageOverflow() => WithSystemPipe((fake, server) =>
     {

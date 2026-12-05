@@ -64,11 +64,11 @@ internal static class BoardLifetimeTests
         }
     }
 
-    internal static async Task CheckDeviceCompletionWaitAsync(bool completionPort = false, bool packetLengths = false, bool reuseStorage = false)
+    internal static async Task CheckDeviceCompletionWaitAsync(bool completionPort = false, bool packetLengths = false, bool reuseStorage = false, bool systemWorkers = false)
     {
         var path = Usb2CanFdBoard.FindSingle().DevicePath;
         await using var device = UsbDevice.Open(path);
-        if (completionPort) device.EnablePipeCompletionPortExperiment(packetLengths, reuseStorage);
+        if (completionPort) device.EnablePipeCompletionPortExperiment(packetLengths, reuseStorage, systemWorkers);
         else device.EnableDeviceCompletionWaitExperiment();
         var (input, output) = BulkInBenchmarkTests.GetBoardPipes(device);
         string firmware = await ReadVersionAsync(device, input, output);

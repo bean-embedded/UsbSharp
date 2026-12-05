@@ -69,9 +69,10 @@ internal sealed class CanLoopback
             Console.WriteLine("NativeCompletion=device-thread");
         }
         string? portMode = Environment.GetEnvironmentVariable("USBSHARP_NATIVE_COMPLETION");
-        if (portMode is "iocp" or "iocp-length" or "iocp-storage")
+        if (portMode is "iocp" or "iocp-length" or "iocp-storage" or "iocp-workers")
         {
-            device.EnablePipeCompletionPortExperiment(packetLengths: portMode != "iocp", reuseStorage: portMode == "iocp-storage");
+            device.EnablePipeCompletionPortExperiment(packetLengths: portMode != "iocp", reuseStorage: portMode == "iocp-storage",
+                systemWorkers: portMode == "iocp-workers");
             Console.WriteLine($"NativeCompletion={portMode}");
         }
         byte[] descriptor = new byte[18];

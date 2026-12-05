@@ -6,8 +6,12 @@ namespace UsbSharp.Transfers;
 // Ordinary asynchronous pipes only. The device keeps the port alive through its drain.
 internal sealed unsafe class PipeCompletionPort : IDisposable
 {
-    private readonly SafeFileHandle _port;
-    private readonly Thread _worker;
+    private readonly SafeFileHandle? _port;
+    private readonly Thread? _worker;
+    private static readonly Dictionary<nint, OverlappedRequest> SystemRequests = new();
+    private static readonly NativeIoCallback SystemCallback = OnSystemCompletion;
+    internal bool SystemWorkers { get; }
+
     private readonly Dictionary<nint, OverlappedRequest> _requests = new();
     private readonly bool _packetLengths;
     private bool _closed;
@@ -62,8 +66,17 @@ internal sealed unsafe class PipeCompletionPort : IDisposable
         return true;
     }
 
-    internal PipeCompletionPort(SafeFileHandle file, bool packetLengths, bool reuseStorage)
+    internal PipeCompletionPort(SafeFileHandle file, bool packetLengths, bool reuseStorage, bool systemWorkers)
     {
+        SystemWorkers = systemWorkers;
+        if (systemWorkers)
+        {
+            if (!packetLengths || reuseStorage) throw new ArgumentException("System callbacks use registered packet addresses.");
+            _requests = SystemRequests;
+            if (!BindIoCompletionCallback(file, SystemCallback, 0))
+                throw new UsbException("BindIoCompletionCallback", Marshal.GetLastPInvokeError());
+            return;
+        }
         _packetLengths = packetLengths;
         if (reuseStorage) _storage = new RequestStorage();
         _port = CreateIoCompletionPort(file, 0, 1, 1);
@@ -72,6 +85,21 @@ internal sealed unsafe class PipeCompletionPort : IDisposable
         try { _worker.UnsafeStart(); }
         catch { _port.Dispose(); throw; }
     }
+
+    private static void OnSystemCompletion(uint error, uint bytes, nint address)
+    {
+        // The Windows pool invokes this on a non-I/O worker. A blocked continuation
+        // must never occupy the sole device pump or retain a device/request lock.
+        OverlappedRequest? request;
+        lock (SystemRequests) SystemRequests.Remove(address, out request);
+        request?.OnPortPacket(error == 0, bytes);
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate void NativeIoCallback(uint error, uint bytes, nint address);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool BindIoCompletionCallback(SafeFileHandle file, NativeIoCallback callback, uint flags);
 
     internal void Attach(NativeOverlapped* address, OverlappedRequest request)
     {
@@ -100,7 +128,7 @@ internal sealed unsafe class PipeCompletionPort : IDisposable
             while (true)
             {
                 // A failed I/O also dequeues a packet. WinUSB supplies its error and partial bytes.
-                bool ok = GetQueuedCompletionStatus(_port, out uint bytes, out nuint key, out nint address, uint.MaxValue);
+                bool ok = GetQueuedCompletionStatus(_port!, out uint bytes, out nuint key, out nint address, uint.MaxValue);
                 if (address == 0)
                 {
                     if (ok && key == 0) return;
@@ -113,7 +141,7 @@ internal sealed unsafe class PipeCompletionPort : IDisposable
                 request?.OnPortPacket(ok && _packetLengths, bytes);
             }
         }
-        finally { _port.Dispose(); }
+        finally { _port!.Dispose(); }
     }
 
     public void Dispose()
@@ -122,10 +150,11 @@ internal sealed unsafe class PipeCompletionPort : IDisposable
         {
             if (_closed) return;
             Volatile.Write(ref _closed, true);
-            if (!PostQueuedCompletionStatus(_port, 0, 0, 0))
+            if (SystemWorkers) return;
+            if (!PostQueuedCompletionStatus(_port!, 0, 0, 0))
                 throw new UsbException("PostQueuedCompletionStatus", Marshal.GetLastPInvokeError());
         }
-        if (Thread.CurrentThread != _worker) _worker.Join();
+        if (Thread.CurrentThread != _worker) _worker!.Join();
     }
 
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]

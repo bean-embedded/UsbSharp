@@ -585,13 +585,13 @@ namespace UsbSharp
             return WinUsbNative.WinUsb_GetOverlappedResult(_interfaceHandle, overlapped, out count, wait: false);
         }
 
-        internal void EnablePipeCompletionPortExperiment(bool packetLengths = false, bool reuseStorage = false)
+        internal void EnablePipeCompletionPortExperiment(bool packetLengths = false, bool reuseStorage = false, bool systemWorkers = false)
         {
             lock (_lifecycleSync)
             {
                 ObjectDisposedException.ThrowIf(IsDisposed, this);
                 if (_asyncEvents is not null || _pipePort is not null) throw new InvalidOperationException("Select the completion backend before the first pipe transfer.");
-                _pipePort = new PipeCompletionPort(_file!, packetLengths, reuseStorage);
+                _pipePort = new PipeCompletionPort(_file!, packetLengths, reuseStorage, systemWorkers);
             }
         }
 

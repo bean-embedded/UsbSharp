@@ -33,7 +33,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
 
     internal OverlappedRequest(ReadOnlyMemory<byte> buffer, string operation, byte? pipeId = null, UsbDevice? owner = null,
         PipeEventPool? pool = null, PipeCompletionPort? port = null)
-        : base(TaskCreationOptions.RunContinuationsAsynchronously)
+        : base(port?.SystemWorkers == true ? TaskCreationOptions.None : TaskCreationOptions.RunContinuationsAsynchronously)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(operation);
         _length = buffer.Length;
@@ -182,16 +182,32 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
 
     private void CompletePortPacket(bool hasLength, uint bytes)
     {
+        if (!hasLength) { OnSignal(); return; }
+        Exception? failure;
         lock (this)
         {
             if (_state != State.Pending) return;
-            if (!hasLength) { OnSignal(); return; }
-            if (bytes > (uint)_length) Finish(0, new InvalidDataException("异步传输完成长度超过缓冲区。"));
-            else Finish(bytes, null);
+            failure = bytes > (uint)_length ? new InvalidDataException("异步传输完成长度超过缓冲区。") : null;
+            failure = Retire(failure);
         }
+        Publish(bytes, failure);
+
     }
 
     private void Finish(uint count, Exception? failure)
+    {
+        failure = Retire(failure);
+        if (_port?.SystemWorkers == true)
+        {
+            // Finish also handles synchronous submission failures and exceptional
+            // re-queries. Those paths hold request locks, so defer publishing.
+            ThreadPool.UnsafeQueueUserWorkItem(static p => p.request.Publish(p.count, p.failure),
+                (request: this, count, failure), preferLocal: false);
+        }
+        else Publish(count, failure);
+    }
+
+    private Exception? Retire(Exception? failure)
     {
         // Pending IOCP requests are removed by the dequeue; rejected submissions have no packet.
         if (_port is not null && _state != State.Pending) _port.Detach(_overlapped);
@@ -202,7 +218,11 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
         OnReleased();
         if (_cancelAccepted && failure is UsbException { NativeErrorCode: NativeConstants.ERROR_OPERATION_ABORTED })
             failure = new OperationCanceledException("本次管道传输已取消。", failure, _token);
-        failure ??= _coordinationFailure;
+        return failure ?? _coordinationFailure;
+    }
+
+    private void Publish(uint count, Exception? failure)
+    {
         if (failure is OperationCanceledException) SetFromTask(FailedTask(failure));
         else if (failure is null) SetResult((int)count);
         else SetException(failure);
