@@ -39,3 +39,5 @@ python -B "$study/compare.py" "$study/slot-receipt/runs.jsonl" --slot-receipt
 dotnet build benchmarks/UsbSharp.LibUsbDotNetComparison -c Release -warnaserror
 python -B "$study/compare.py" artifacts/new-slot-receipt.jsonl --slot-receipt --collect
 ```
+
+后续对照测量了[扫描通知逐次传入取消令牌的分配成本](../scan-cancel/README.md)。

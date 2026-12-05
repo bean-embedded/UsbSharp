@@ -118,7 +118,7 @@ internal static class CanLoopbackStream
     }
 
     internal static async Task<CanRun> MeasureAsync(CanLoopback.BulkTransfer bulk, string backend, bool rawIo,
-        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null, StopTimeline? timeline = null, int readDepth = 1, ReusableReadSession? session = null, bool notifyOnce = false, TaskSessionAdapter? taskSession = null, Func<long>? readAlternateQueries = null)
+        CanCredits credit, int seconds, int window, CanWorkload workload, CancellationToken token, CanPipeWorkers? workers = null, StopTimeline? timeline = null, int readDepth = 1, ReusableReadSession? session = null, bool notifyOnce = false, TaskSessionAdapter? taskSession = null, Func<long>? readAlternateQueries = null, bool wakeScanOnCancellation = false)
     {
         if (readDepth is not (1 or 4) || (workers is { Session: null } && readDepth != 1))
             throw new ArgumentOutOfRangeException(nameof(readDepth));
@@ -208,6 +208,8 @@ internal static class CanLoopbackStream
             }
             await NextReport();
             before = credit.Counters;
+            using var cancelWake = wakeScanOnCancellation ? signal!.WakeOnCancellation(token) : default;
+            var scanToken = wakeScanOnCancellation ? CancellationToken.None : token;
 #if USBSHARP_CPU_PROFILE
             JetBrains.Profiler.Api.MeasureProfiler.StartCollectingData();
 #endif
@@ -307,9 +309,15 @@ internal static class CanLoopbackStream
                     // 尚有可按序消费的结果时继续收割，给状态及 OUT 每轮同样的处理机会。
                     if (!reads[head].IsCompleted && !update.IsCompleted && !(write.Active && write.IsCompleted) && !alarm.IsCompleted)
                     {
-                        var wait = signal.WaitAsync(token);
+                        if (wakeScanOnCancellation) token.ThrowIfCancellationRequested();
+                        var wait = signal.WaitAsync(scanToken);
                         if (probe is null || stopping) await wait;
-                        else await probe.Observe(wait, windowTransfers);
+                        else
+                        {
+                            probe.RecordChannelRead(wait);
+                            await probe.Observe(wait, windowTransfers);
+                        }
+                        if (wakeScanOnCancellation) token.ThrowIfCancellationRequested();
                     }
                 }
                 else if (workers is not null) workers.WaitForCompletion(wakeDeadline);
@@ -427,6 +435,9 @@ internal sealed class CompletionSignal
         if (awaiter.IsCompleted) _wake();
         else awaiter.UnsafeOnCompleted(_wake);
     }
+
+    internal CancellationTokenRegistration WakeOnCancellation(CancellationToken token) =>
+        token.UnsafeRegister(static state => ((CompletionSignal)state!).Notify(), this);
 
     internal ValueTask<byte> WaitAsync(CancellationToken token) => _channel.Reader.ReadAsync(token);
 }

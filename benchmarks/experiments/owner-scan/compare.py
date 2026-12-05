@@ -15,8 +15,8 @@ sys.path.insert(0, str(HERE.parent / 'threadpool-spin'))
 from study import APP, CLI, KEY, cpu, digest, validate_workload
 
 SCHEDULE = [('cpu', order) for order in ('BN', 'NB', 'NB', 'BN', 'BN', 'NB')] + [('diagnostic', 'BN'), ('diagnostic', 'NB')]
-CALLER = {'B': 'when-any', 'N': 'owner-scan', 'R': 'slot-receipt'}
-BACKEND = {'B': 'UsbSharp session Task delivery', 'N': 'UsbSharp session owner notification', 'R': 'UsbSharp session slot receipt'}
+CALLER = {'B': 'when-any', 'N': 'owner-scan', 'R': 'slot-receipt', 'W': 'scan-cancel-once'}
+BACKEND = {'B': 'UsbSharp session Task delivery', 'N': 'UsbSharp session owner notification', 'R': 'UsbSharp session slot receipt', 'W': 'UsbSharp session scan cancel once'}
 
 
 def hashes():
@@ -36,6 +36,9 @@ def check(row, header):
         if (not probe or probe['Resumes'] <= 0 or min(probe['BeforeFirst'], probe['Harvested']) < 0
                 or probe['BeforeFirst'] + probe['Harvested'] != probe['Completed'] or probe['Completed'] != result['WindowTransfers']):
             raise ValueError('Inconsistent resume counters')
+        if any('W' in order for _, order in header['schedule']):
+            if not (0 < probe['ObservedPendingReads'] <= probe['QueuedReads'] <= probe['ChannelReads']):
+                raise ValueError('Inconsistent channel read counters')
     elif probe is not None:
         raise ValueError('Diagnostic probe enabled in CPU measurement')
 
@@ -110,6 +113,10 @@ def summarize(path, schedule):
         resumes = sum(p['Resumes'] for p in observations)
         transfers = sum(p['Completed'] for p in observations)
         harvested = sum(p['Harvested'] for p in observations)
+        if 'W' in arms:
+            queued = sum(p['QueuedReads'] for p in observations)
+            print('channel queued reads', arm, queued, 'per 10k', round(10000 * queued / transfers, 2),
+                  'probe-predicted B/transfer', round((96 if arm == 'R' else 0) * queued / transfers, 4))
         print('pooled diagnostic', arm, 'resumes per 10k', round(10000 * resumes / transfers, 2),
               'harvest per resume', round(harvested / resumes, 4))
     print('verified frames including warmup', sum(r['result']['RxVerified'] for r in rows))
@@ -119,8 +126,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('file', type=Path)
     parser.add_argument('--collect', action='store_true')
-    parser.add_argument('--slot-receipt', action='store_true', help='pair owner-scan Tasks (N) with slot receipts (R)')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--scan-cancel', action='store_true', help='pair per-read (R) with per-loop (W) cancellation')
+    mode.add_argument('--slot-receipt', action='store_true', help='pair owner-scan Tasks (N) with slot receipts (R)')
     args = parser.parse_args()
-    schedule = [(p, o.translate(str.maketrans("BN", "NR"))) for p,o in SCHEDULE] if args.slot_receipt else SCHEDULE
+    arms = "RW" if args.scan_cancel else "NR" if args.slot_receipt else "BN"
+    schedule = [(p, o.translate(str.maketrans("BN", arms))) for p,o in SCHEDULE]
     if args.collect: collect(args.file, schedule)
     summarize(args.file, schedule)

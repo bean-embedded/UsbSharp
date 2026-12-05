@@ -17,6 +17,8 @@ internal static unsafe class MultiEndpointTests
         ("扫描通知：取消后等待全部原生终态", () => TaskDrain(true)),
         ("槽位凭据：唯一的完成早于等待，旧凭据不能读取或归还新一代", () => TaskBufferLease(true, true)),
         ("槽位凭据：取消后在原生终态前拒绝归还，终态后保留令牌", () => TaskDrain(true, true)),
+        ("扫描等待：检查后唯一一次取消可唤醒消费者，原生请求继续排空", () => TaskDrain(true, true, cancelBetweenCheckAndWait: true)),
+        ("扫描诊断：区分内联信号、已完成排队读取和仍挂起的读取", ChannelReadCounters),
         ("槽位凭据：队首在途时交付后槽异常，下一代仍可成功", ReceiptFailure)
     ];
 
@@ -162,7 +164,7 @@ internal static unsafe class MultiEndpointTests
         static bool Query(NativeOverlapped* ov, out uint n) { n = 7; return true; }
     }
 
-    private static void TaskDrain(bool ownerNotify, bool reuseResults = false)
+    private static void TaskDrain(bool ownerNotify, bool reuseResults = false, bool cancelBetweenCheckAndWait = false)
     {
         using var stop = new CancellationTokenSource();
         using var submitted = new CountdownEvent(3);
@@ -180,10 +182,22 @@ internal static unsafe class MultiEndpointTests
             adapter.Submit(0x81, 1, adapter.Buffer(0x81, 1), stop.Token),
             adapter.Submit(0x83, 0, adapter.Buffer(0x83), stop.Token)];
         using var registration = stop.Token.Register(adapter.Stop);
+        var scan = adapter.ScanSignal;
+        using var cancelWake = cancelBetweenCheckAndWait ? scan!.WakeOnCancellation(stop.Token) : default;
         try
         {
             Check.True(submitted.Wait(TimeSpan.FromSeconds(3)));
+            stop.Token.ThrowIfCancellationRequested();
             stop.Cancel();
+            if (cancelBetweenCheckAndWait)
+            {
+                // 原生完成事件仍被扣住。取消是检查之后唯一可能唤醒此次读取的信号。
+                var read = scan!.WaitAsync(CancellationToken.None);
+                Check.True(read.IsCompletedSuccessfully);
+                read.GetAwaiter().GetResult();
+                var error = Check.Throws<OperationCanceledException>(stop.Token.ThrowIfCancellationRequested);
+                Check.Equal(stop.Token, error.CancellationToken);
+            }
             Check.True(cancelled.Wait(TimeSpan.FromSeconds(3)));
             Check.True(tasks.All(t => !t.IsCompleted));
             Check.Throws<InvalidOperationException>(() => adapter.Return(0x81, 0, tasks[0]));
@@ -222,6 +236,32 @@ internal static unsafe class MultiEndpointTests
             cancelled.Signal();
             if (permitCompletion.IsSet) Kernel32Native.SetEvent(ov->EventHandle & ~1);
             return true;
+        }
+    }
+
+    private static void ChannelReadCounters()
+    {
+        using var stop = new CancellationTokenSource();
+        foreach (var token in new[] { stop.Token, CancellationToken.None })
+        {
+            var signal = new CompletionSignal();
+            var probe = new ConsumerResumeProbe { Deadline = long.MaxValue };
+            signal.Notify();
+            var buffered = signal.WaitAsync(token);
+            probe.RecordChannelRead(buffered);
+            buffered.GetAwaiter().GetResult();
+
+            var alreadySignaled = signal.WaitAsync(token);
+            signal.Notify();
+            Check.True(alreadySignaled.IsCompletedSuccessfully);
+            probe.RecordChannelRead(alreadySignaled);
+            alreadySignaled.GetAwaiter().GetResult();
+
+            var pending = signal.WaitAsync(token);
+            probe.RecordChannelRead(pending);
+            signal.Notify();
+            pending.GetAwaiter().GetResult();
+            Check.Equal((3, 2, 1), probe.ChannelCounts);
         }
     }
 

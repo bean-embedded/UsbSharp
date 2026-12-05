@@ -22,6 +22,7 @@ internal static class CanLoopbackTests
         ("Loopback: 取消期间其他槽失败时保留两个错误并排空", () => NonHeadFailure(secondary: true)),
         ("Loopback: 单次通知在统计等待期间传递后槽取消", () => NonHeadFailure(independentCancel: true, notifyOnce: true)),
         ("Loopback: 单次通知在发送窗口打断队首等待并排空", () => NonHeadFailure(inWindow: true, secondary: true, notifyOnce: true)),
+        ("Loopback: 整轮取消唤醒收发循环并等待已接纳的读请求", () => NonHeadFailure(inWindow: true, notifyOnce: true, cancelWindow: true)),
         ("Loopback: 单次通知的统计期限保留超时语义", () => InitialReportTimeout(true)),
         ("Loopback: 深度四的第三笔提交失败后等待前两笔全部排空", PartialReadSubmission),
         ("Loopback: 坏状态包与排空断连同时可追溯", CleanupFailure),
@@ -71,7 +72,7 @@ internal static class CanLoopbackTests
         Check.Equal(3, output.Result(deadline.Token));
     }
 
-    private static void NonHeadFailure(bool immediate = false, bool headSucceeds = false, bool secondary = false, bool inWindow = false, bool independentCancel = false, bool notifyOnce = false)
+    private static void NonHeadFailure(bool immediate = false, bool headSucceeds = false, bool secondary = false, bool inWindow = false, bool independentCancel = false, bool notifyOnce = false, bool cancelWindow = false)
     {
         var reads = Enumerable.Range(0, 4).Select(_ => new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
         var status = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -85,20 +86,23 @@ internal static class CanLoopbackTests
         int count = 0;
         int reports = 0, writes = 0;
         using var readStop = new CancellationTokenSource();
+        var timeline = cancelWindow ? new StopTimeline() : null;
         if (immediate) reads[2].SetException(primary);
-        var run = CanLoopbackStream.MeasureAsync(Submit, "test", false, CanCredits.FromReply(sync, 123), 1, 14,
-            new("fake", 80_000_000, new string('0', 44)), watchdog.Token, readDepth: 4, notifyOnce: notifyOnce);
+        var run = CanLoopbackStream.MeasureAsync(Submit, "test", false, CanCredits.FromReply(sync, 123), cancelWindow ? 30 : 1, 14,
+            new("fake", 80_000_000, new string('0', 44)), watchdog.Token, timeline: timeline, readDepth: 4, notifyOnce: notifyOnce, wakeScanOnCancellation: cancelWindow);
         try
         {
             if (inWindow) Check.Equal(1, writes);
             if (headSucceeds) reads[0].SetResult(0);
-            if (independentCancel)
+            if (cancelWindow) watchdog.Cancel();
+            else if (independentCancel)
             {
                 readStop.Cancel();
                 reads[2].SetCanceled(readStop.Token);
             }
             else if (!immediate) reads[2].SetException(primary);
             Check.True(canceled.Wait(TimeSpan.FromSeconds(2)), "队首或统计仍挂起时没有发起取消。");
+            if (timeline is not null) Check.True(SpinWait.SpinUntil(() => Volatile.Read(ref timeline.CancelStarted) != 0, TimeSpan.FromSeconds(2)));
             if (secondary) reads[1].SetException(other);
             Check.True(!run.IsCompleted, "未等待其余读取收尾。");
         }
@@ -111,6 +115,11 @@ internal static class CanLoopbackTests
         {
             var error = Check.Throws<AggregateException>(() => run.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult());
             Check.True(ReferenceEquals(primary, error.InnerExceptions[0]) && ReferenceEquals(other, error.InnerExceptions[1].InnerException));
+        }
+        else if (cancelWindow)
+        {
+            var error = Check.Throws<OperationCanceledException>(() => run.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult());
+            Check.Equal(watchdog.Token, error.CancellationToken);
         }
         else if (independentCancel)
         {
