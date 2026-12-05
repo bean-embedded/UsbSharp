@@ -12,4 +12,8 @@ internal sealed class BenchmarkEvents : EventSource
 
     [Event(2, Level = EventLevel.Informational)]
     public void WindowStop() => WriteEvent(2);
+
+    // ETW records the native thread ID in the event header before the window starts.
+    [Event(3, Level = EventLevel.Informational)]
+    public void SessionOwner() => WriteEvent(3);
 }
