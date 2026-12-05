@@ -45,13 +45,11 @@ internal static unsafe class DeviceLifetimeTests
         ("System: 集中等待时第三笔单独取消，队首挂起，其余读取按序排空", () => SystemFourReadCancel(true)),
         ("System: 关闭会话等待四笔真实读取到达终态并解除固定", () => SystemFourReadClose(false)),
         ("System: 集中等待的关闭操作等待查询和解除固定", () => SystemFourReadClose(true)),
-        ("IOCP: 同步返回的读取也收割完成包，保留短读长度", () => PortInlineRead(false)),
-        ("IOCP: 成功完成包提供真实短读字节数", () => PortInlineRead(true)),
-        ("IOCP: 24 笔并发读取覆盖固定槽和溢出，终态后再复用", PortStorageOverflow),
+        ("IOCP: 同步返回的读取也收割完成包，保留短读长度", PortInlineRead),
         ("IOCP: 系统工作线程上阻塞的用户续体不能阻止另一笔公开请求完成", PortBlockedConsumer),
         ("IOCP: 定向取消第三次读取，其他读取正常交付", () => SystemFourReadCancel(false, port: true)),
         ("IOCP: 关闭等待真实取消完成和解除固定", () => SystemFourReadClose(false, port: true)),
-        ("IOCP: 丢失查询通知时重查终态并交付原始异常", PortQueryFailure),
+        ("IOCP: 错误包查询抛异常后重查并保留原生失败", PortQueryFailure),
         ("AsyncPipes: 公开读写拒绝无效端点和已关闭会话", PublicValidation),
         ("AsyncPipes: 挂起读取写入指定切片并返回短读长度", ReadSlice),
         ("AsyncPipes: 写入只读切片并报告短写，不补发", WriteSlice),
@@ -1090,9 +1088,9 @@ internal static unsafe class DeviceLifetimeTests
         Check.True(fake.File.IsClosed);
     });
 
-    private static void PortInlineRead(bool packetLengths) => WithSystemPipe((fake, server) =>
+    private static void PortInlineRead() => WithSystemPipe((fake, server) =>
     {
-        fake.Device.EnablePipeCompletionPortExperiment(packetLengths);
+        fake.Device.EnablePipeCompletionPort();
         for (int i = 0; i < 32; i++)
         {
             server.WriteByte((byte)i);
@@ -1107,7 +1105,7 @@ internal static unsafe class DeviceLifetimeTests
 
     private static void PortBlockedConsumer() => WithSystemPipe((fake, server) =>
     {
-        fake.Device.EnablePipeCompletionPortExperiment(packetLengths: true, systemWorkers: true);
+        fake.Device.EnablePipeCompletionPort();
         var first = fake.CreateRequest();
         var second = fake.CreateRequest();
         byte[] a = new byte[8], b = new byte[8];
@@ -1127,37 +1125,18 @@ internal static unsafe class DeviceLifetimeTests
         Check.Equal((byte)2, b[0]);
     });
 
-    private static void PortStorageOverflow() => WithSystemPipe((fake, server) =>
-    {
-        fake.Device.EnablePipeCompletionPortExperiment(packetLengths: true, reuseStorage: true);
-        var addresses = new HashSet<nint>();
-        for (int round = 0; round < 2; round++)
-        {
-            var reads = Enumerable.Range(0, 24).Select(_ => fake.CreateRequest()).ToArray();
-            foreach (var read in reads) read.Start(pooled: true);
-            Check.Equal(reads.Length, reads.Select(read => read.SubmittedAddress).Distinct().Count());
-            if (round == 0) addresses.UnionWith(reads.Select(read => read.SubmittedAddress));
-            else Check.True(reads.Count(read => addresses.Contains(read.SubmittedAddress)) >= 16);
-            for (int i = 0; i < reads.Length; i++)
-            {
-                server.WriteByte((byte)(i + round));
-                Check.Equal(1, reads[i].Result());
-                Check.Equal((byte)(i + round), reads[i].Memory.GetSpan()[0]);
-                Check.Equal(1, reads[i].Memory.UnpinCalls);
-            }
-        }
-    });
-
     private static void PortQueryFailure() => WithSystemPipe((fake, server) =>
     {
-        fake.Device.EnablePipeCompletionPortExperiment();
+        fake.Device.EnablePipeCompletionPort();
         var read = fake.CreateRequest();
         var failure = new IOException("IOCP query failure");
         int calls = 0;
         read.BeforeQueryReturn = () => { if (Interlocked.Increment(ref calls) == 1) throw failure; };
         read.Start(pooled: true);
-        server.WriteByte(42);
-        Check.True(ReferenceEquals(failure, Check.Throws<IOException>(() => read.Result())));
+        // Error completions consult the native result. Break the pipe, then let
+        // the retry observe the real terminal error before releasing the buffer.
+        server.Dispose();
+        Check.Throws<UsbException>(() => read.Result());
         Check.Equal(2, calls);
         Check.Equal(1, read.Memory.UnpinCalls);
     });
@@ -1165,7 +1144,7 @@ internal static unsafe class DeviceLifetimeTests
     private static void SystemFourReadCancel(bool centralized, bool port = false) => WithSystemPipe((fake, server) =>
     {
         using var stop = new CancellationTokenSource();
-        if (port) fake.Device.EnablePipeCompletionPortExperiment();
+        if (port) fake.Device.EnablePipeCompletionPort();
         else if (centralized) fake.Device.EnableDeviceCompletionWaitExperiment();
         int target = centralized || port ? 2 : 1;
         Request[] reads = StartFourReads(fake, stop.Token, target, port);
@@ -1198,7 +1177,7 @@ internal static unsafe class DeviceLifetimeTests
 
     private static void SystemFourReadClose(bool centralized, bool port = false) => WithSystemPipe((fake, _) =>
     {
-        if (port) fake.Device.EnablePipeCompletionPortExperiment();
+        if (port) fake.Device.EnablePipeCompletionPort();
         else if (centralized) fake.Device.EnableDeviceCompletionWaitExperiment();
         Request[] reads = StartFourReads(fake, port: port);
         using var queryEntered = new ManualResetEventSlim();

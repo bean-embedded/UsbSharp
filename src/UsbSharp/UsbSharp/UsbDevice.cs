@@ -77,8 +77,14 @@ namespace UsbSharp
         /// <exception cref="UsbException">打开文件或初始化 WinUSB 失败。</exception>
         public static UsbDevice Open(string devicePath)
         {
-            return OpenCore(devicePath, CreateDeviceFile,
+            var device = OpenCore(devicePath, CreateDeviceFile,
                 WinUsbNative.WinUsb_Initialize, WinUsbNative.WinUsb_Free);
+            if (AppContext.TryGetSwitch("UsbSharp.WinUsb.UseThreadPoolIo", out bool enabled) && enabled)
+            {
+                try { device.EnablePipeCompletionPort(); }
+                catch { device.Dispose(); throw; }
+            }
+            return device;
         }
 
         internal static unsafe UsbDevice OpenCore(string devicePath,
@@ -585,13 +591,15 @@ namespace UsbSharp
             return WinUsbNative.WinUsb_GetOverlappedResult(_interfaceHandle, overlapped, out count, wait: false);
         }
 
-        internal void EnablePipeCompletionPortExperiment(bool packetLengths = false, bool reuseStorage = false, bool systemWorkers = false)
+        internal bool UsesThreadPoolIo => _pipePort is not null;
+
+        internal void EnablePipeCompletionPort()
         {
             lock (_lifecycleSync)
             {
                 ObjectDisposedException.ThrowIf(IsDisposed, this);
                 if (_asyncEvents is not null || _pipePort is not null) throw new InvalidOperationException("Select the completion backend before the first pipe transfer.");
-                _pipePort = new PipeCompletionPort(_file!, packetLengths, reuseStorage, systemWorkers);
+                _pipePort = new PipeCompletionPort(_file!);
             }
         }
 

@@ -33,7 +33,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
 
     internal OverlappedRequest(ReadOnlyMemory<byte> buffer, string operation, byte? pipeId = null, UsbDevice? owner = null,
         PipeEventPool? pool = null, PipeCompletionPort? port = null)
-        : base(port?.SystemWorkers == true ? TaskCreationOptions.None : TaskCreationOptions.RunContinuationsAsynchronously)
+        : base(port is not null ? TaskCreationOptions.None : TaskCreationOptions.RunContinuationsAsynchronously)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(operation);
         _length = buffer.Length;
@@ -53,8 +53,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
             _slot = pool?.Rent();
             if (port is null) _event = _slot is null ? createdEvent = new ManualResetEvent(false) : _slot.Event;
             // 尾部 1 字节仅为空传输提供有效地址，不计入 BufferLength。
-            if (port is not null) allocated = port.RentStorage(this);
-            if (allocated == null) allocated = (NativeOverlapped*)NativeMemory.AllocZeroed((nuint)sizeof(NativeOverlapped) + 1);
+            allocated = (NativeOverlapped*)NativeMemory.AllocZeroed((nuint)sizeof(NativeOverlapped) + 1);
             // The event backend suppresses IOCP delivery. A port-backed request leaves hEvent zero.
             if (_event is not null) allocated->EventHandle = _event.SafeWaitHandle.DangerousGetHandle() | 1;
             _overlapped = allocated;
@@ -62,7 +61,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
         }
         catch
         {
-            if (port?.ReturnStorage(allocated) != true) NativeMemory.Free(allocated);
+            NativeMemory.Free(allocated);
             try { _slot?.Return(); createdEvent?.Dispose(); }
             finally { Unpin(pin); }
             throw;
@@ -172,8 +171,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
     // the caller still queries WinUSB to preserve partial-transfer and cancel details.
     internal void OnPortPacket(bool hasLength, uint bytes)
     {
-        // A user-defined Unpin may synchronously wait for another request. Keep the
-        // port worker available to collect that request, even on another endpoint.
+        // Unpin may synchronously call back into user code. Keep that work off the native callback.
         if (_unpinOwner is not null)
             ThreadPool.UnsafeQueueUserWorkItem(static p => p.request.CompletePortPacket(p.hasLength, p.bytes),
                 (request: this, hasLength, bytes), preferLocal: false);
@@ -191,13 +189,12 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
             failure = Retire(failure);
         }
         Publish(bytes, failure);
-
     }
 
     private void Finish(uint count, Exception? failure)
     {
         failure = Retire(failure);
-        if (_port?.SystemWorkers == true)
+        if (_port is not null)
         {
             // Finish also handles synchronous submission failures and exceptional
             // re-queries. Those paths hold request locks, so defer publishing.
@@ -241,7 +238,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
 
     private void ReleaseResources()
     {
-        if (_port?.ReturnStorage(_overlapped) != true) NativeMemory.Free(_overlapped);
+        NativeMemory.Free(_overlapped);
         _overlapped = null;
         MemoryHandle pin = _pin;
         _pin = default;

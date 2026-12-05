@@ -19,6 +19,7 @@ ORDERS = ('PIL', 'ILP', 'LPI', 'LIP', 'IPL', 'PLI')
 SPIN = 'System.Threading.ThreadPool.UnfairSemaphoreSpinLimit'
 APP = ROOT / 'benchmarks/UsbSharp.LibUsbDotNetComparison/bin/Release/net11.0-windows/UsbSharp.LibUsbDotNetComparison.dll'
 BACKENDS = {
+    'public': ('pool', 'windows-pool', 'libusbdotnet'),
     'initial': ('pool', 'iocp', 'libusbdotnet'),
     'fast': ('pool', 'iocp-length', 'libusbdotnet'),
     'storage': ('iocp-length', 'iocp-storage', 'libusbdotnet'),
@@ -33,7 +34,7 @@ def backend(phase, arm):
 def validate(row, header, phase):
     mode = backend(phase, row['arm'])
     if (row['spin'] != 0 or row['dll'] != header['sha256']['UsbSharp.dll'] or
-            row['iocp'] != mode.startswith('iocp') or row.get('backend', mode) != mode):
+            row['iocp'] != (mode.startswith('iocp') or mode == 'windows-pool') or row.get('backend', mode) != mode):
         raise ValueError('Backend, spin limit or assembly mismatch')
     if '原位定时及模式已读回' not in row['restored']:
         raise ValueError('Missing configuration readback')
@@ -51,9 +52,9 @@ def measure_process(dotnet, native, cfg, phase, block, arm):
     mode = backend(phase, arm)
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith(('USBSHARP_', 'COMPLUS_THREADPOOL', 'DOTNET_THREADPOOL'))}
-    uses_port = mode.startswith('iocp')
+    uses_port = mode.startswith('iocp') or mode == 'windows-pool'
     reuse_alternate = mode in ('iocp-length', 'iocp-storage', 'iocp-workers')
-    if uses_port:
+    if mode.startswith('iocp'):
         env['USBSHARP_NATIVE_COMPLETION'] = mode
     if reuse_alternate:
         env['USBSHARP_ALT_QUERY'] = 'reuse'
@@ -137,7 +138,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('file', type=Path)
     parser.add_argument('--collect', action='store_true')
-    parser.add_argument('--phase', choices=tuple(BACKENDS), default='initial')
+    parser.add_argument('--phase', choices=('initial', 'fast', 'storage', 'workers'), default='initial')
     parser.add_argument('--dotnet', default='dotnet')
     parser.add_argument('--native', type=Path, default=ROOT/'artifacts/libusb-c/libusb-1.0.dll')
     args = parser.parse_args()
