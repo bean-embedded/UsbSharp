@@ -10,6 +10,31 @@ public sealed partial class UsbDevice
     internal delegate bool AbortPipeNative(nint handle, byte pipeId);
     private int _activeMaintenance; // 由 _requestSync 保护，设备关闭也要等待切换收尾。
 
+    // 仅实验入口提供活动描述符；按 bInterfaceNumber 映射到唯一的 bAlternateSetting。
+    private byte?[]? _singleAlternates;
+    private bool _countAlternateQueries;
+    private long _alternateQueries;
+
+    internal void ConfigureAlternateQueryExperiment(Descriptors.UsbConfigurationDescriptor? active, bool count)
+    {
+        lock (_lifecycleSync)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            if (_asyncEvents is not null || _singleAlternates is not null)
+                throw new InvalidOperationException("请在首次管道传输前配置实验。");
+            if (active is not null)
+            {
+                var settings = new byte?[256];
+                foreach (var group in active.Interfaces)
+                    if (group.AlternateSettings is [var only]) settings[group.InterfaceNumber] = only.AlternateSetting;
+                _singleAlternates = settings;
+            }
+            _countAlternateQueries = count;
+        }
+    }
+
+    internal long ReadAlternateQueryCount() { lock (_lifecycleSync) return _alternateQueries; }
+
     private sealed class InterfaceState(nint handle)
     {
         internal readonly nint Handle = handle;
@@ -24,6 +49,7 @@ public sealed partial class UsbDevice
             if (Readers?.ContainsKey(pipe) == true) throw new InvalidOperationException("此端点由持续读取会话独占。");
         }
         internal long Generation;
+        internal long ConfirmedGeneration = -1;
         internal bool Changing;
         // _requestSync 保护每条管道的在途计数和本接口的排空信号。
         internal readonly Dictionary<byte, int> ActivePipes = [];
