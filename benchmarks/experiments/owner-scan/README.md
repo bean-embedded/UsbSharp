@@ -39,3 +39,5 @@ python -B "$study/compare.py" "$study/runs.jsonl"
 dotnet build benchmarks/UsbSharp.LibUsbDotNetComparison -c Release -warnaserror
 python -B "$study/compare.py" artifacts/new-owner-scan.jsonl --collect
 ```
+
+后续实验在同一扫描通知下替换逐笔结果对象，见[槽位凭据的真机对照](slot-receipt/README.md)。

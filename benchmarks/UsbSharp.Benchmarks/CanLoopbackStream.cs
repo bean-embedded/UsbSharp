@@ -195,7 +195,7 @@ internal static class CanLoopbackStream
                         timeout.IsCancellationRequested && !token.IsCancellationRequested)
                     { throw new TimeoutException("等待周期统计超时。"); }
                     if (count > 0) credit.Accept(statusBuffer.AsSpan(0, count));
-                    taskSession?.Return(0x83, 0, update.Task!);
+                    taskSession?.Return(0x83, 0, update);
                     update = Submit(0x83, statusBuffer);
                     if (credit.Reports == previous) continue;
                     if (!expectedTx.HasValue) return;
@@ -252,7 +252,7 @@ internal static class CanLoopbackStream
                 if (stopping && (!write.Active && receiver.Frames == issued || alarm.IsCompleted)) break;
                 if (reads[head].IsCompleted)
                 {
-                    var consumed = reads[head].Task;
+                    var consumed = reads[head];
                     int n = reads[head].GetResult();
                     reads[head] = default;
                     long observed = Stopwatch.GetTimestamp();
@@ -267,7 +267,7 @@ internal static class CanLoopbackStream
                         completed.Dispose();
                         operations[head] = null;
                     }
-                    taskSession?.Return(0x81, head, consumed!);
+                    taskSession?.Return(0x81, head, consumed);
                     SubmitRead(head);
                     head = (head + 1) % readDepth;
                 }
@@ -276,14 +276,14 @@ internal static class CanLoopbackStream
                     int n = update.GetResult();
                     if (Stopwatch.GetTimestamp() < windowEnd) windowTransfers++;
                     if (n > 0) credit.Accept(statusBuffer.AsSpan(0, n));
-                    taskSession?.Return(0x83, 0, update.Task!);
+                    taskSession?.Return(0x83, 0, update);
                     update = Submit(0x83, statusBuffer);
                 }
                 if (write.Active && write.IsCompleted)
                 {
                     if (write.GetResult() != batch * TxSize) throw new IOException("0x01 短写，本批发送状态不确定。");
                     if (Stopwatch.GetTimestamp() < windowEnd) windowTransfers++;
-                    taskSession?.Return(0x01, 0, write.Task!);
+                    taskSession?.Return(0x01, 0, write);
                     confirmed += batch;
                     write = default;
                 }
@@ -369,7 +369,8 @@ internal static class CanLoopbackStream
         CanPending Submit(byte address, Memory<byte> buffer, int slot = 0)
         {
             if (workers is not null) return workers.Submit(address, buffer, stop.Token, slot);
-            var task = taskSession?.Submit(address, slot, buffer, stop.Token) ?? bulk(address, buffer, stop.Token);
+            if (taskSession is not null) return taskSession.Submit(address, slot, buffer, stop.Token);
+            var task = bulk(address, buffer, stop.Token);
             perTaskSignal?.Watch(task);
             return new CanPending(task);
         }
@@ -384,17 +385,12 @@ internal static class CanLoopbackStream
                 operations![slot] = operation;
                 reads[slot] = new CanPending(operation.Completion.AsTask());
             }
-            if (readDepth > 1 && workers is null) ThrowIfFailed(reads[slot].Task!);
-        }
-
-        static void ThrowIfFailed(Task<int> read)
-        {
-            if (read.IsFaulted || read.IsCanceled) read.GetAwaiter().GetResult();
+            if (readDepth > 1 && workers is null) reads[slot].ThrowIfFailed();
         }
 
         void CheckReadFailures()
         {
-            foreach (var read in reads) ThrowIfFailed(read.Task!);
+            foreach (var read in reads) read.ThrowIfFailed();
         }
 
         Task<Task> WaitForReadOrControl(Task control, bool includeHead, Task? alarm = null, Task? output = null)
@@ -403,7 +399,7 @@ internal static class CanLoopbackStream
             for (int i = 0; i < reads.Length; i++)
             {
                 Task<int> read = reads[i].Task!;
-                ThrowIfFailed(read);
+                reads[i].ThrowIfFailed();
                 if (!read.IsCompletedSuccessfully || (i == head && includeHead)) waitSet![count++] = read;
             }
             waitSet![count++] = control;

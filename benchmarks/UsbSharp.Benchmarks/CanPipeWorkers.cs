@@ -160,17 +160,26 @@ internal readonly struct CanPending
 {
     internal Task<int>? Task { get; }
     private readonly ICanPending? _pipe;
+    internal TaskSessionAdapter.Receipt Receipt { get; }
+    internal CanPending(TaskSessionAdapter.Receipt receipt) => Receipt = receipt;
     internal CanPending(Task<int> task) => Task = task;
     internal CanPending(ICanPending pipe) => _pipe = pipe;
-    internal bool Active => Task is not null || _pipe is not null;
-    internal bool IsCompleted => Task?.IsCompleted ?? _pipe!.IsCompleted;
-    internal int GetResult() => Task is null ? _pipe!.Result() : Task.GetAwaiter().GetResult();
+    internal bool Active => Task is not null || _pipe is not null || Receipt.Slot is not null;
+    internal bool IsCompleted => Task?.IsCompleted ?? _pipe?.IsCompleted ?? Receipt.IsCompleted;
+    internal int GetResult() => Task is not null ? Task.GetAwaiter().GetResult() : _pipe?.Result() ?? Receipt.Result();
+
+    internal void ThrowIfFailed()
+    {
+        if (Task is { } task && (task.IsFaulted || task.IsCanceled)) task.GetAwaiter().GetResult();
+        Receipt.Slot?.ThrowIfFailed(Receipt.Generation);
+    }
 
     internal Task<int> WaitAsync(CancellationToken token) => Task?.WaitAsync(token) ?? AsTask(token)!;
 
     // 仅周期报告和排空使用。常规收发循环直接消费已经完成的结果。
     internal Task<int>? AsTask(CancellationToken token = default)
     {
+        if (Receipt.Slot is not null) return Receipt.WaitAsync(token);
         if (_pipe is null) return Task;
         try { return System.Threading.Tasks.Task.FromResult(_pipe.Result(token)); }
         catch (OperationCanceledException ex) when (ex.CancellationToken.IsCancellationRequested)
