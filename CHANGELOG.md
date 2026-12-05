@@ -1,6 +1,8 @@
 # 版本变更
 
-## 未发布
+## 0.1.0-preview.5
+
+普通 `ReadAsync` / `WriteAsync` 支持可选的 Windows IOCP 后端。在打开设备前设置 `UsbSharp.WinUsb.UseThreadPoolIo` 即可启用。数组和数组切片的读写按端点复用请求状态，每笔调用保留独立的 `Task<int>` 和取消身份。应用等待原始 Task 结束后即可复用缓冲区。[使用说明](docs/公开API.md#普通异步管道的-windows-线程池完成方式) · [真机测量](benchmarks/experiments/public-pipe-iocp/request-state/README.md)
 
 项目采用 [MIT 许可证](LICENSE)，NuGet 包声明 `MIT` 并附许可证全文。
 
