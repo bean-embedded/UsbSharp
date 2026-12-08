@@ -1,0 +1,74 @@
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using UsbSharp.Linux;
+
+if (args is ["verify", var abi])
+{
+    using var json = JsonDocument.Parse(File.ReadAllText(abi));
+    void Check(bool condition, string name) { if (!condition) throw new InvalidDataException(name); }
+    var layout = json.RootElement;
+    Check(layout.GetProperty("size").GetInt64() == Marshal.SizeOf<ControlTransfer>(), "ctrltransfer size");
+    foreach (var field in new[] { "Type", "Request", "Value", "Index", "Length", "Timeout", "Data" })
+        Check(layout.GetProperty(field).GetInt64() == Marshal.OffsetOf<ControlTransfer>(field).ToInt64(), field);
+    Check(layout.GetProperty("control").GetUInt32() == UsbfsNative.Control, "USBDEVFS_CONTROL");
+    Check(layout.GetProperty("claim").GetUInt32() == UsbfsNative.Claim, "USBDEVFS_CLAIMINTERFACE");
+    Check(layout.GetProperty("release").GetUInt32() == UsbfsNative.Release, "USBDEVFS_RELEASEINTERFACE");
+    Check(layout.GetProperty("flags").GetInt32() == UsbfsNative.OpenFlags, "open flags");
+    Console.WriteLine("PASS target C headers vs managed ABI: size, 7 offsets, 3 ioctls, open flags");
+    string temp = Directory.CreateTempSubdirectory("usbsharp-l1-").FullName;
+    try
+    {
+        void Fixture(string entry, string product)
+        {
+            string path = Directory.CreateDirectory(Path.Combine(temp, entry)).FullName;
+            foreach (var (k,v) in new[] { ("idVendor","34b7"), ("idProduct",product), ("busnum","1"), ("devnum","23") })
+                File.WriteAllText(Path.Combine(path, k), v + "\n");
+        }
+        Fixture("1-6", "6877"); Fixture("1-6:1.0", "6877"); Fixture("1-7", "abcd");
+        Directory.CreateDirectory(Path.Combine(temp, "removed"));
+        var snapshot = UsbfsDeviceInfo.Find(0x34b7, 0x6877, temp).Single();
+        Check(snapshot.Node == "/dev/bus/usb/001/023" && snapshot.Topology == "1-6", "sysfs snapshot");
+        Check(UsbfsDeviceInfo.Find(1, 2, Path.Combine(temp, "absent")).Count == 0, "absent bus");
+        void Error(string path, int errno)
+        {
+            try { using var ignored = UsbfsSession.Open(snapshot with { Node = path }); }
+            catch (UsbfsException ex) when (ex.Errno == errno) { return; }
+            throw new Exception($"Expected errno {errno}");
+        }
+        Error(Path.Combine(temp, "absent"), 2); // ENOENT
+        Error("/dev/null", 25); // ENOTTY on real libc ioctl after open
+        string denied = Path.Combine(temp, "denied");
+        File.WriteAllText(denied, "");
+        if (OperatingSystem.IsLinux()) File.SetUnixFileMode(denied, UnixFileMode.None);
+        Error(denied, 13); // EACCES: verifier intentionally runs as a non-root user
+        Console.WriteLine("PASS sysfs snapshots and libc ENOENT, ENOTTY, EACCES");
+    }
+    finally { Directory.Delete(temp, recursive: true); }
+    SessionCases.Run();
+    return 0;
+}
+if (args.Length is 3 or 5 && args[0] == "probe" && ushort.TryParse(args[1], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ushort vid) &&
+    ushort.TryParse(args[2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ushort pid))
+{
+    byte? number = null;
+    if (args.Length == 5)
+    {
+        if (args[3] != "--claim" || !byte.TryParse(args[4], NumberStyles.None, CultureInfo.InvariantCulture, out byte n)) return 2;
+        number = n;
+    }
+    var matches = UsbfsDeviceInfo.Find(vid, pid);
+    if (matches.Count != 1) { Console.Error.WriteLine($"Expected one {vid:x4}:{pid:x4} device, found {matches.Count}; nothing opened."); return 3; }
+    using var device = UsbfsSession.Open(matches[0]);
+    var config = device.ActiveConfiguration();
+    Console.WriteLine($"{matches[0].Node} topology={matches[0].Topology} {vid:x4}:{pid:x4} active={config?.ConfigurationValue} interfaces={string.Join(',', config?.Interfaces.Select(x => x.InterfaceNumber) ?? [])}");
+    if (number is byte iface)
+    {
+        if (config?.Interfaces.Any(x => x.InterfaceNumber == iface) != true) throw new InvalidOperationException("No such interface in the active configuration.");
+        device.Claim(iface); device.Release(iface);
+        Console.WriteLine($"PASS claim/release bInterfaceNumber={iface}");
+    }
+    return 0;
+}
+Console.Error.WriteLine("verify <abi.json> | probe <VID hex> <PID hex> [--claim <bInterfaceNumber decimal>]");
+return 2;
