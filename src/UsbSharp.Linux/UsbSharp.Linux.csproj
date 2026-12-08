@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../UsbSharp/UsbSharp/Descriptors/*.cs" Link="Descriptors/%(Filename)%(Extension)" />
+    <InternalsVisibleTo Include="UsbSharp.Linux.Tests" />
+  </ItemGroup>
+</Project>

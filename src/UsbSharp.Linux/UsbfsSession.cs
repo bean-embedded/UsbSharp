@@ -1,0 +1,93 @@
+using System.Buffers.Binary;
+using Microsoft.Win32.SafeHandles;
+using UsbSharp.Descriptors;
+
+namespace UsbSharp.Linux;
+
+internal sealed class UsbfsSession : IDisposable
+{
+    internal delegate int ReadControl(SafeFileHandle fd, byte request, ushort value, Span<byte> buffer);
+    internal delegate void InterfaceIo(SafeFileHandle fd, bool claim, byte number);
+    private readonly ReadControl read;
+    private readonly InterfaceIo interfaceIo;
+    private readonly object gate = new();
+    private readonly SafeFileHandle fd;
+    private readonly HashSet<byte> claimed = [];
+    internal UsbDeviceDescriptor Descriptor { get; }
+
+    private UsbfsSession(SafeFileHandle fd, UsbDeviceDescriptor descriptor, ReadControl read, InterfaceIo interfaceIo)
+        => (this.fd, Descriptor, this.read, this.interfaceIo) = (fd, descriptor, read, interfaceIo);
+
+    internal static UsbfsSession Open(UsbfsDeviceInfo snapshot)
+        => OpenOwned(snapshot, UsbfsNative.Open(snapshot.Node), UsbfsNative.ReadControl, UsbfsNative.Interface);
+
+    // Takes ownership even when the descriptor does not match the enumeration snapshot.
+    internal static UsbfsSession OpenOwned(UsbfsDeviceInfo snapshot, SafeFileHandle fd, ReadControl read, InterfaceIo interfaceIo)
+    {
+        try
+        {
+            Span<byte> raw = stackalloc byte[18];
+            ReadExactly(read, fd, 6, 0x0100, raw);
+            var descriptor = UsbDeviceDescriptor.Parse(raw);
+            if (descriptor.VendorId != snapshot.Vendor || descriptor.ProductId != snapshot.Product)
+                throw new IOException("USB address now belongs to a different device.");
+            return new(fd, descriptor, read, interfaceIo);
+        }
+        catch { fd.Dispose(); throw; }
+    }
+
+    private static void ReadExactly(ReadControl read, SafeFileHandle fd, byte request, ushort value, Span<byte> destination)
+    {
+        if (read(fd, request, value, destination) != destination.Length)
+            throw new InvalidDataException("Short USB descriptor or configuration reply.");
+    }
+
+    internal UsbConfigurationDescriptor? ActiveConfiguration()
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(fd.IsClosed, this);
+            Span<byte> active = stackalloc byte[1];
+            ReadExactly(read, fd, 8, 0, active);
+            if (active[0] == 0) return null;
+            Span<byte> header = stackalloc byte[9];
+            for (int index = 0; index < Descriptor.ConfigurationCount; index++)
+            {
+                ushort value = (ushort)(0x0200 | index);
+                ReadExactly(read, fd, 6, value, header);
+                int length = BinaryPrimitives.ReadUInt16LittleEndian(header[2..]);
+                if (header[0] != 9 || header[1] != 2 || length < 9) throw new InvalidDataException("Invalid configuration header.");
+                if (header[5] != active[0]) continue;
+                byte[] raw = new byte[length];
+                ReadExactly(read, fd, 6, value, raw);
+                if (!header.SequenceEqual(raw.AsSpan(0, 9))) throw new InvalidDataException("Configuration header changed.");
+                return UsbConfigurationDescriptor.Parse(raw);
+            }
+            throw new InvalidDataException("Active configuration value not present in device descriptors.");
+        }
+    }
+
+    internal void Claim(byte number)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(fd.IsClosed, this);
+            if (claimed.Contains(number)) throw new InvalidOperationException("Interface already claimed in this session.");
+            interfaceIo(fd, true, number);
+            claimed.Add(number);
+        }
+    }
+
+    internal void Release(byte number)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(fd.IsClosed, this);
+            if (!claimed.Contains(number)) throw new InvalidOperationException("Interface not claimed in this session.");
+            interfaceIo(fd, false, number);
+            claimed.Remove(number);
+        }
+    }
+
+    public void Dispose() { lock (gate) fd.Dispose(); } // usbdev_release also releases any remaining claims.
+}

@@ -1,0 +1,11 @@
+name: Linux usbfs L1
+on: [push, pull_request]
+jobs:
+  abi-and-probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '11.0.x'
+      - run: bash scripts/verify-linux-usbfs.sh
