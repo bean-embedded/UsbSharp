@@ -15,7 +15,24 @@ if (args is ["verify", var abi])
     Check(layout.GetProperty("claim").GetUInt32() == UsbfsNative.Claim, "USBDEVFS_CLAIMINTERFACE");
     Check(layout.GetProperty("release").GetUInt32() == UsbfsNative.Release, "USBDEVFS_RELEASEINTERFACE");
     Check(layout.GetProperty("flags").GetInt32() == UsbfsNative.OpenFlags, "open flags");
-    Console.WriteLine("PASS target C headers vs managed ABI: size, 7 offsets, 3 ioctls, open flags");
+    void Layout<T>(string name) where T : struct
+    {
+        var native = layout.GetProperty(name);
+        Check(native.GetProperty("size").GetInt64() == Marshal.SizeOf<T>(), name + " size");
+        foreach (var field in native.EnumerateObject())
+            if (field.Name != "size") Check(field.Value.GetInt64() == Marshal.OffsetOf<T>(field.Name).ToInt64(), field.Name);
+    }
+    Layout<UsbfsUrb>("urb");
+    Layout<UsbfsPollFd>("poll");
+    Layout<UsbfsSetInterface>("setInterface");
+    Check(layout.GetProperty("setInterfaceRequest").GetUInt32() == UsbfsNative.SetInterfaceRequest, "USBDEVFS_SETINTERFACE");
+    foreach (var (name, expected) in new (string, uint)[] { ("submit", UsbfsUrbPort.SubmitUrb), ("discard", UsbfsUrbPort.DiscardUrb),
+        ("reap", UsbfsUrbPort.ReapUrb), ("caps", UsbfsUrbPort.GetCapabilities), ("reapAfterDisconnect", UsbfsUrbPort.ReapAfterDisconnect),
+        ("eventFlags", UsbfsUrbPort.EventFlags), ("in", (uint)UsbfsUrbPort.In), ("out", (uint)UsbfsUrbPort.Out), ("err", (uint)UsbfsUrbPort.Err),
+        ("hup", (uint)UsbfsUrbPort.Hup), ("invalid", (uint)UsbfsUrbPort.Invalid), ("bulkType", UsbfsUrbPort.BulkType),
+        ("interruptType", UsbfsUrbPort.InterruptType), ("controlType", UsbfsUrbPort.ControlType) })
+        Check(layout.GetProperty(name).GetUInt32() == expected, name);
+    Console.WriteLine("PASS Linux C headers vs managed ABI: control, URB, pollfd, ioctl requests and event flags");
     string temp = Directory.CreateTempSubdirectory("usbsharp-l1-").FullName;
     try
     {
@@ -46,6 +63,7 @@ if (args is ["verify", var abi])
     }
     finally { Directory.Delete(temp, recursive: true); }
     SessionCases.Run();
+    await UrbCases.Run();
     return 0;
 }
 if (args.Length is 3 or 5 && args[0] == "probe" && ushort.TryParse(args[1], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ushort vid) &&
@@ -70,5 +88,10 @@ if (args.Length is 3 or 5 && args[0] == "probe" && ushort.TryParse(args[1], Numb
     }
     return 0;
 }
-Console.Error.WriteLine("verify <abi.json> | probe <VID hex> <PID hex> [--claim <bInterfaceNumber decimal>]");
+if (args is ["board-l2" or "board-l2-cancel" or "board-l2-depth4" or "board-l2-disconnect"])
+{
+    await BoardUrbCases.Run(args[0]);
+    return 0;
+}
+Console.Error.WriteLine("verify <abi.json> | board-l2 | board-l2-cancel | board-l2-depth4 | board-l2-disconnect | probe <VID hex> <PID hex> [--claim <bInterfaceNumber decimal>]");
 return 2;

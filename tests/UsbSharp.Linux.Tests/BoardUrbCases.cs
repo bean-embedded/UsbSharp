@@ -1,0 +1,104 @@
+using UsbSharp.Descriptors;
+using UsbSharp.Linux;
+
+internal static class BoardUrbCases
+{
+    private static readonly TimeSpan Guard = TimeSpan.FromSeconds(8);
+
+    internal static async Task Run(string mode)
+    {
+        var snapshot = UsbfsDeviceInfo.Find(0x34b7, 0x6877).Single();
+        await using var session = UsbfsSession.Open(snapshot);
+        session.Claim(1);
+        // Single-setting firmware: don't issue a redundant SET_INTERFACE before these tests.
+        // It can reset the data toggle even when the alternate setting number is unchanged.
+        var endpoints = session.LoadEndpoints(1);
+        var input = endpoints.Single(x => x.Address == 0x82 && (x.Attributes & 3) == 2);
+        var output = endpoints.Single(x => x.Address == 0x02 && (x.Attributes & 3) == 2);
+        // Test a genuine endpoint-zero short control read through SUBMITURB.
+        byte[] raw = new byte[64];
+        int size = await session.ControlAsync(0x80, 6, 0x0100, 0, raw, 2000).WaitAsync(Guard);
+        Check(size == 18 && UsbDeviceDescriptor.Parse(raw.AsSpan(0, size)) == session.Descriptor, "control descriptor");
+        Console.WriteLine("PASS async Control IN: requested 64 B, matched 18 B device descriptor");
+
+        if (mode == "board-l2-disconnect")
+        {
+            var pending = Enumerable.Range(0, 4).Select(_ => session.TransferAsync(1, input, new byte[512], 5000)).ToArray();
+            // A control completion following the four submissions proves they were accepted first.
+            Check(await session.ControlAsync(0x80, 8, 0, 0, new byte[1], 2000).WaitAsync(Guard) == 1, "submission barrier");
+            Check(pending.All(x => !x.IsCompleted), "pending before detach");
+            Console.WriteLine("READY 4 pending URBs; detach USB/IP now");
+            foreach (var task in pending)
+            {
+                try { await task.WaitAsync(Guard); throw new InvalidOperationException("Pending URB succeeded after detach"); }
+                catch (UsbfsException ex) when (ex.Errno is 19 or 108 or 71 or 104 or 2) { Console.WriteLine($"disconnect completion errno={ex.Errno}"); }
+            }
+            await session.DisposeAsync().AsTask().WaitAsync(Guard);
+            Console.WriteLine("PASS detach with four in-flight reads and bounded close");
+            return;
+        }
+
+        byte[] query = Usb2CanFdProtocol.BuildQuery(Usb2CanFdProtocol.GetVersion);
+        var preflight = new byte[512];
+        var preRead = session.TransferAsync(1, input, preflight, 2000);
+        Check(await session.TransferAsync(1, output, query, 2000).WaitAsync(Guard) == query.Length, "preflight OUT length");
+        int preSize = await preRead.WaitAsync(Guard);
+        string version = Usb2CanFdProtocol.DescribeVersion(Usb2CanFdProtocol.ParseReply(Usb2CanFdProtocol.GetVersion, preflight.AsSpan(0, preSize)));
+        Console.WriteLine($"PASS depth-one Bulk IN/OUT: {preSize} B {version}");
+        if (mode == "board-l2-cancel" || mode == "board-l2-depth4")
+        {
+            await DepthFour(session, input, output, query, mode == "board-l2-cancel");
+            return;
+        }
+        // A quiet board lets a deadline or Dispose supply the only wake.
+        var deadline = session.TransferAsync(1, input, new byte[512], 100);
+        try { await deadline.WaitAsync(Guard); throw new InvalidOperationException("expected deadline"); }
+        catch (TimeoutException) when (deadline.IsFaulted) { }
+        Console.WriteLine("PASS silent Bulk IN reports the request's deadline after reap");
+
+        var closing = Enumerable.Range(0, 4).Select(_ => session.TransferAsync(1, input, new byte[512])).ToArray();
+        Check(await session.ControlAsync(0x80, 8, 0, 0, new byte[1], 2000).WaitAsync(Guard) == 1, "close submission barrier");
+        await session.DisposeAsync().AsTask().WaitAsync(Guard);
+        foreach (var task in closing)
+        {
+            try { await task; throw new InvalidOperationException("silent read survived close"); }
+            catch (ObjectDisposedException) { }
+        }
+        await using var reopened = UsbfsSession.Open(snapshot);
+        reopened.Claim(1); reopened.Release(1);
+        Console.WriteLine("PASS silent close drained all four URBs and allowed reopen and claim");
+    }
+
+    private static async Task DepthFour(UsbfsSession session, UsbEndpointDescriptor input, UsbEndpointDescriptor output, byte[] query, bool cancelThird)
+    {
+        for (int round = 0; round < 32; round++)
+        {
+            using var cancel = new CancellationTokenSource();
+            var buffers = Enumerable.Range(0, 4).Select(_ => new byte[512]).ToArray();
+            var reads = buffers.Select((b, i) => session.TransferAsync(1, input, b, 5000, cancelThird && i == 2 ? cancel.Token : default)).ToArray();
+            Check(await session.ControlAsync(0x80, 8, 0, 0, new byte[1], 2000).WaitAsync(Guard) == 1, "submission barrier");
+            Check(reads.All(x => !x.IsCompleted), "4 pending before cancellation");
+            if (cancelThird)
+            {
+                cancel.Cancel();
+                try { await reads[2].WaitAsync(Guard); throw new InvalidOperationException("third read did not cancel"); }
+                catch (OperationCanceledException ex) when (ex.CancellationToken == cancel.Token) { }
+            }
+            for (int slot = 0; slot < 4; slot++)
+            {
+                if (cancelThird && slot == 2) continue;
+                Check(!reads[slot].IsCompleted, "unrelated read completed early");
+                Check(await session.TransferAsync(1, output, query, 2000).WaitAsync(Guard) == query.Length, "Bulk OUT length");
+                int n;
+                try { n = await reads[slot].WaitAsync(Guard); }
+                catch (Exception ex) { throw new IOException($"round={round + 1} slot={slot} read tasks: {string.Join(',', reads.Select(x => x.Status))}", ex); }
+                Check(n < buffers[slot].Length, "short Bulk IN");
+                Usb2CanFdProtocol.DescribeVersion(Usb2CanFdProtocol.ParseReply(Usb2CanFdProtocol.GetVersion, buffers[slot].AsSpan(0, n)));
+            }
+        }
+        Console.WriteLine(cancelThird ? "PASS 32 rounds: third Bulk IN canceled with original token; 96 verified short replies on the other slots"
+            : "PASS 32 rounds of depth-four Bulk: 128 verified short replies");
+    }
+
+    private static void Check(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }
+}
