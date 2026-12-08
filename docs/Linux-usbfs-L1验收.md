@@ -30,4 +30,13 @@ SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="34b7", ATTR{idPro
 
 - WSL2 Ubuntu 22.04.5，Linux `6.6.87.2-microsoft-standard-WSL2` x86-64，SDK 11.0.100，uid 1000。Release 编译与 C 头文件探针通过。`usbdevfs_ctrltransfer` 大小 24 B、7 个字段偏移、3 个 ioctl 号和打开标志与托管定义一致。
 - 临时 sysfs 树：过滤非目标和接口条目、枚举期间消失、总线和地址格式。实际 libc 调用：不存在的节点（ENOENT）、无读写权限（EACCES）、非 USB fd（ENOTTY）。注入控制结果：不同型号复用地址、活动配置值与枚举索引不等、短描述符、EBUSY 后重试、重复 claim/release 与 Dispose。
-- Windows Release 回归：x64、x86 各 348/348。Windows 看见 DM-USB2CANFD-S，WSL 探针匹配 0 台；本轮没有 Linux USB 成功 ioctl 的真机数据。放行仍需普通用户运行两条 probe，看见正确活动配置、接口号以及 `PASS claim/release bInterfaceNumber=2`；实际接口忙/拔除须与注入记录分开。
+- Windows Release 回归：x64、x86 各 348/348。
+
+### USB2CANFD-S 真机：WSL2 + usbipd-win 5.3.0
+
+- Windows 将 `34b7:6877`（BUSID `3-2`）转发到 Ubuntu-22.04。规则未安装时，普通用户打开节点得到真实 `EACCES`（13）。加入上面的 VID/PID 专属规则后重挂，节点权限变为 `root:plugdev 0660`，无需 root 运行探针。
+- 普通用户分别运行只读和 `--claim 2` 两种探针：设备复核成功，活动配置值 `1`，接口号 `0,1,2,3,4`，接口 `2` 成功声明并释放。
+- 普通用户的独立进程先用 usbfs 占用接口 `2`，探针返回真实 `EBUSY`（16）。占用进程释放后，探针立即重新成功声明并释放该接口。
+- 用 `usbipd detach` 模拟移除后，探针报告匹配 `0` 台并退出 `3`；重新附加后，设备节点由 `/dev/bus/usb/001/003` 变为 `/dev/bus/usb/001/004`，描述符读取和 claim/release 再次通过。
+
+上述结果验证了 WSL2 下的 L1 真机路径；转发断开不是原生 Linux 物理拔插验收，也没有覆盖带在途 URB 的断连或排空。
