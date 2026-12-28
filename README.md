@@ -97,6 +97,6 @@ CAN FD 外部回环的历史对照使用 64 字节帧、5 Mbit/s 数据段和深
 
 ## 平台与项目
 
-上述性能记录来自 Windows 历史版本。两端支持异步控制传输、Bulk 和 Interrupt。参见[公开 API 与平台边界](docs/公开API.md)。[版本变更](CHANGELOG.md) · [持续读取 API 规范](docs/阶段10-API规范.md)
+上述性能记录来自 Windows 历史版本。两端支持异步控制传输、Bulk 和 Interrupt。参见[公开 API 与平台边界](docs/公开API.md)、[跨平台包验证与 Windows 短报文对照](benchmarks/experiments/portable-release/README.md)。[版本变更](CHANGELOG.md) · [持续读取 API 规范](docs/阶段10-API规范.md)
 
 本项目由 Codex 辅助开发，采用 [MIT 许可证](LICENSE)。
