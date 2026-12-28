@@ -11,7 +11,11 @@ def require(condition, message):
 
 def verify(file):
     identity, *rows = map(json.loads, file.read_bytes().splitlines())
-    require(all(len(bytes.fromhex(identity[key])) == 32 for key in ('windows', 'linux')), 'Missing build identity')
+    # Exact binaries used for this capture. A new build needs a separate record.
+    require(identity == {
+        'windows': 'b0a7da2c4184e19b33d1704fac8f9ed56e96745221563eadba61a0192737595d',
+        'linux': '09119abafec3f5a109b76ef7fe7a1fbc7867ae14c5aa849aaa5c1141213ff5b8',
+    }, 'Wrong contract binaries')
     boards = [(n, 'usbfs') for n in range(1, 9)]
     for n in range(1, 9):
         order = ('events', 'IOCP') if n % 2 else ('IOCP', 'events')
@@ -51,6 +55,10 @@ def verify(file):
             'PASS UsbSharp usbfs gadget guest',
         ]:
             require(lines.count(marker) == 1, f'Boot {row["boot"]}: missing {marker}')
+        selections = [line for line in lines if line.startswith('GADGET selected ')]
+        settings = [0, 7, 0, 7, 0] + [7, 0] * 8 + [7, 0, 7, 0]
+        require(selections == [f'GADGET selected alt={n} packet={32 if n else 16}' for n in settings],
+                'Missing or unexpected setting transition')
         live = lines[lines.index('PASS alt=0 silent interrupt drain') + 1:]
         for i in range(16):
             setting, size = (7, 32) if i % 2 == 0 else (0, 16)
