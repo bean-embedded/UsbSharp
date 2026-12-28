@@ -39,11 +39,19 @@ internal static class Usb2CanFdProtocol
         return frame.Slice(5, length);
     }
 
-    internal static string DescribeVersion(ReadOnlySpan<byte> data)
+    internal static string DescribeVersion(ReadOnlySpan<byte> data) => DescribeVersion(data, 0x6877);
+
+    internal static string DescribeVersion(ReadOnlySpan<byte> data, ushort product)
     {
-        if (data.Length < 6 || !data[..3].SequenceEqual("AUS"u8))
-            throw new InvalidDataException("版本应答缺少 AUS 型号或三字节版本号。");
-        string version = $"AUS {data[3]}.{data[4]}.{data[5]}";
+        ReadOnlySpan<byte> model = product switch
+        {
+            0x6877 => "AUS"u8,
+            0x6632 => "AUD"u8,
+            _ => throw new ArgumentOutOfRangeException(nameof(product))
+        };
+        if (data.Length < 6 || !data[..3].SequenceEqual(model))
+            throw new InvalidDataException($"版本应答缺少 {Encoding.ASCII.GetString(model)} 型号或三字节版本号。");
+        string version = $"{Encoding.ASCII.GetString(model)} {data[3]}.{data[4]}.{data[5]}";
         return data.Length == 6 ? version : $"{version} ({Encoding.ASCII.GetString(data[6..])})";
     }
 

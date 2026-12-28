@@ -1,0 +1,56 @@
+{
+  "kernel": "6.8.0-163-generic",
+  "sdk": "11.0.100",
+  "uid": 1000,
+  "pid": "6632",
+  "node": "/dev/bus/usb/001/006",
+  "nodeAfter": "/dev/bus/usb/001/007",
+  "hashes": {
+    "board-ref": "56b0a011951b54a4173b90e6be903dae080f8736058137c40f6458aaeafe594c",
+    "UsbSharp.Linux.Tests.dll": "ff6fa4d151ef20835379ed6e809ca2f8f142a3eba659699e82e56bc43049e2bc",
+    "UsbSharp.Linux.dll": "695882d87586040fd8160727b8c01dcbcbbef00ef07bbd6aa2a6406fd2d15045"
+  },
+  "kernelEvents": [
+    "[192781.411070] usb 1-8: USB disconnect, device number 6",
+    "[192788.229907] usb 1-8: new high-speed USB device number 7 using xhci_hcd",
+    "[192788.356626] usb 1-8: New USB device found, idVendor=34b7, idProduct=6632, bcdDevice= 0.01",
+    "[192788.356642] usb 1-8: Product: DM-USB2CANFD-D"
+  ],
+  "unplug": [
+    "Board 34b7:6632 on /dev/bus/usb/001/006",
+    "PASS async Control IN: requested 64 B, matched 18 B device descriptor",
+    "READY 4 pending URBs; disconnect device now",
+    "disconnect completion errno=71",
+    "disconnect completion errno=108",
+    "disconnect completion errno=108",
+    "disconnect completion errno=108",
+    "PASS detach with four in-flight reads and bounded close"
+  ],
+  "reopen": [
+    "/dev/bus/usb/001/007 topology=1-8 34b7:6632 active=1 interfaces=0,1,2,3,4",
+    "PASS claim/release bInterfaceNumber=1",
+    "slot 0 response 42 B (CRC verified)",
+    "slot 1 response 42 B (CRC verified)",
+    "slot 2 response 42 B (CRC verified)",
+    "slot 3 response 42 B (CRC verified)",
+    "Board 34b7:6632 on /dev/bus/usb/001/007",
+    "PASS async Control IN: requested 64 B, matched 18 B device descriptor",
+    "PASS depth-one Bulk IN/OUT: 42 B AUD 2.0.1 (0276bdb Dec  3 2026 17:09:41)",
+    "PASS 32 rounds of depth-four Bulk: 128 verified short replies",
+    "third request reaped status=-2",
+    "slot 0 response 42 B (CRC verified)",
+    "slot 1 response 42 B (CRC verified)",
+    "slot 3 response 42 B (CRC verified)",
+    "Board 34b7:6632 on /dev/bus/usb/001/007",
+    "PASS async Control IN: requested 64 B, matched 18 B device descriptor",
+    "PASS depth-one Bulk IN/OUT: 42 B AUD 2.0.1 (0276bdb Dec  3 2026 17:09:41)",
+    "PASS 32 rounds: third Bulk IN canceled with original token; 96 verified short replies on the other slots",
+    "Board 34b7:6632 on /dev/bus/usb/001/007",
+    "PASS async Control IN: requested 64 B, matched 18 B device descriptor",
+    "PASS depth-one Bulk IN/OUT: 42 B AUD 2.0.1 (0276bdb Dec  3 2026 17:09:41)",
+    "PASS silent Bulk IN reports the request's deadline after reap",
+    "PASS silent close drained all four URBs and allowed reopen and claim",
+    "/dev/bus/usb/001/007 topology=1-8 34b7:6632 active=1 interfaces=0,1,2,3,4",
+    "PASS claim/release bInterfaceNumber=1"
+  ]
+}

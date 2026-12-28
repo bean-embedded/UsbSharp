@@ -4,7 +4,7 @@ using UsbSharp.Descriptors;
 
 namespace UsbSharp.Linux;
 
-internal sealed class UsbfsSession : IDisposable
+internal sealed partial class UsbfsSession : IDisposable, IAsyncDisposable
 {
     internal delegate int ReadControl(SafeFileHandle fd, byte request, ushort value, Span<byte> buffer);
     internal delegate void InterfaceIo(SafeFileHandle fd, bool claim, byte number);
@@ -19,7 +19,7 @@ internal sealed class UsbfsSession : IDisposable
         => (this.fd, Descriptor, this.read, this.interfaceIo) = (fd, descriptor, read, interfaceIo);
 
     internal static UsbfsSession Open(UsbfsDeviceInfo snapshot)
-        => OpenOwned(snapshot, UsbfsNative.Open(snapshot.Node), UsbfsNative.ReadControl, UsbfsNative.Interface);
+        => OpenOwned(snapshot, UsbfsNative.Open(snapshot.Node), static (fd, request, value, buffer) => UsbfsNative.ReadControl(fd, request, value, buffer), UsbfsNative.Interface);
 
     // Takes ownership even when the descriptor does not match the enumeration snapshot.
     internal static UsbfsSession OpenOwned(UsbfsDeviceInfo snapshot, SafeFileHandle fd, ReadControl read, InterfaceIo interfaceIo)
@@ -46,7 +46,7 @@ internal sealed class UsbfsSession : IDisposable
     {
         lock (gate)
         {
-            ObjectDisposedException.ThrowIf(fd.IsClosed, this);
+            EnsureSetup();
             Span<byte> active = stackalloc byte[1];
             ReadExactly(read, fd, 8, 0, active);
             if (active[0] == 0) return null;
@@ -71,7 +71,7 @@ internal sealed class UsbfsSession : IDisposable
     {
         lock (gate)
         {
-            ObjectDisposedException.ThrowIf(fd.IsClosed, this);
+            EnsureSetup();
             if (claimed.Contains(number)) throw new InvalidOperationException("Interface already claimed in this session.");
             interfaceIo(fd, true, number);
             claimed.Add(number);
@@ -82,12 +82,32 @@ internal sealed class UsbfsSession : IDisposable
     {
         lock (gate)
         {
-            ObjectDisposedException.ThrowIf(fd.IsClosed, this);
+            EnsureSetup();
             if (!claimed.Contains(number)) throw new InvalidOperationException("Interface not claimed in this session.");
             interfaceIo(fd, false, number);
             claimed.Remove(number);
+            activeEndpoints.Remove(number);
         }
     }
 
-    public void Dispose() { lock (gate) fd.Dispose(); } // usbdev_release also releases any remaining claims.
+    // The owner thread roots the queue, not the session. Stop it if its caller forgot disposal.
+    ~UsbfsSession()
+    {
+        try { asyncQueue?.Stop(); }
+        catch { /* Finalizer: the owner will observe a broken eventfd. */ }
+    }
+
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+    public ValueTask DisposeAsync()
+    {
+        lock (gate)
+        {
+            ValueTask completion;
+            if (asyncQueue is { } queue) completion = new(queue.Stop());
+            else { fd.Dispose(); completion = ValueTask.CompletedTask; } // also releases claims
+            GC.SuppressFinalize(this);
+            return completion;
+        }
+    }
 }
