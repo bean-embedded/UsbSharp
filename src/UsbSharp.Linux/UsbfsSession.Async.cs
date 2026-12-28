@@ -6,7 +6,9 @@ namespace UsbSharp.Linux;
 internal sealed partial class UsbfsSession
 {
     private UsbfsUrbQueue? asyncQueue;
-    private readonly Dictionary<byte, IReadOnlyList<UsbEndpointDescriptor>> activeEndpoints = [];
+    private sealed record EndpointSnapshot(ReadOnlyMemory<byte> Configuration, byte Setting,
+        IReadOnlyList<UsbEndpointDescriptor> Endpoints);
+    private readonly Dictionary<byte, EndpointSnapshot> activeEndpoints = [];
 
     private void EnsureSetup()
     {
@@ -20,7 +22,10 @@ internal sealed partial class UsbfsSession
         {
             EnsureSetup();
             if (!claimed.Contains(number)) throw new InvalidOperationException("Claim the interface before loading its endpoints.");
-            var group = ActiveConfiguration()?.Interfaces.SingleOrDefault(x => x.InterfaceNumber == number)
+            // A failed revalidation must not leave the previous endpoint set eligible for submission.
+            activeEndpoints.Remove(number, out var previous);
+            var configuration = ActiveConfiguration() ?? throw new InvalidDataException("Device is not configured.");
+            var group = configuration.Interfaces.SingleOrDefault(x => x.InterfaceNumber == number)
                 ?? throw new InvalidDataException("The claimed interface is not in the active configuration.");
             byte setting;
             if (group.AlternateSettings is [var only]) setting = only.AlternateSetting;
@@ -31,8 +36,17 @@ internal sealed partial class UsbfsSession
                     throw new InvalidDataException("Short GET_INTERFACE reply.");
                 setting = reply[0];
             }
-            var endpoints = group.AlternateSettings.Single(x => x.AlternateSetting == setting).Endpoints;
-            return activeEndpoints[number] = endpoints;
+            // Endpoints are admitted by reference identity. Independent IN and OUT lookups
+            // in the same claim must preserve identity even though parsing creates new records.
+            if (previous is null || previous.Setting != setting ||
+                !previous.Configuration.Span.SequenceEqual(configuration.Raw.Span))
+            {
+                var active = group.AlternateSettings.SingleOrDefault(x => x.AlternateSetting == setting)
+                    ?? throw new InvalidDataException("GET_INTERFACE returned an undeclared alternate setting.");
+                previous = new EndpointSnapshot(configuration.Raw, setting, active.Endpoints);
+            }
+            activeEndpoints[number] = previous;
+            return previous.Endpoints;
         }
     }
 
@@ -63,8 +77,8 @@ internal sealed partial class UsbfsSession
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(fd.IsClosed, this);
-            if (!claimed.Contains(number) || !activeEndpoints.TryGetValue(number, out var endpoints) ||
-                !endpoints.Any(x => ReferenceEquals(x, endpoint)))
+            if (!claimed.Contains(number) || !activeEndpoints.TryGetValue(number, out var snapshot) ||
+                !snapshot.Endpoints.Any(x => ReferenceEquals(x, endpoint)))
                 throw new ArgumentException("Use an active endpoint from the claimed interface in this session.", nameof(endpoint));
             byte type = (endpoint.Attributes & 3) switch
             {
@@ -91,7 +105,7 @@ internal sealed partial class UsbfsSession
         {
             ObjectDisposedException.ThrowIf(fd.IsClosed, this);
             if ((recipient == 1 && !claimed.Contains((byte)index)) || (recipient == 2 && ((byte)index & 0x0f) != 0 &&
-                !activeEndpoints.Values.Any(endpoints => endpoints.Any(x => x.Address == (byte)index))))
+                !activeEndpoints.Values.Any(snapshot => snapshot.Endpoints.Any(x => x.Address == (byte)index))))
                 throw new InvalidOperationException("Control recipient is not in a claimed interface.");
             if (token.IsCancellationRequested) return Task.FromCanceled<int>(token);
             var transfer = new byte[8 + buffer.Length];

@@ -1,4 +1,4 @@
-"""Check the eight native-D runs and the independent physical unplug / reopen record."""
+"""Check native D-board records and the independently recorded USB gadget boots."""
 import json
 from pathlib import Path
 from collections import Counter
@@ -37,6 +37,37 @@ def check_physical(head, version):
     print('Physical unplug: four terminal results, bounded close, re-open and depth-four checks passed')
 
 
+def check_gadget():
+    records = [json.loads(row) for row in Path(__file__).with_name('gadget.jsonl').read_bytes().splitlines()]
+    check([r['boot'] for r in records] == list(range(1, 9)), 'Incomplete gadget boots')
+    reference = records[0]['log'][:3]
+    for name, line in zip(['app/UsbSharp.Linux.Tests.dll', 'app/UsbSharp.Linux.dll', 'bin/interrupt-gadget'], reference, strict=True):
+        digest, path = line.split()
+        check(name == path and len(bytes.fromhex(digest)) == 32, 'Invalid binary identity')
+    echoes = 0
+    for row in records:
+        log = row['log']
+        check(log[:3] == reference, 'Guest binaries changed')
+        check('GUEST probe effective uid=1000' in log and 'GUEST kernel 6.8.0-40-generic' in log, 'Guest environment')
+        check([x for x in log if x.startswith('GADGET selected')] == [
+            f'GADGET selected alt={a} packet={n}' for a, n in [(0, 16), (7, 32), (0, 16), (7, 32), (0, 16)]
+        ], 'Unexpected alternate settings')
+        for alt in [7, 0]:
+            for size in [3, 65]:
+                check(log.count(f'GADGET echoed {size} packets on alt={alt}') == 1, 'Peripheral count')
+                echoes += size
+            for result in ['descriptor, invalid setting and stale snapshot checks',
+                           'interrupt cancellation, deadline and setup guard',
+                           'cancel third, ordered interrupt reads 1/2/4',
+                           '65 interrupt OUT/IN echoes including zero, short and full packets after EP0 stall',
+                           'silent interrupt drain']:
+                check(log.count(f'PASS alt={alt} {result}') == 1, f'boot {row["boot"]}: {result}')
+        check(log[-4:-1] == ['PASS USB and eventfd counts returned to baseline',
+                            'PASS gadget-l2', 'PASS UsbSharp usbfs gadget guest'] and
+              log[-1].endswith('reboot: Power down'), 'Incomplete guest exit')
+    print('Cold boots:', len(records), 'verified interrupt OUT/IN pairs:', echoes)
+
+
 def main():
     file = Path(__file__).with_name('native-d.jsonl')
     head, *rows = map(json.loads, file.read_bytes().splitlines())
@@ -71,6 +102,7 @@ def main():
             }
             check(lines[3:] == wanted[mode], (row['block'], mode, lines))
             counts[mode] += 1 if mode == 'board-l2' else 32
+    check_gadget()
     check_physical(head, version)
     print(version)
     print('Rounds:', dict(counts))

@@ -1,4 +1,4 @@
-name: Linux usbfs L1
+name: Linux usbfs
 on: [push, pull_request]
 jobs:
   abi-and-probe:

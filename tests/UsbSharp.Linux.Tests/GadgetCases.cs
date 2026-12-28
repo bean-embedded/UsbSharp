@@ -1,0 +1,163 @@
+using UsbSharp.Descriptors;
+using UsbSharp.Linux;
+
+internal static class GadgetCases
+{
+    private static readonly TimeSpan Guard = TimeSpan.FromSeconds(5);
+
+    internal static async Task Run()
+    {
+        var uid = File.ReadLines("/proc/self/status").Single(x => x.StartsWith("Uid:", StringComparison.Ordinal));
+        Check(uid.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)[2] == "1000", "probe effective uid");
+        Console.WriteLine("GUEST probe effective uid=1000");
+        var snapshot = UsbfsDeviceInfo.Find(0xf055, 0x1102).Single();
+        var path = Directory.ResolveLinkTarget($"/sys/bus/usb/devices/{snapshot.Topology}", true)?.FullName;
+        if (path?.Contains("/dummy_hcd.0/", StringComparison.Ordinal) != true)
+            throw new InvalidOperationException("The selected device must belong to dummy_hcd.0.");
+        var initialFds = UsbDescriptors(snapshot.Node);
+        foreach (byte target in new byte[] { 7, 0 })
+        {
+            await RunSetting(snapshot, target);
+            Check(UsbDescriptors(snapshot.Node) == initialFds, "device or eventfd still open after closing session");
+        }
+        Console.WriteLine("PASS USB and eventfd counts returned to baseline");
+        Console.WriteLine("PASS gadget-l2");
+    }
+
+    private static (int Usb, int Events) UsbDescriptors(string node)
+    {
+        var links = Directory.EnumerateFiles("/proc/self/fd").Select(path => new FileInfo(path).LinkTarget).ToArray();
+        return (links.Count(target => target == node), links.Count(target => target == "anon_inode:[eventfd]"));
+    }
+
+    private static async Task RunSetting(UsbfsDeviceInfo snapshot, byte target)
+    {
+        await using var session = UsbfsSession.Open(snapshot);
+        session.Claim(0);
+        var config = session.ActiveConfiguration() ?? throw new InvalidDataException("Not configured");
+        var settings = config.Interfaces.Single().AlternateSettings;
+        Check(settings.Select(x => x.AlternateSetting).SequenceEqual(new byte[] { 0, 7 }), "non-contiguous settings");
+        var released = session.LoadEndpoints(0);
+        session.Release(0);
+        session.Claim(0);
+        var original = session.LoadEndpoints(0);
+        CheckPair(original, 0);
+        RejectStale(session, released);
+        Throws<ArgumentOutOfRangeException>(() => session.SetAlternate(0, 1));
+        session.SetAlternate(0, 7);
+        var second = session.LoadEndpoints(0);
+        CheckPair(second, 7);
+        RejectStale(session, original);
+        if (target == 0)
+        {
+            session.SetAlternate(0, 0);
+            RejectStale(session, second);
+        }
+        var current = session.LoadEndpoints(0);
+        CheckPair(current, target);
+        RejectStale(session, original); // even when the addresses match again
+        // Looking up OUT separately must not invalidate the already selected IN endpoint.
+        var nextLookup = session.LoadEndpoints(0);
+        CheckPair(nextLookup, target);
+        var input = current.Single(x => (x.Address & 0x80) != 0);
+        var output = nextLookup.Single(x => (x.Address & 0x80) == 0);
+        Console.WriteLine($"PASS alt={target} descriptor, invalid setting and stale snapshot checks");
+
+        // Interrupt IN remains silent until the echo is started. Confirm it was submitted first.
+        using var stop = new CancellationTokenSource();
+        var waiting = session.TransferAsync(0, input, new byte[input.MaxPacketSize], 3000, stop.Token);
+        byte[] actual = new byte[1];
+        Check(await session.ControlAsync(0x81, 10, 0, 0, actual, 2000).WaitAsync(Guard) == 1 &&
+            actual[0] == target && !waiting.IsCompleted, "GET_INTERFACE and pending interrupt");
+        var fds = UsbDescriptors(snapshot.Node);
+        Check(fds.Usb == 1 && fds.Events > 0, "expected an active USB fd and eventfd");
+        Throws<InvalidOperationException>(() => session.SetAlternate(0, target == 0 ? (byte)7 : (byte)0));
+        stop.Cancel();
+        try { await waiting.WaitAsync(Guard); throw new Exception("Expected cancellation"); }
+        catch (OperationCanceledException e) when (e.CancellationToken == stop.Token) { }
+        var timed = session.TransferAsync(0, input, new byte[input.MaxPacketSize], 80);
+        try { await timed.WaitAsync(Guard); throw new Exception("Expected deadline"); }
+        catch (TimeoutException) when (timed.IsFaulted) { }
+        Console.WriteLine($"PASS alt={target} interrupt cancellation, deadline and setup guard");
+
+        // An unsupported setup request must fail only that URB, leaving the next control usable.
+        try
+        {
+            await session.ControlAsync(0xc0, 0x5b, 0, 0, new byte[1], 2000).WaitAsync(Guard);
+            throw new InvalidOperationException("Unexpected response to unsupported setup");
+        }
+        catch (UsbfsException ex) when (ex.Errno == 32) { }
+        await CancelThird(session, input, output, target);
+        Check(await session.ControlAsync(0x40, 0x5a, 65, target, [0xa5], 2000).WaitAsync(Guard) == 1, "control OUT");
+        for (int i = 0; i <= 64; i++)
+        {
+            byte[] sent = new byte[i == 0 ? 0 : 1 + (i - 1) % output.MaxPacketSize];
+            for (int j = 0; j < sent.Length; j++) sent[j] = (byte)(i + j + target);
+            byte[] received = new byte[input.MaxPacketSize];
+            Array.Fill(received, (byte)0xcc);
+            var read = session.TransferAsync(0, input, received, 2000);
+            Check(await session.TransferAsync(0, output, sent, 2000).WaitAsync(Guard) == sent.Length, "short interrupt write");
+            int length = await read.WaitAsync(Guard);
+            Check(length == sent.Length && received.AsSpan(0, length).SequenceEqual(sent), "echo payload");
+            Check(!received.AsSpan(length).ContainsAnyExcept((byte)0xcc), "overwritten tail");
+        }
+        Console.WriteLine($"PASS alt={target} 65 interrupt OUT/IN echoes including zero, short and full packets after EP0 stall");
+        var silent = session.TransferAsync(0, input, new byte[input.MaxPacketSize]);
+        Check(await session.ControlAsync(0x81, 10, 0, 0, actual, 2000).WaitAsync(Guard) == 1 &&
+            !silent.IsCompleted, "close barrier");
+        await session.DisposeAsync().AsTask().WaitAsync(Guard);
+        try { await silent.WaitAsync(Guard); throw new Exception("Expected closed read"); }
+        catch (ObjectDisposedException) { }
+        Console.WriteLine($"PASS alt={target} silent interrupt drain");
+    }
+
+    private static async Task CancelThird(UsbfsSession session, UsbEndpointDescriptor input, UsbEndpointDescriptor output, byte target)
+    {
+        using var stop = new CancellationTokenSource();
+        var buffers = Enumerable.Range(0, 4).Select(_ => new byte[input.MaxPacketSize]).ToArray();
+        var reads = buffers.Select((b, i) => session.TransferAsync(0, input, b, 3000, i == 2 ? stop.Token : default)).ToArray();
+        var actual = new byte[1];
+        Check(await session.ControlAsync(0x81, 10, 0, 0, actual, 2000).WaitAsync(Guard) == 1 &&
+              actual[0] == target && reads.All(r => !r.IsCompleted), "four pending interrupt reads");
+        stop.Cancel();
+        try { await reads[2].WaitAsync(Guard); throw new Exception("Expected third interrupt read to cancel"); }
+        catch (OperationCanceledException e) when (e.CancellationToken == stop.Token) { }
+        Check(await session.ControlAsync(0x40, 0x5a, 3, target, [0xa5], 2000).WaitAsync(Guard) == 1, "start three echoes");
+        foreach (int slot in new[] { 0, 1, 3 })
+        {
+            byte[] payload = [target, (byte)slot];
+            Check(!reads[slot].IsCompleted, "unrelated read already retired");
+            Check(await session.TransferAsync(0, output, payload, 2000).WaitAsync(Guard) == 2, "interrupt OUT");
+            Check(await reads[slot].WaitAsync(Guard) == 2 && buffers[slot].AsSpan(0, 2).SequenceEqual(payload),
+                "unrelated interrupt read failed or received the wrong echo");
+        }
+        Console.WriteLine($"PASS alt={target} cancel third, ordered interrupt reads 1/2/4");
+    }
+
+    private static void RejectStale(UsbfsSession session, IReadOnlyList<UsbEndpointDescriptor> endpoints)
+    {
+        foreach (var endpoint in endpoints)
+            Throws<ArgumentException>(() => session.TransferAsync(0, endpoint, new byte[32]));
+    }
+
+    private static void CheckPair(IReadOnlyList<UsbEndpointDescriptor> endpoints, byte setting)
+    {
+        byte expectedIn = setting == 0 ? (byte)0x85 : (byte)0x8a;
+        byte expectedOut = setting == 0 ? (byte)0x03 : (byte)0x06;
+        Check(endpoints.Count == 2 && endpoints.All(x => (x.Attributes & 3) == 3 &&
+              x.MaxPacketSize == (setting == 0 ? 16 : 32) && x.Interval == 4) &&
+              endpoints.Any(x => x.Address == expectedIn) && endpoints.Any(x => x.Address == expectedOut),
+              "active interrupt pair");
+    }
+
+    private static void Throws<T>(Action action) where T : Exception
+    {
+        try { action(); } catch (T) { return; }
+        throw new InvalidOperationException($"Expected {typeof(T).Name}");
+    }
+
+    private static void Check(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+}
