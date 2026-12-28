@@ -35,6 +35,7 @@ chown 1000:1000 "$node"
 chmod 0600 "$node"
 export HOME=/tmp DOTNET_ROOT=/dotnet DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 DOTNET_EnableDiagnostics=0
 timeout 45 /bin/setpriv --reuid=1000 --regid=1000 --clear-groups /dotnet/dotnet /app/UsbSharp.Linux.Tests.dll gadget-l2
+timeout 15 /bin/setpriv --reuid=1000 --regid=1000 --clear-groups /dotnet/dotnet /app/UsbSharp.Portable.Contract.dll gadget
 kill -0 "$gadget"
 echo 'PASS UsbSharp usbfs gadget guest'
 trap - EXIT

@@ -1,6 +1,6 @@
 # 阶段 11 提案：Linux usbfs 后端
 
-状态：L1 已完成 WSL2 真机验证。L2 深度 4 定向取消和四笔在途物理拔插在 D 型原生 Linux 直连通过，Interrupt 和启动异步传输前的多备用设置切换已通过 [Gadget 验收](Linux-usbfs-Gadget验收.md)，S 型 WSL2 的第四笔超时仍待同板对照，见 [L2 验收记录](Linux-usbfs-L2验收.md)。目标是让普通 .NET 应用用同一套 Bulk / Interrupt 读写访问 Windows 和 Linux；本文不表示 Linux 已可用。Windows `0.1.0-preview.5` 的 API 与 IOCP 完成路径作为回归基线。
+状态：L1 已完成 WSL2 真机验证。L2 深度 4 定向取消和四笔在途物理拔插在 D 型原生 Linux 直连通过，Interrupt 和运行期间的多备用设置切换已通过 [Gadget 验收](Linux-usbfs-Gadget验收.md)，S 型 WSL2 的第四笔超时仍待同板对照，见 [L2 验收记录](Linux-usbfs-L2验收.md)。目标是让普通 .NET 应用用同一套 Bulk / Interrupt 读写访问 Windows 和 Linux；本文不表示 Linux 已可用。Windows `0.1.0-preview.5` 的 API 与 IOCP 完成路径作为回归基线。
 
 ## 1. 范围与包结构
 
@@ -32,7 +32,7 @@
 
 CI 分三层：无特权 mock 做状态机和故障注入；隔离的 VM 用 `dummy_hcd` + Raw Gadget 验证 claim/submit/discard/reap、Interrupt 收发与多备用设置；原生 Linux 物理主机做实拔、重开、吞吐和 CPU。USB2CANFD-S 只是已有验证设备，至少增加一个非 CAN 的通用回环或多接口 gadget。WSL/USB 转发可做联调，不作为原生 CPU 的验收机。
 
-L1 的 ABI、用户权限和接口声明见 [L1 验收记录](Linux-usbfs-L1验收.md)。L2 仍为内部原型，跨平台公开入口与性能目标留到后续阶段评审。
+L1 的 ABI、用户权限和接口声明见 [L1 验收记录](Linux-usbfs-L1验收.md)。L2 仍为内部原型。[L3 跨平台 API 评审稿](阶段11-L3跨平台API评审稿.md) 附独立可运行的契约样例，未修改发行包。
 
 ## 4. L4 如何参考原生 C libusb
 

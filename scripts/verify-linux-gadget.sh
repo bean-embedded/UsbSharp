@@ -34,6 +34,8 @@ for module in "$root"/modules/*.ko; do
 done
 dotnet build "$src/UsbSharp.Linux.Tests.csproj" -c Release -warnaserror --nologo
 cp "$src/bin/Release/net11.0/"{UsbSharp.Linux*.dll,UsbSharp.Linux.Tests.*json} "$root/app"
+dotnet build tests/UsbSharp.Portable.Contract/UsbSharp.Portable.Contract.csproj -f net11.0 -c Release -warnaserror --nologo
+cp tests/UsbSharp.Portable.Contract/bin/Release/net11.0/UsbSharp.Portable.Contract.{dll,deps.json,runtimeconfig.json} "$root/app"
 cc -Wall -Wextra -Werror -O2 -std=c11 -D_GNU_SOURCE "$src/gadget/interrupt.c" -o "$root/bin/interrupt-gadget"
 cp "$dotnet_dir/dotnet" "$root/dotnet"
 cp -r "$dotnet_dir/host/fxr/$runtime" "$root/dotnet/host/fxr/"
@@ -43,7 +45,7 @@ cp -L /lib/x86_64-linux-gnu/{libc.so.6,libpthread.so.0,libm.so.6,libdl.so.2,libr
 cp /usr/bin/{setpriv,busybox} "$root/bin/"
 for tool in sh mount chmod uname insmod seq cat sleep chown timeout poweroff; do ln -s busybox "$root/bin/$tool"; done
 install -m 0755 "$src/gadget/init.sh" "$root/init"
-(cd "$root"; sha256sum app/UsbSharp.Linux*.dll bin/interrupt-gadget)
+(cd "$root"; sha256sum app/UsbSharp*.dll bin/interrupt-gadget)
 (cd "$root"; find . -print0 | cpio -o --null --owner=0:0 -H newc --quiet > "$work/initramfs")
 accel=tcg
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=kvm; fi
