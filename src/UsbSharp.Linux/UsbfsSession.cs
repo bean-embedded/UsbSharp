@@ -87,6 +87,7 @@ internal sealed partial class UsbfsSession : IDisposable, IAsyncDisposable
             interfaceIo(fd, false, number);
             claimed.Remove(number);
             activeEndpoints.Remove(number);
+            configurations.Remove(number);
         }
     }
 
@@ -99,15 +100,34 @@ internal sealed partial class UsbfsSession : IDisposable, IAsyncDisposable
 
     public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 
+    private Task? closeTask;
+
     public ValueTask DisposeAsync()
     {
         lock (gate)
         {
-            ValueTask completion;
-            if (asyncQueue is { } queue) completion = new(queue.Stop());
-            else { fd.Dispose(); completion = ValueTask.CompletedTask; } // also releases claims
+            if (closeTask is not null) return new(closeTask);
+            disposing = true;
+            if (asyncQueue is { } queue)
+            {
+                Task stopped = queue.Stop();
+                closeTask = changeTask is { IsCompleted: false } active
+                    ? FinishClose(stopped, active) : stopped;
+            }
+            else
+            {
+                fd.Dispose(); // also releases claims
+                closeTask = Task.CompletedTask;
+            }
             GC.SuppressFinalize(this);
-            return completion;
+            return new(closeTask);
         }
+    }
+
+    private static async Task FinishClose(Task stopped, Task active)
+    {
+        await stopped.ConfigureAwait(false);
+        // The original switch task reports its own error. Close waits for its cleanup.
+        await active.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 }

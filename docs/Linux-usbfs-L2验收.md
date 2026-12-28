@@ -4,7 +4,7 @@
 
 ## 实现边界
 
-- 同一设备 fd 进入异步模式前完成 claim 和端点选择。按 `bInterfaceNumber` 选择接口；多备用设置接口用 `GET_INTERFACE` 查询。支持准备阶段的 `SETINTERFACE` 和快照失效；尚未实现异步会话运行中的接口切换。默认不 detach、不 reset、不切换设备配置。
+- 同一设备 fd 进入异步模式前完成 claim 和端点选择。按 `bInterfaceNumber` 选择接口；多备用设置接口用 `GET_INTERFACE` 查询。支持准备阶段的 `SETINTERFACE` 和快照失效；运行期间可用 `SetAlternateAsync` 切换，按目标接口排空后重新确认设置。默认不 detach、不 reset、不切换设备配置。
 - 会话拥有一个后台线程和 `eventfd`。只有该线程提交、reap、discard 或关闭设备 fd。`poll(POLLOUT)` 唤醒后，非阻塞收割按精确 URB 地址匹配；有界循环避免一直收割而饿死提交。取消回调只唤醒拥有者，不持有旧 URB 地址。任务续体不在收割线程同步执行。
 - `DISCARDURB` 成功或竞态 `EINVAL` 都不表示缓冲区已归还。原始 URB 被 reap 后才解 pin 并发布任务结果。正常完成在取消竞态中获胜时返回成功；定向取消携原令牌；请求期限用 `TimeoutException`。失败只报告内核提供、且经边界校验的部分长度。
 - 若检测到断连，先收割内核已保存的完成；无法再收割时先关最后一个私有 fd，随后失败收尾。关闭会话等待正常排空；两秒收割宽限用尽则先关 fd，不等另一个 USB 事件。这不是对内核 ioctl 或 close 本身的耗时承诺。首轮要求 `USBDEVFS_CAP_REAP_AFTER_DISCONNECT`。参考 [Linux v6.6 `devio.c`](https://github.com/torvalds/linux/blob/v6.6/drivers/usb/core/devio.c) 的 `proc_reapurbnonblock`、`proc_unlinkurb`、`usbdev_release` 和 [usbfs UAPI](https://github.com/torvalds/linux/blob/v6.6/include/uapi/linux/usbdevice_fs.h)。
@@ -58,7 +58,7 @@ Ubuntu 22.04.5 x86-64、内核 6.8.0-163-generic、GCC 11.4、.NET SDK 11.0.100�
 
 ### 剩余验收
 
-D 型原生直连与 S 型 WSL2 的设备、固件、内核和传输路径都不同。D 型成功仍无法解释 S 型第四笔超时。仍需同一块 S 型的原生直连对照。Interrupt 和多备用设置已由虚拟设备覆盖，物理板卡测试尚未覆盖这两项。运行中的异步会话仍禁止切换设置。
+D 型原生直连与 S 型 WSL2 的设备、固件、内核和传输路径都不同。D 型成功仍无法解释 S 型第四笔超时。仍需同一块 S 型的原生直连对照。Interrupt 和多备用设置已由虚拟设备覆盖，物理板卡测试尚未覆盖这两项。运行中的异步切换已通过双接口虚拟设备验证，见 [L3 契约和实测](阶段11-L3跨平台API评审稿.md)。
 
 ## 复测
 

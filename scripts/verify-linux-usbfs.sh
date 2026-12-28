@@ -15,3 +15,6 @@ sh -n tests/UsbSharp.Linux.Tests/gadget/init.sh
 project=tests/UsbSharp.Linux.Tests/UsbSharp.Linux.Tests.csproj
 dotnet build "$project" -c Release -warnaserror
 dotnet run --project "$project" -c Release --no-build -- verify "$work/layout.json"
+contract=tests/UsbSharp.Portable.Contract/UsbSharp.Portable.Contract.csproj
+dotnet build "$contract" -c Release -warnaserror
+dotnet run --project "$contract" -f net11.0 -c Release --no-build -- list

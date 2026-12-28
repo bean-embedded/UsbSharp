@@ -15,22 +15,26 @@ static const uint8_t device[] = {
     0x55, 0xf0, 0x02, 0x11, 0x00, 0x01, 0, 0, 0, 1
 };
 static const uint8_t config[] = {
-    9, USB_DT_CONFIG, 55, 0, 1, 1, 0, 0x80, 25,
+    9, USB_DT_CONFIG, 71, 0, 2, 1, 0, 0x80, 25,
     9, USB_DT_INTERFACE, 0, 0, 2, 0xff, 0, 0, 0,
     7, USB_DT_ENDPOINT, 0x85, USB_ENDPOINT_XFER_INT, 16, 0, 4,
     7, USB_DT_ENDPOINT, 0x03, USB_ENDPOINT_XFER_INT, 16, 0, 4,
     9, USB_DT_INTERFACE, 0, 7, 2, 0xff, 0, 0, 0,
     7, USB_DT_ENDPOINT, 0x8a, USB_ENDPOINT_XFER_INT, 32, 0, 4,
-    7, USB_DT_ENDPOINT, 0x06, USB_ENDPOINT_XFER_INT, 32, 0, 4
+    7, USB_DT_ENDPOINT, 0x06, USB_ENDPOINT_XFER_INT, 32, 0, 4,
+    // A separate interface with an IN transfer that must survive SET_INTERFACE on interface 0.
+    9, USB_DT_INTERFACE, 1, 0, 1, 0xff, 0, 0, 0,
+    7, USB_DT_ENDPOINT, 0x8f, USB_ENDPOINT_XFER_INT, 8, 0, 4
 };
-_Static_assert(sizeof(config) == 55, "configuration length");
+_Static_assert(sizeof(config) == 71, "configuration length");
 
 struct packet {
     struct usb_raw_ep_io io;
-    uint8_t data[64];
+    uint8_t data[sizeof(config)];
 };
-static int fd, in = -1, out = -1;
+static int fd, in = -1, out = -1, observer = -1;
 static uint8_t alternate;
+static int reject_next_change;
 static unsigned max_packet;
 
 static int checked(int result, const char *what) {
@@ -52,6 +56,7 @@ static void select_setting(uint8_t setting) {
     const uint8_t *pair = config + 18 + (setting == 7 ? 23 : 0);
     alternate = setting;
     max_packet = pair[4];
+    if (max_packet > sizeof(((struct packet *)0)->data)) exit(1);
     in = enable(pair);
     out = enable(pair + USB_DT_ENDPOINT_SIZE);
     printf("GADGET selected alt=%u packet=%u\n", alternate, max_packet);
@@ -60,6 +65,7 @@ static void select_setting(uint8_t setting) {
 static void respond(const void *data, unsigned size, unsigned requested) {
     struct packet reply = {0};
     reply.io.length = size < requested ? size : requested;
+    if (reply.io.length > sizeof(reply.data)) exit(1);
     memcpy(reply.data, data, reply.io.length);
     checked(ioctl(fd, USB_RAW_IOCTL_EP0_WRITE, &reply), "EP0 IN");
 }
@@ -92,6 +98,8 @@ static void control(const struct usb_ctrlrequest *req) {
     }
     if (req->bRequestType == 0 && req->bRequest == USB_REQ_SET_CONFIGURATION && req->wValue == 1) {
         select_setting(0);
+        if (observer >= 0) checked(ioctl(fd, USB_RAW_IOCTL_EP_DISABLE, observer), "disable observer");
+        observer = enable(config + sizeof(config) - USB_DT_ENDPOINT_SIZE);
         checked(ioctl(fd, USB_RAW_IOCTL_CONFIGURE, 0), "configure");
         return acknowledge();
     }
@@ -101,8 +109,29 @@ static void control(const struct usb_ctrlrequest *req) {
         return respond(&alternate, 1, req->wLength);
     if (req->bRequestType == 1 && req->bRequest == USB_REQ_SET_INTERFACE && req->wIndex == 0 &&
         (req->wValue == 0 || req->wValue == 7)) {
+        if (reject_next_change) {
+            reject_next_change = 0;
+            checked(ioctl(fd, USB_RAW_IOCTL_EP0_STALL, 0), "reject setting");
+            return;
+        }
         select_setting(req->wValue);
         return acknowledge();
+    }
+    // Reject one valid SET_INTERFACE to exercise invalidation on native failure.
+    if (req->bRequestType == 0x40 && req->bRequest == 0x5d && req->wLength == 0) {
+        reject_next_change = 1;
+        return acknowledge();
+    }
+    if (req->bRequestType == 0x40 && req->bRequest == 0x5c && req->wIndex == alternate &&
+        req->wLength == 0 && observer >= 0) {
+        acknowledge();
+        struct packet packet = {0};
+        packet.io.ep = observer;
+        packet.io.length = 2;
+        packet.data[0] = alternate;
+        packet.data[1] = req->wValue;
+        checked(ioctl(fd, USB_RAW_IOCTL_EP_WRITE, &packet), "observer IN");
+        return;
     }
     if (req->bRequestType == 0x40 && req->bRequest == 0x5a && req->wIndex == alternate &&
         req->wLength == 1 && (req->wValue == 65 || req->wValue == 3) && in >= 0) {
