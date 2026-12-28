@@ -1,3 +1,4 @@
+using UsbSharp;
 using UsbSharp.Descriptors;
 using UsbSharp.Linux;
 
@@ -88,7 +89,7 @@ internal static class GadgetCases
             await session.ControlAsync(0xc0, 0x5b, 0, 0, new byte[1], 2000).WaitAsync(Guard);
             throw new InvalidOperationException("Unexpected response to unsupported setup");
         }
-        catch (UsbfsException ex) when (ex.Errno == 32) { }
+        catch (UsbException ex) when (ex.NativeErrorCode == 32) { }
         await CancelThird(session, input, output, target);
         Check(await session.ControlAsync(0x40, 0x5a, 65, target, [0xa5], 2000).WaitAsync(Guard) == 1, "control OUT");
         for (int i = 0; i <= 64; i++)
@@ -141,7 +142,7 @@ internal static class GadgetCases
             foreach (var read in reads)
             {
                 try { await read; throw new Exception("Expected interrupted read"); }
-                catch (UsbfsInterfaceChangedException ex) when (ex.InnerException is UsbfsException { Errno: 2 or 104 }) { }
+                catch (UsbException ex) when (ex.Error == UsbError.InterfaceChanged && ex.NativeErrorCode is 2 or 104) { }
             }
             RejectStale(session, current);
             RejectStale(session, initial);
@@ -167,7 +168,7 @@ internal static class GadgetCases
         Console.WriteLine("PASS runtime SET_INTERFACE: 16 switches, 64 reads drained, 16 unaffected reads, 48 new echoes");
         Check(await session.ControlAsync(0x40, 0x5d, 0, 0, [], 2000).WaitAsync(Guard) == 0, "arm SET_INTERFACE stall");
         try { await session.SetAlternateAsync(0, 7).WaitAsync(Guard); throw new Exception("Expected SET_INTERFACE failure"); }
-        catch (UsbfsException ex) when (ex.Errno == 32 && ex.Message.Contains("USBDEVFS_SETINTERFACE")) { }
+        catch (UsbException ex) when (ex.NativeErrorCode == 32 && ex.Message.Contains("USBDEVFS_SETINTERFACE")) { }
         RejectStale(session, current);
         Throws<InvalidOperationException>(() => session.LoadEndpoints(0));
         await session.SetAlternateAsync(0, 7).WaitAsync(Guard);

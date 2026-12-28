@@ -3,10 +3,18 @@ using System.Runtime.InteropServices;
 using UsbSharp.Descriptors;
 using UsbSharp.Interop;
 
+#if WINDOWS
 namespace UsbSharp;
+#else
+namespace UsbSharp.WinUsb;
+#endif
 
 /// <summary>WinUSB 报告的连接速率范围。</summary>
+#if WINDOWS
 public enum UsbConnectionSpeed
+#else
+internal enum UsbConnectionSpeed
+#endif
 {
     /// <summary>驱动的取值无法识别。</summary>
     Unknown,
@@ -18,7 +26,7 @@ public enum UsbConnectionSpeed
     HighSpeedOrHigher
 }
 
-public sealed partial class UsbDevice
+sealed partial class UsbDevice
 {
     /// <summary>读取 VID、PID、版本、字符串索引及配置数。</summary>
     public UsbDeviceDescriptor ReadDeviceDescriptor()

@@ -3,10 +3,18 @@ using System.Threading.Tasks.Sources;
 using UsbSharp.Interop;
 using UsbSharp.Transfers;
 
+#if WINDOWS
 namespace UsbSharp;
+#else
+namespace UsbSharp.WinUsb;
+#endif
 
 /// <summary>按原生提交顺序交付一个 IN 端点的数据块。每次仅允许一笔尚未结束的领取。</summary>
+#if WINDOWS
 public sealed class UsbReadSession : IAsyncDisposable
+#else
+internal sealed class UsbReadSession : IAsyncDisposable
+#endif
 {
     private readonly object _gate; // 与设备接纳、维护、关闭共用同一把锁。
     private readonly Slot[] _slots;
@@ -140,6 +148,7 @@ public sealed class UsbReadSession : IAsyncDisposable
 
     private unsafe void Submit(Slot slot)
     {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         // 锁内入队正好对应实际原生提交顺序，与槽号无关。
         _order.Enqueue(slot);
         slot.Native[0] = new() { EventHandle = slot.Event.SafeWaitHandle.DangerousGetHandle() | 1 };
@@ -249,7 +258,8 @@ public sealed class UsbReadSession : IAsyncDisposable
         private readonly WaitTarget _target = new();
         private readonly UsbReadSession _owner;
         internal byte[] Buffer;
-        internal NativeOverlapped[] Native = GC.AllocateArray<NativeOverlapped>(1, pinned: true);
+        internal NativeOverlapped[] Native = OperatingSystem.IsWindows()
+            ? GC.AllocateArray<NativeOverlapped>(1, pinned: true) : throw new PlatformNotSupportedException();
         internal readonly AutoResetEvent Event;
         private readonly RegisteredWaitHandle _wait;
         private Timer? _retry;
@@ -306,7 +316,11 @@ public sealed class UsbReadSession : IAsyncDisposable
 }
 
 /// <summary>一块借用的输入数据。副本共享同一借用期限。</summary>
+#if WINDOWS
 public readonly struct UsbReadBlock : IDisposable
+#else
+internal readonly struct UsbReadBlock : IDisposable
+#endif
 {
     private readonly UsbReadSession.Slot? _slot;
     private readonly long _generation;

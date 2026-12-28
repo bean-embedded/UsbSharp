@@ -1,3 +1,4 @@
+using UsbSharp;
 using Microsoft.Win32.SafeHandles;
 using UsbSharp.Linux;
 
@@ -25,7 +26,7 @@ internal static class SessionCases
         void Interface(SafeFileHandle fd, bool claim, byte number)
         {
             if (number != 2) throw new InvalidOperationException("Not a descriptor interface number");
-            if (busy) throw new UsbfsException("fixture", 16);
+            if (busy) throw UsbException.LinuxError("fixture", 16);
             if (claim) claimed++; else released++;
         }
         T Throws<T>(Action work) where T : Exception
@@ -41,7 +42,7 @@ internal static class SessionCases
         if (active.ConfigurationValue != 7 || active.Interfaces.Single().InterfaceNumber != 2) throw new Exception("config value vs index");
         shortRead = true;
         Throws<InvalidDataException>(() => session.ActiveConfiguration());
-        if (Throws<UsbfsException>(() => session.Claim(2)).Errno != 16) throw new Exception("Lost EBUSY");
+        if (Throws<UsbException>(() => session.Claim(2)).NativeErrorCode != 16) throw new Exception("Lost EBUSY");
         busy = false;
         session.Claim(2);
         Throws<InvalidOperationException>(() => session.Claim(2));
@@ -69,9 +70,18 @@ internal static class SessionCases
         session.LoadEndpoints(2);
         Throws<ArgumentException>(() => session.TransferAsync(2, old[0], [], token: stop.Token));
         session.Release(2);
+        shortRead = true;
+        Throws<InvalidDataException>(() => session.ClaimView(2));
+        if (claimed != 3 || released != 3) throw new Exception("Failed claim was not rolled back");
+        shortRead = false;
+        var view = session.ClaimView(2);
+        if (!ReferenceEquals(view, session.ClaimView(2)) || view.QueryActiveEndpoints().Count != 2)
+            throw new Exception("Claim retry or duplicate claim failed");
+        session.Release(2);
         session.Dispose();
         Throws<ObjectDisposedException>(() => session.Claim(2));
-        if (claimed != 2 || released != 2) throw new Exception("Duplicate interface ioctl");
+        Throws<ObjectDisposedException>(() => session.ClaimView(2));
+        if (claimed != 4 || released != 4) throw new Exception("Duplicate interface ioctl");
         Console.WriteLine("PASS injected controls: address reuse, config value != index, nonzero interface, short reply, busy/retry, repeated lookup, changed descriptor, claim lifetime");
     }
 }

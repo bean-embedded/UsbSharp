@@ -2,13 +2,21 @@
 using System.Collections.Generic;
 using System.Text;
 
+#if WINDOWS
 namespace UsbSharp.Discovery
+#else
+namespace UsbSharp.WinUsb.Discovery
+#endif
 {
     using System.Runtime.InteropServices;
     using UsbSharp.Interop;
 
     /// <summary>枚举指定设备接口类当前存在的接口路径。</summary>
+#if WINDOWS
     public static class UsbDeviceEnumerator
+#else
+    internal static class UsbDeviceEnumerator
+#endif
     {
         // Windows 的通用 WinUSB 设备接口类及 propkey.h 的 PKEY_DeviceInterface_WinUsb_Usb{Vendor,Product}Id。
         internal static readonly Guid WinUsbInterfaceClass = new("dee824ef-729b-4a0e-9c14-b7117d33a817");

@@ -11,14 +11,14 @@ public sealed partial class UsbDevice
         CancellationToken cancellationToken = default)
     {
         try { return new(await ReadAsync(endpoint, buffer, cancellationToken).ConfigureAwait(false), null); }
-        catch (UsbException error) { return new(error.ReportedReadBytes, error); }
+        catch (UsbException error) { return new(error.BytesTransferred, error); }
     }
 
-    /// <summary>写入管道并报告结果。成功时返回实际字节数，原生写入错误的已传字节数未知。</summary>
+    /// <summary>写入管道并报告结果。成功时返回实际字节数，失败时仅报告已确认的实际字节数。</summary>
     public async Task<UsbTransferResult> WriteWithProgressAsync(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer,
         CancellationToken cancellationToken = default)
     {
         try { return new(await WriteAsync(endpoint, buffer, cancellationToken).ConfigureAwait(false), null); }
-        catch (UsbException error) { return new(null, error); }
+        catch (UsbException error) { return new(error.BytesTransferred, error); }
     }
 }

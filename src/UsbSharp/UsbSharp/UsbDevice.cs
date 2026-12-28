@@ -1,4 +1,8 @@
+#if WINDOWS
 namespace UsbSharp
+#else
+namespace UsbSharp.WinUsb
+#endif
 {
     using Microsoft.Win32.SafeHandles;
     using System.Buffers;
@@ -8,7 +12,11 @@ namespace UsbSharp
     using UsbSharp.Transfers;
 
     /// <summary>拥有文件句柄及 WinUSB 接口句柄的设备会话。</summary>
+#if WINDOWS
     public sealed partial class UsbDevice : IDisposable, IAsyncDisposable
+#else
+    internal sealed partial class UsbDevice : IDisposable, IAsyncDisposable
+#endif
     {
         // 只替换系统调用边界，供无硬件回归测试使用。
         internal delegate bool InitializeInterface(SafeFileHandle file, out nint interfaceHandle);
@@ -484,6 +492,7 @@ namespace UsbSharp
             GetCurrentSetting getCurrentSetting, PipeTransferNative transfer, QueryOverlappedNative waitForResult,
             CancellationToken stopBeforeSubmit = default)
         {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
             string operation = isRead ? "WinUsb_ReadPipe" : "WinUsb_WritePipe";
             InterfaceState? admitted = null;
             ManualResetEvent? completed = null;
@@ -691,6 +700,8 @@ namespace UsbSharp
                 return transfer(state.Handle, PortPipeId, data, length, null, overlapped);
             }
 
+            protected override bool IsChangingInterface => Volatile.Read(ref state.Changing);
+
             protected override void OnReleased()
             {
                 if (_admitted) owner.ReleasePipeRequest(state, PortPipeId);
@@ -709,6 +720,8 @@ namespace UsbSharp
         {
             private readonly UsbDevice _device = device;
             private bool _admitted;
+
+            protected override bool IsChangingInterface => Volatile.Read(ref state.Changing);
 
             protected override void OnReleased()
             {

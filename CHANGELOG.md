@@ -1,5 +1,9 @@
 # 版本变更
 
+## 0.2.0-preview.1
+
+新增 `net11.0` 通用资产，运行时选择 Windows WinUSB 或 Linux x64 usbfs。保留 `net11.0-windows` 原有 API。两端共享 `UsbDiscovery.Find`、`UsbDeviceMatch.Open` 和按接口号声明的 `UsbClaimedInterface`。支持运行中切换设置、异步控制与管道传输、独立取消、切片和自定义内存。异常保留原生来源、原始错误码及可确认的进度。[使用说明](docs/公开API.md)
+
 ## 0.1.0-preview.5
 
 普通 `ReadAsync` / `WriteAsync` 支持可选的 Windows IOCP 后端。在打开设备前设置 `UsbSharp.WinUsb.UseThreadPoolIo` 即可启用。数组和数组切片的读写按端点复用请求状态，每笔调用保留独立的 `Task<int>` 和取消身份。应用等待原始 Task 结束后即可复用缓冲区。[使用说明](docs/公开API.md#普通异步管道的-windows-线程池完成方式) · [真机测量](benchmarks/experiments/public-pipe-iocp/request-state/README.md)

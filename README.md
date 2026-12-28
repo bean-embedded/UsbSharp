@@ -1,17 +1,17 @@
 # UsbSharp
 
-UsbSharp 让 C# 程序通过 Windows 的 WinUSB 驱动访问 USB 设备。你可以按 VID/PID 或接口类 GUID 查找设备，发送控制请求，读写 Bulk、Interrupt 端点，也可以监听插拔。应用代码可以直接使用数组、`Span<byte>` 或 `Memory<byte>`。
+UsbSharp 使用纯 C# 访问 Windows WinUSB 和 Linux x64 usbfs。一个 NuGet 包提供两套目标框架，无需安装 libusb 或 libudev。
 
 ## 安装
 
-应用的目标框架设为 `net11.0-windows`。设备的目标接口需要绑定 WinUSB 驱动。当前提供本地 NuGet 预览包 `0.1.0-preview.5`。在仓库根目录用 .NET 11 SDK 打包，然后给你的项目添加引用。
+跨平台应用选择 `net11.0`，同一份程序集会按操作系统打开设备。原有 Windows 应用可继续使用 `net11.0-windows`，保留同步管道、监听、关联接口索引及持续读取等 API。Windows 目标接口需绑定 WinUSB，Linux 进程需有目标节点的读写权限。当前提供本地预览包 `0.2.0-preview.1`。
 
 ```powershell
 dotnet pack src/UsbSharp/UsbSharp/UsbSharp.csproj -c Release -o artifacts/packages
-dotnet add C:/Projects/MyApp/MyApp.csproj package UsbSharp --version 0.1.0-preview.5 --source ./artifacts/packages
+dotnet add C:/Projects/MyApp/MyApp.csproj package UsbSharp --version 0.2.0-preview.1 --source ./artifacts/packages
 ```
 
-普通 `ReadAsync` / `WriteAsync` 默认使用事件池。要启用 Windows IOCP 后端，请在第一次打开设备前调用 `AppContext.SetSwitch("UsbSharp.WinUsb.UseThreadPoolIo", true)`。每笔读写仍返回独立的 `Task<int>`。[IOCP 使用说明](docs/公开API.md#普通异步管道的-windows-线程池完成方式)
+Windows 普通 `ReadAsync` / `WriteAsync` 默认使用事件池。要启用 Windows IOCP 后端，请在第一次打开设备前调用 `AppContext.SetSwitch("UsbSharp.WinUsb.UseThreadPoolIo", true)`。每笔读写仍返回独立的 `Task<int>`。[IOCP 使用说明](docs/公开API.md#普通异步管道的-windows-线程池完成方式)
 
 ## 查找设备并读取一次
 
@@ -21,7 +21,7 @@ dotnet add C:/Projects/MyApp/MyApp.csproj package UsbSharp --version 0.1.0-previ
 using UsbSharp;
 using UsbSharp.Discovery;
 
-var matches = UsbDeviceEnumerator.Enumerate(vendorId: 0x34B7, productId: 0x6877);
+var matches = UsbDiscovery.Find(vendorId: 0x34B7, productId: 0x6877);
 if (matches.Count != 1)
 {
     Console.WriteLine($"找到 {matches.Count} 个接口，需要选择一个设备。");
@@ -30,7 +30,7 @@ if (matches.Count != 1)
 }
 
 await using var device = matches[0].Open();
-var input = device.QueryEndpoints().Single(e => e.PipeId == 0x83 && e.IsIn &&
+var input = device.ClaimInterface(0).QueryActiveEndpoints().Single(e => e.PipeId == 0x83 && e.IsIn &&
     e.TransferType == UsbTransferType.Bulk);
 byte[] buffer = new byte[512];
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
@@ -38,9 +38,11 @@ int count = await device.ReadAsync(input, buffer, timeout.Token);
 Console.WriteLine(Convert.ToHexString(buffer.AsSpan(0, count)));
 ```
 
-已知厂商接口类 GUID 时，使用 `UsbDeviceEnumerator.Enumerate(guid)`。如果端点位于关联接口，用 `device.GetAssociatedInterface(0).QueryEndpoints()` 查询。向 OUT 端点发送数据用 `await device.WriteAsync(output, data, token)`，返回值是实际写入的字节数。单笔读写任务结束后才能复用其缓冲区。
+跨平台应用按描述符中的接口号调用 `ClaimInterface`。请在首次异步 I/O 前声明所有需要的接口，设备关闭时统一释放。
 
-## 识别同型号设备
+Windows 专用目标已知厂商接口类 GUID 时，使用 `UsbDeviceEnumerator.Enumerate(guid)`。如果端点位于关联接口，用 `device.GetAssociatedInterface(0).QueryEndpoints()` 查询。向 OUT 端点发送数据用 `await device.WriteAsync(output, data, token)`，返回值是实际写入的字节数。单笔读写任务结束后才能复用其缓冲区。
+
+## Windows 专属功能：识别同型号设备
 
 打开候选接口后，可以读取设备声明的序列号。没有序列号时，`info.ReadLocationPaths()` 可返回 Windows 报告的物理位置路径。设备换口后，位置路径可能改变。
 
@@ -55,7 +57,7 @@ if (id.SerialNumberIndex != 0)
 
 使用 `ControlReadAsync` 或 `ControlWriteAsync` 可通过 EP0 执行标准、类和厂商请求。`ReadActiveConfiguration()` 返回当前配置的接口和端点树。需要跟踪某个型号时，使用 `UsbDeviceWatcher.WatchAsync(vendorId, productId, token)`。[更多用法与能力对照](docs/原生libusb-API能力对照.md)
 
-## 持续接收数据
+## Windows 专属功能：持续接收数据
 
 需要不断消费同一 IN 端点的数据时，创建一个读取会话。`depth` 指定同时预读的块数，可选 1 到 4。每块最多 `blockSize` 字节，全部块合计最多 64 MiB。以下示例将有效字节依次写入目标流。
 
@@ -95,6 +97,6 @@ CAN FD 外部回环的历史对照使用 64 字节帧、5 Mbit/s 数据段和深
 
 ## 平台与项目
 
-Windows x64 和 x86 均通过自动化回归。上述板卡性能在 x64 上实测。当前预览包支持 Bulk 和 Interrupt 端点读写，控制传输提供同步和异步接口。[版本变更](CHANGELOG.md) · [持续读取 API 规范](docs/阶段10-API规范.md)
+上述性能记录来自 Windows 历史版本。两端支持异步控制传输、Bulk 和 Interrupt。参见[公开 API 与平台边界](docs/公开API.md)。[版本变更](CHANGELOG.md) · [持续读取 API 规范](docs/阶段10-API规范.md)
 
 本项目由 Codex 辅助开发，采用 [MIT 许可证](LICENSE)。

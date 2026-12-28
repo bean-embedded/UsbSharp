@@ -6,7 +6,7 @@ namespace UsbSharp.Linux;
 internal sealed partial class UsbfsSession
 {
     private UsbfsUrbQueue? asyncQueue;
-    private sealed record EndpointSnapshot(ReadOnlyMemory<byte> Configuration, byte Setting,
+    private sealed record EndpointSnapshot(ReadOnlyMemory<byte> Configuration, byte Number, byte Setting,
         IReadOnlyList<UsbEndpointDescriptor> Endpoints);
     private readonly Dictionary<byte, EndpointSnapshot> activeEndpoints = [];
     private readonly Dictionary<byte, ReadOnlyMemory<byte>> configurations = [];
@@ -57,7 +57,7 @@ internal sealed partial class UsbfsSession
             {
                 var active = group.AlternateSettings.SingleOrDefault(x => x.AlternateSetting == setting)
                     ?? throw new InvalidDataException("GET_INTERFACE returned an undeclared alternate setting.");
-                previous = new EndpointSnapshot(configuration.Raw, setting, active.Endpoints);
+                previous = new EndpointSnapshot(configuration.Raw, number, setting, active.Endpoints);
             }
             configurations[number] = configuration.Raw;
             activeEndpoints[number] = previous;
@@ -96,6 +96,7 @@ internal sealed partial class UsbfsSession
         lock (gate)
         {
             CheckOpen();
+            if (InUnpin) throw new InvalidOperationException("Cannot change settings from Unpin.");
             if (changing.HasValue) throw new InvalidOperationException("Another setting change is in progress.");
             if (!claimed.Contains(number)) throw new InvalidOperationException("Claim the interface before selecting a setting.");
             if (asyncQueue is null && !configurations.ContainsKey(number)) LoadEndpoints(number);
@@ -109,12 +110,12 @@ internal sealed partial class UsbfsSession
             var queue = Queue();
             changing = number;
             activeEndpoints.Remove(number);
-            return changeTask = ApplyAlternateAsync(queue, group, target, config.Raw);
+            return changeTask = ApplyAlternateAsync(queue, group, target, config.Raw, CustomDrain(number));
         }
     }
 
     private async Task ApplyAlternateAsync(UsbfsUrbQueue queue, UsbInterfaceGroup group, UsbAlternateDescriptor target,
-        ReadOnlyMemory<byte> raw)
+        ReadOnlyMemory<byte> raw, Task drain)
     {
         byte number = group.InterfaceNumber;
         try
@@ -128,71 +129,102 @@ internal sealed partial class UsbfsSession
             lock (gate)
             {
                 CheckOpen();
-                activeEndpoints[number] = new(raw, target.AlternateSetting, target.Endpoints);
+                activeEndpoints[number] = new(raw, number, target.AlternateSetting, target.Endpoints);
             }
         }
         finally
         {
+            await drain.ConfigureAwait(false);
             lock (gate) changing = null;
         }
     }
 
     private UsbfsUrbQueue Queue() => asyncQueue ??= new(new UsbfsUrbPort(fd));
 
-    // L2 internal array APIs: pin exactly the supplied array for Bulk/Interrupt; stage control setup + payload.
-    // Buffers belong to the request until the original Task ends, not a caller's WaitAsync timeout.
     internal Task<int> TransferAsync(byte number, UsbEndpointDescriptor endpoint, byte[] buffer, int timeoutMs = -1,
         CancellationToken token = default)
+        => TransferMemoryAsync(number, endpoint, buffer ?? throw new ArgumentNullException(nameof(buffer)), timeoutMs, token);
+
+    private byte ValidatePipe(byte number, UsbEndpointDescriptor endpoint)
+    {
+        CheckAdmission(number);
+        if (!claimed.Contains(number) || !activeEndpoints.TryGetValue(number, out var snapshot) ||
+            !snapshot.Endpoints.Any(x => ReferenceEquals(x, endpoint)))
+            throw new ArgumentException("Use an active endpoint from the claimed interface in this session.", nameof(endpoint));
+        return (endpoint.Attributes & 3) switch
+        {
+            2 => UsbfsUrbPort.BulkType,
+            3 => UsbfsUrbPort.InterruptType,
+            _ => throw new NotSupportedException("Only Bulk and Interrupt transfers are supported here.")
+        };
+    }
+
+    internal Task<int> TransferMemoryAsync(byte number, UsbEndpointDescriptor endpoint, ReadOnlyMemory<byte> buffer,
+        int timeoutMs, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
-        ArgumentNullException.ThrowIfNull(buffer);
         if (timeoutMs < -1) throw new ArgumentOutOfRangeException(nameof(timeoutMs));
         lock (gate)
         {
-            CheckAdmission(number);
-            if (!claimed.Contains(number) || !activeEndpoints.TryGetValue(number, out var snapshot) ||
-                !snapshot.Endpoints.Any(x => ReferenceEquals(x, endpoint)))
-                throw new ArgumentException("Use an active endpoint from the claimed interface in this session.", nameof(endpoint));
-            byte type = (endpoint.Attributes & 3) switch
-            {
-                2 => UsbfsUrbPort.BulkType,
-                3 => UsbfsUrbPort.InterruptType,
-                _ => throw new NotSupportedException("Only Bulk and Interrupt transfers are supported here.")
-            };
+            byte type = ValidatePipe(number, endpoint);
             if (token.IsCancellationRequested) return Task.FromCanceled<int>(token);
-            if (buffer.Length == 0 && (endpoint.Address & 0x80) != 0) return Task.FromResult(0);
-            return Queue().Submit(type, endpoint.Address, buffer, buffer.Length, timeoutMs, token, interfaceNumber: number);
+            if (buffer.IsEmpty && (endpoint.Address & 0x80) != 0) return Task.FromResult(0);
+            if (buffer.IsEmpty || !IsCustom(buffer))
+                return Queue().SubmitMemory(type, endpoint.Address, buffer.IsEmpty ? default : buffer,
+                    buffer.Length, timeoutMs, token, interfaceNumber: number);
         }
+        return SubmitCustom(number, endpoint, buffer, timeoutMs, token);
     }
 
     internal Task<int> ControlAsync(byte requestType, byte request, ushort value, ushort index, byte[] buffer,
         int timeoutMs = -1, CancellationToken token = default)
     {
-        ArgumentNullException.ThrowIfNull(buffer);
+        return ControlMemoryAsync(requestType, request, value, index,
+            buffer ?? throw new ArgumentNullException(nameof(buffer)), timeoutMs, token);
+    }
+
+    internal Task<int> ControlMemoryAsync(byte requestType, byte request, ushort value, ushort index,
+        ReadOnlyMemory<byte> buffer, int timeoutMs, CancellationToken token)
+    {
         if (buffer.Length > ushort.MaxValue) throw new ArgumentOutOfRangeException(nameof(buffer));
         if (timeoutMs < -1) throw new ArgumentOutOfRangeException(nameof(timeoutMs));
         // Exclude standard operations that bypass this session's configuration/claim model.
-        int recipient = requestType & 0x1f;
         if ((requestType & 0x60) == 0 && (request is 5 or 9 or 11))
             throw new NotSupportedException("Changing address, configuration or alternate setting through the async control path is not supported.");
+        if (!buffer.IsEmpty && IsCustom(buffer))
+            return SubmitCustomControl(requestType, request, value, index, buffer, timeoutMs, token);
+        return SubmitControl(requestType, request, value, index, buffer, timeoutMs, token, out _);
+    }
+
+    private EndpointSnapshot? ControlSnapshot(byte requestType, ushort index)
+    {
+        int recipient = requestType & 0x1f;
+        if (recipient == 1)
+        {
+            CheckAdmission((byte)index);
+            if (activeEndpoints.TryGetValue((byte)index, out var snapshot)) return snapshot;
+            throw new InvalidOperationException("Control recipient is not a claimed active interface.");
+        }
+        if (recipient == 2 && (byte)index is not (0 or 0x80))
+        {
+            foreach (var (number, snapshot) in activeEndpoints)
+                if (snapshot.Endpoints.Any(x => x.Address == (byte)index))
+                {
+                    CheckAdmission(number);
+                    return snapshot;
+                }
+            throw new InvalidOperationException("Control endpoint is not active.");
+        }
+        return null;
+    }
+
+    private Task<int> SubmitControl(byte requestType, byte request, ushort value, ushort index,
+        ReadOnlyMemory<byte> buffer, int timeoutMs, CancellationToken token, out byte? owner)
+    {
         lock (gate)
         {
             CheckOpen();
-            byte? owner = null;
-            if (recipient == 1)
-            {
-                owner = (byte)index;
-                CheckAdmission(owner.Value);
-                if (!claimed.Contains(owner.Value))
-                    throw new InvalidOperationException("Control recipient is not a claimed interface.");
-            }
-            else if (recipient == 2 && ((byte)index & 0x0f) != 0)
-            {
-                foreach (var (number, snapshot) in activeEndpoints)
-                    if (snapshot.Endpoints.Any(x => x.Address == (byte)index)) { owner = number; break; }
-                if (!owner.HasValue) throw new InvalidOperationException("Control endpoint is not active.");
-                CheckAdmission(owner.Value);
-            }
+            owner = ControlSnapshot(requestType, index)?.Number;
             if (token.IsCancellationRequested) return Task.FromCanceled<int>(token);
             var transfer = new byte[8 + buffer.Length];
             transfer[0] = requestType; transfer[1] = request;
@@ -200,8 +232,9 @@ internal sealed partial class UsbfsSession
             BinaryPrimitives.WriteUInt16LittleEndian(transfer.AsSpan(4), index);
             BinaryPrimitives.WriteUInt16LittleEndian(transfer.AsSpan(6), (ushort)buffer.Length);
             bool isIn = (requestType & 0x80) != 0;
-            if (!isIn) buffer.CopyTo(transfer, 8);
-            return Queue().Submit(UsbfsUrbPort.ControlType, 0, transfer, buffer.Length, timeoutMs, token, isIn ? buffer : null, owner);
+            if (!isIn && !buffer.IsEmpty) buffer.Span.CopyTo(transfer.AsSpan(8));
+            return Queue().SubmitMemory(UsbfsUrbPort.ControlType, 0, transfer, buffer.Length, timeoutMs, token,
+                isIn ? System.Runtime.InteropServices.MemoryMarshal.AsMemory(buffer) : default, owner);
         }
     }
 }

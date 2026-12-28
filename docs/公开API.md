@@ -1,4 +1,35 @@
-# UsbSharp 公开 API 使用说明（本地预览版）
+# UsbSharp 0.2.0-preview.1
+
+一个 NuGet 包，纯 C#，无需 libusb、libudev 或额外的原生库。应用使用 .NET 11。通用目标 `net11.0` 在 Windows 上使用 WinUSB，在 Linux x64/glibc 上直接使用 usbfs。已有 Windows 应用可继续使用 `net11.0-windows` 和原 API。两个目标均支持可选的 Windows IOCP。
+
+## 跨平台入门
+
+```csharp
+using UsbSharp;
+using UsbSharp.Discovery;
+
+static async Task<int> ReadOnceAsync(ushort vid, ushort pid, byte number, byte address,
+    Memory<byte> buffer, CancellationToken cancellationToken)
+{
+    var matches = UsbDiscovery.Find(vid, pid);
+    if (matches.Count != 1) throw new InvalidOperationException("请先选定唯一设备");
+    await using var device = matches[0].Open();
+    var claim = device.ClaimInterface(number);
+    var input = claim.QueryActiveEndpoints().Single(e => e.IsIn && e.PipeId == address &&
+        e.TransferType is UsbTransferType.Bulk or UsbTransferType.Interrupt);
+    return await device.ReadAsync(input, buffer, cancellationToken);
+}
+```
+
+- `UsbDeviceMatch` 只保存枚举快照。Windows 每条对应一个 WinUSB 功能，Linux 每条对应一个设备节点。打开时复核 VID/PID，同型号设备仍需应用自行选择。拔插后重新枚举。
+- 在首次异步 I/O 前调用 `ReadActiveConfiguration()` 并声明所需的全部接口。参数为描述符的 `bInterfaceNumber`。重复声明返回同一视图，关闭设备时统一释放接口。Linux 要求节点可读写、内核支持断连后收割，不自动解绑驱动。请只为目标设备授予 udev 权限。
+- `QueryActiveEndpoints()` 返回当前激活设置的不可变端点。切换用 `await claim.SetAlternateSettingAsync(7)`，参数是设置值。切换之后重新查询，不复用旧端点。切换失败也要丢弃旧快照，Linux 可显式重试或重开。
+- 两端使用 `ReadAsync`、`WriteAsync`、`ReadWithProgressAsync` 和 `WriteWithProgressAsync`。数组、切片和可固定的自定义内存均借用至原任务结束。用户的 Pin/Unpin 应快速返回，禁止在 Unpin 中同步关闭本会话。取消令牌仅请求取消对应操作，完成可能先胜出。请观察最终结果后再归还缓冲区。
+- 跨平台控制请求优先使用 `ControlReadAsync` / `ControlWriteAsync` 和 `UsbRequestRecipient.Device`，数据阶段上限 4096 B。Linux 控制传输需为 setup 与数据准备连续存储。跨平台代码使用专用接口切换 API。
+- 通过 `UsbException.Error` 判断统一类别，结合 `NativeErrorSource`、`NativeErrorCode`、`Operation` 和 `PipeId` 排查原生原因。`LinuxErrno` 使用正数，`None` 对应无原生码。协议错误不单独认定为拔出。只有已确认的进度写入 `BytesTransferred`，未知为 null。调用者取消仍为携原令牌的 `OperationCanceledException`。
+- Windows GUID 枚举、监听、位置路径、关联索引、同步管道、管道策略和持续读会话仅在 Windows 专用目标公开。下面的 Windows 示例保留原有用法。
+
+## Windows 专用入口（net11.0-windows）
 
 面向使用 Windows WinUSB 驱动的 .NET 11 程序。应用提供设备注册的**接口类 GUID**，或提供 **VID 和 PID**，从枚举结果选择目标，然后打开会话。库返回字节数，帧边界、超时后的业务重试和重连后的设备初始化由应用协议决定。
 

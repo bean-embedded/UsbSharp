@@ -1,6 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- Compile both candidate surfaces outside the shipping projects. The OS-specific
-       targets exercise the same consumer, not the final runtime dispatch strategy. -->
   <PropertyGroup>
     <TargetFrameworks>net11.0;net11.0-windows</TargetFrameworks>
     <OutputType>Exe</OutputType>
@@ -8,17 +6,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsPackable>false</IsPackable>
-    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="Discovery.cs;Consumer.cs" />
     <Compile Include="../../samples/UsbSharp.Console/Usb2CanFdProtocol.cs" Link="Usb2CanFdProtocol.cs" />
-  </ItemGroup>
-  <ItemGroup Condition="'$(TargetFramework)' == 'net11.0'">
-    <Compile Include="Linux.cs;../../src/UsbSharp.Linux/*.cs;../../src/UsbSharp/UsbSharp/Descriptors/*.cs" />
-  </ItemGroup>
-  <ItemGroup Condition="'$(TargetFramework)' == 'net11.0-windows'">
-    <Compile Include="Windows.cs;../../src/UsbSharp/UsbSharp/**/*.cs"
-             Exclude="../../src/UsbSharp/UsbSharp/obj/**;../../src/UsbSharp/UsbSharp/bin/**" />
+    <ProjectReference Include="../../src/UsbSharp/UsbSharp/UsbSharp.csproj" />
   </ItemGroup>
 </Project>

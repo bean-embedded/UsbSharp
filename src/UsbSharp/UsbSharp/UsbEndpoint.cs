@@ -42,6 +42,22 @@ namespace UsbSharp
             };
         }
 
+#if !WINDOWS
+        internal Descriptors.UsbEndpointDescriptor? LinuxDescriptor { get; }
+
+        internal UsbEndpoint(object sessionToken, byte number, byte setting, Descriptors.UsbEndpointDescriptor descriptor)
+        {
+            SessionToken = sessionToken;
+            InterfaceNumber = number;
+            AlternateSetting = setting;
+            LinuxDescriptor = descriptor;
+            PipeId = descriptor.Address;
+            MaximumPacketSize = descriptor.MaxPacketSize;
+            Interval = descriptor.Interval;
+            TransferType = (UsbTransferType)(descriptor.Attributes & 3);
+        }
+#endif
+
         // 只保存会话标识；不引用 UsbDevice，避免元数据快照阻止设备终结和句柄释放。
         internal object SessionToken { get; }
         internal long Generation { get; }
@@ -50,10 +66,18 @@ namespace UsbSharp
         public byte InterfaceNumber { get; }
 
         /// <summary>关联接口的枚举索引。初始接口为 null。</summary>
+#if WINDOWS
         public byte? AssociatedInterfaceIndex { get; }
+#else
+        internal byte? AssociatedInterfaceIndex { get; }
+#endif
 
         /// <summary>用于本次查询的设置索引，0 表示第一个设置。</summary>
+#if WINDOWS
         public byte AlternateSettingIndex { get; }
+#else
+        internal byte AlternateSettingIndex { get; }
+#endif
 
         /// <summary>接口描述符中的 bAlternateSetting 值。</summary>
         public byte AlternateSetting { get; }
@@ -76,7 +100,7 @@ namespace UsbSharp
         /// <summary>该端点描述的最大包长，单位为字节。</summary>
         public ushort MaximumPacketSize { get; }
 
-        /// <summary>WinUSB 返回的原始间隔值；不是统一的毫秒数。</summary>
+        /// <summary>端点描述符返回的原始间隔值；不是统一的毫秒数。</summary>
         public byte Interval { get; }
     }
 }

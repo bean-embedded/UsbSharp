@@ -3,12 +3,6 @@ using Microsoft.Win32.SafeHandles;
 
 namespace UsbSharp.Linux;
 
-internal sealed class UsbfsException(string operation, int errno) : IOException($"{operation}: errno {errno} ({Marshal.GetPInvokeErrorMessage(errno)})")
-{
-    internal int Errno { get; } = errno;
-    internal int? BytesTransferred { get; init; }
-}
-
 // Isolate the synchronous UAPI used in L1. The C probe verifies these x86-64 request numbers and layouts.
 [StructLayout(LayoutKind.Sequential)]
 internal struct UsbfsSetInterface
@@ -45,15 +39,15 @@ internal static partial class UsbfsNative
     {
         var arg = new UsbfsSetInterface { InterfaceNumber = number, AlternateSetting = alternate };
         if (SetInterfaceIoctl(fd, SetInterfaceRequest, ref arg) < 0)
-            throw new UsbfsException("USBDEVFS_SETINTERFACE", Marshal.GetLastPInvokeError());
+            throw UsbException.LinuxError("USBDEVFS_SETINTERFACE", Marshal.GetLastPInvokeError());
     }
 
     internal static SafeFileHandle Open(string path)
     {
         if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
-            throw new PlatformNotSupportedException("L1 is validated only on Linux x86-64.");
+            throw new PlatformNotSupportedException("usbfs requires Linux x86-64.");
         int fd = OpenFd(path, OpenFlags);
-        if (fd < 0) throw new UsbfsException("open " + path, Marshal.GetLastPInvokeError());
+        if (fd < 0) throw UsbException.LinuxError("open", Marshal.GetLastPInvokeError());
         return new SafeFileHandle(fd, ownsHandle: true);
     }
 
@@ -63,7 +57,7 @@ internal static partial class UsbfsNative
         {
             var setup = new ControlTransfer { Type = type, Request = request, Value = value, Index = index, Length = checked((ushort)buffer.Length), Timeout = 1000, Data = (nint)ptr };
             int count = ControlIoctl(fd, Control, ref setup);
-            if (count < 0) throw new UsbfsException($"USBDEVFS_CONTROL request {request}", Marshal.GetLastPInvokeError());
+            if (count < 0) throw UsbException.LinuxError($"USBDEVFS_CONTROL request {request}", Marshal.GetLastPInvokeError());
             return count;
         }
     }
@@ -72,6 +66,6 @@ internal static partial class UsbfsNative
     {
         uint arg = number;
         if (InterfaceIoctl(fd, claim ? Claim : Release, ref arg) < 0)
-            throw new UsbfsException(claim ? "USBDEVFS_CLAIMINTERFACE" : "USBDEVFS_RELEASEINTERFACE", Marshal.GetLastPInvokeError());
+            throw UsbException.LinuxError(claim ? "USBDEVFS_CLAIMINTERFACE" : "USBDEVFS_RELEASEINTERFACE", Marshal.GetLastPInvokeError());
     }
 }

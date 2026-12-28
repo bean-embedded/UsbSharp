@@ -9,3 +9,4 @@ jobs:
         with:
           dotnet-version: '11.0.x'
       - run: bash scripts/verify-linux-usbfs.sh
+      - run: bash scripts/verify-portable-package.sh

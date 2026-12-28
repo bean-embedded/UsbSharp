@@ -2,9 +2,13 @@ using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using UsbSharp.Interop;
 
+#if WINDOWS
 namespace UsbSharp;
+#else
+namespace UsbSharp.WinUsb;
+#endif
 
-public sealed partial class UsbDevice
+sealed partial class UsbDevice
 {
     private sealed class PipeRecovery
     {

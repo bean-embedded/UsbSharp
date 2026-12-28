@@ -2,32 +2,13 @@ using System.Runtime.InteropServices;
 using UsbSharp.Interop;
 using UsbSharp.Transfers;
 
+#if WINDOWS
 namespace UsbSharp;
+#else
+namespace UsbSharp.WinUsb;
+#endif
 
-/// <summary>控制请求的类别，按 USB bmRequestType 编码。</summary>
-public enum UsbRequestType : byte
-{
-    /// <summary>USB 标准请求。</summary>
-    Standard,
-    /// <summary>设备类定义的请求。</summary>
-    Class,
-    /// <summary>厂商定义的请求。</summary>
-    Vendor
-}
-/// <summary>控制请求接收方。</summary>
-public enum UsbRequestRecipient : byte
-{
-    /// <summary>整台设备。</summary>
-    Device,
-    /// <summary>所选接口。</summary>
-    Interface,
-    /// <summary>所选接口上的端点。</summary>
-    Endpoint,
-    /// <summary>协议定义的其他接收方。</summary>
-    Other
-}
-
-public sealed partial class UsbInterface
+sealed partial class UsbInterface
 {
     /// <summary>在关联接口上接收 EP0 应答。接口或端点地址放在 index 低字节。</summary>
     public Task<int> ControlReadAsync(UsbRequestType type, UsbRequestRecipient recipient, byte request, ushort value,
@@ -40,7 +21,7 @@ public sealed partial class UsbInterface
         _device.ControlAsync(AssociatedIndex, false, type, recipient, request, value, index, buffer, cancellationToken);
 }
 
-public sealed partial class UsbDevice
+sealed partial class UsbDevice
 {
     /// <summary>异步接收控制传输数据，返回实际长度。原始任务完成后可复用缓冲区。</summary>
     public Task<int> ControlReadAsync(UsbRequestType type, UsbRequestRecipient recipient, byte request, ushort value,
@@ -158,6 +139,8 @@ public sealed partial class UsbDevice
             Marshal.SetLastPInvokeError(error);
             return false;
         }
+        protected override bool IsChangingInterface => Volatile.Read(ref state.Changing);
+
         protected override void OnReleased()
         {
             if (!_admitted) return;

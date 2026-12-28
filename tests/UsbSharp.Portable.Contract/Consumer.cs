@@ -39,15 +39,34 @@ if (gadget)
 {
     if (input.TransferType != UsbTransferType.Interrupt || input.AlternateSetting != 0)
         throw new InvalidDataException("Expected setting zero.");
+    try
+    {
+        await device.ControlReadAsync(UsbRequestType.Vendor, UsbRequestRecipient.Device, 0x5b, 0, 0, new byte[1], token);
+        throw new Exception("Expected control STALL");
+    }
+    catch (UsbException error) when (error.Error == UsbError.Stall && error.NativeErrorSource == UsbNativeErrorSource.LinuxErrno &&
+        error.NativeErrorCode == 32 && error.BytesTransferred == 0) { }
+    using var tracked = new ProbeBuffer(input.MaximumPacketSize);
+    var interrupted = device.ReadAsync(input, tracked.Slice, token);
+    if (await device.ControlReadAsync(UsbRequestType.Standard, UsbRequestRecipient.Device, 8, 0, 0, new byte[1], token) != 1 ||
+        interrupted.IsCompleted) throw new InvalidOperationException("Expected live custom read");
     await claim.SetAlternateSettingAsync(7);
+    tracked.Check(1);
+    try { await interrupted; throw new Exception("Expected interrupted read"); }
+    catch (UsbException error) when (error.Error == UsbError.InterfaceChanged && error.NativeErrorSource == UsbNativeErrorSource.LinuxErrno &&
+        error.NativeErrorCode is 2 or 104 && error.PipeId == input.PipeId) { }
+    Console.WriteLine("PASS portable error classification and custom memory during setting change");
     try { await device.ReadAsync(input, Memory<byte>.Empty, token); throw new Exception("Stale endpoint accepted."); }
     catch (ArgumentException) { }
     catch (InvalidOperationException) { }
     endpoints = claim.QueryActiveEndpoints();
     input = endpoints.Single(e => e.IsIn && e.AlternateSetting == 7);
     output = endpoints.Single(e => e.IsOut && e.AlternateSetting == 7);
-    if (await device.ControlWriteAsync(UsbRequestType.Vendor, UsbRequestRecipient.Device, 0x5a, 3, 7, new byte[] { 0xa5 }, token) != 1)
+    using var start = new ProbeBuffer(1);
+    start.Slice.Span[0] = 0xa5;
+    if (await device.ControlWriteAsync(UsbRequestType.Vendor, UsbRequestRecipient.Device, 0x5a, 3, 7, start.Slice, token) != 1)
         throw new IOException("Short control write.");
+    start.Check(1);
 }
 else if (input.PipeId != 0x82 || output.PipeId != 0x02 ||
          input.TransferType != UsbTransferType.Bulk || output.TransferType != UsbTransferType.Bulk)
@@ -110,6 +129,7 @@ if (!gadget)
             throw new InvalidDataException("Wrong version response");
     }
     Console.WriteLine("PASS portable depth 4: third canceled with original token, slots 1/2/4 verified");
+    await MemoryCases.Run(device, input, output, token);
 }
 Console.WriteLine($"PASS portable consumer {descriptor.VendorId:x4}:{descriptor.ProductId:x4} interface={number} setting={input.AlternateSetting} transfers={count} verified replies");
 return 0;

@@ -1,17 +1,23 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net11.0-windows</TargetFramework>
+    <TargetFrameworks>net11.0;net11.0-windows</TargetFrameworks>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.1.0-preview.5</Version>
+    <Version>0.2.0-preview.1</Version>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <Description>面向 Windows WinUSB 设备的发现、热插拔和同步、异步传输。</Description>
+    <Description>纯 C# USB 设备发现和异步传输。Windows WinUSB、Linux x64 usbfs，无需 libusb。</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <Copyright>Copyright (c) 2026 BeanPaste</Copyright>
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net11.0'">
+    <Compile Include="../../UsbSharp.Linux/*.cs" Link="Linux/%(Filename)%(Extension)" />
+    <Compile Remove="Discovery/UsbDeviceWatcher.cs;Discovery/UsbDeviceConnection.cs;Interop/CfgMgrNotification.cs;UsbDeviceInfo.Location.cs;MultiEndpointSession.cs;UsbDevice.ReadExperiment.cs" />
+    <InternalsVisibleTo Include="UsbSharp.Linux.Tests" />
+  </ItemGroup>
 
   <ItemGroup>
     <None Include="../../../LICENSE" Pack="true" PackagePath="/" />

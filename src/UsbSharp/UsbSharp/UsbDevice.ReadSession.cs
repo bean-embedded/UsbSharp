@@ -1,9 +1,13 @@
 using UsbSharp.Interop;
 using UsbSharp.Transfers;
 
+#if WINDOWS
 namespace UsbSharp;
+#else
+namespace UsbSharp.WinUsb;
+#endif
 
-public sealed partial class UsbDevice
+sealed partial class UsbDevice
 {
     /// <summary>独占一个 Bulk 或 Interrupt IN 端点。首次有效领取时启动预读。</summary>
     /// <param name="endpoint">本设备当前设置的输入端点。</param>

@@ -2,9 +2,13 @@ using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using UsbSharp.Interop;
 
+#if WINDOWS
 namespace UsbSharp;
+#else
+namespace UsbSharp.WinUsb;
+#endif
 
-public sealed partial class UsbDevice
+sealed partial class UsbDevice
 {
     internal delegate bool SetSettingNative(nint handle, byte settingNumber);
     internal delegate bool AbortPipeNative(nint handle, byte pipeId);
@@ -105,7 +109,7 @@ public sealed partial class UsbDevice
             }
             state.RawReadLimits.Clear();
             state.Generation++;
-            state.Changing = true;
+            Volatile.Write(ref state.Changing, true);
         }
 
         try
@@ -147,7 +151,7 @@ public sealed partial class UsbDevice
                     _activeMaintenance--;
                     SignalDeviceDrainedLocked();
                 }
-                state.Changing = false;
+                Volatile.Write(ref state.Changing, false);
             }
         }
     }

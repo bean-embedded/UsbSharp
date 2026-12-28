@@ -110,7 +110,7 @@ internal static class CapabilityTests
                 fake.GetCurrent, (_, _, _, _, _, _) => true,
                 (nint _, NativeOverlapped* _, out uint count) => { count = reported; Marshal.SetLastPInvokeError(code); return false; });
             var error = Check.Throws<UsbException>(() => task.GetAwaiter().GetResult());
-            Check.Equal(expected, error.ReportedReadBytes);
+            Check.Equal(expected, error.BytesTransferred);
         }
         using var stop = new CancellationTokenSource(); stop.Cancel();
         var cancelled = fake.Device.ReadWithProgressAsync(fake.Input, new byte[4], stop.Token);
