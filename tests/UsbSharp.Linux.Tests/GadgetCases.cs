@@ -20,6 +20,8 @@ internal static class GadgetCases
             await RunSetting(snapshot, target);
             Check(UsbDescriptors(snapshot.Node) == initialFds, "device or eventfd still open after closing session");
         }
+        await RuntimeSwitches(snapshot);
+        Check(UsbDescriptors(snapshot.Node) == initialFds, "runtime switches left descriptors open");
         Console.WriteLine("PASS USB and eventfd counts returned to baseline");
         Console.WriteLine("PASS gadget-l2");
     }
@@ -35,7 +37,7 @@ internal static class GadgetCases
         await using var session = UsbfsSession.Open(snapshot);
         session.Claim(0);
         var config = session.ActiveConfiguration() ?? throw new InvalidDataException("Not configured");
-        var settings = config.Interfaces.Single().AlternateSettings;
+        var settings = config.Interfaces.Single(x => x.InterfaceNumber == 0).AlternateSettings;
         Check(settings.Select(x => x.AlternateSetting).SequenceEqual(new byte[] { 0, 7 }), "non-contiguous settings");
         var released = session.LoadEndpoints(0);
         session.Release(0);
@@ -109,6 +111,69 @@ internal static class GadgetCases
         try { await silent.WaitAsync(Guard); throw new Exception("Expected closed read"); }
         catch (ObjectDisposedException) { }
         Console.WriteLine($"PASS alt={target} silent interrupt drain");
+    }
+
+    private static async Task RuntimeSwitches(UsbfsDeviceInfo snapshot)
+    {
+        await using var session = UsbfsSession.Open(snapshot);
+        session.Claim(0);
+        session.Claim(1);
+        var initial = session.LoadEndpoints(0);
+        CheckPair(initial, 0);
+        var observer = session.LoadEndpoints(1).Single();
+        Check(observer.Address == 0x8f, "interface 1 interrupt IN");
+        var current = initial;
+        for (byte round = 0; round < 16; round++)
+        {
+            byte target = (byte)(round % 2 == 0 ? 7 : 0);
+            byte[] result = new byte[8];
+            var independent = session.TransferAsync(1, observer, result, 4000);
+            var input = current.Single(x => (x.Address & 0x80) != 0);
+            var reads = Enumerable.Range(0, 4).Select(_ =>
+                session.TransferAsync(0, input, new byte[input.MaxPacketSize], 4000)).ToArray();
+            var actual = new byte[1];
+            Check(await session.ControlAsync(0x81, 10, 0, 0, actual, 2000).WaitAsync(Guard) == 1 &&
+                actual[0] == (target == 0 ? 7 : 0) && !independent.IsCompleted && reads.All(r => !r.IsCompleted),
+                "five pending reads before switch");
+            Throws<ArgumentOutOfRangeException>(() => session.SetAlternateAsync(0, 1));
+            await session.SetAlternateAsync(0, target).WaitAsync(Guard);
+            Check(reads.All(x => x.IsFaulted) && !independent.IsCompleted, "only target interface drained");
+            foreach (var read in reads)
+            {
+                try { await read; throw new Exception("Expected interrupted read"); }
+                catch (UsbfsInterfaceChangedException ex) when (ex.InnerException is UsbfsException { Errno: 2 or 104 }) { }
+            }
+            RejectStale(session, current);
+            RejectStale(session, initial);
+            current = session.LoadEndpoints(0);
+            CheckPair(current, target);
+            Check(await session.ControlAsync(0x40, 0x5c, round, target, [], 2000).WaitAsync(Guard) == 0,
+                "observer release");
+            Check(await independent.WaitAsync(Guard) == 2 && result[0] == target && result[1] == round,
+                "independent read survived setting change");
+            Check(await session.ControlAsync(0x40, 0x5a, 3, target, [0xa5], 2000).WaitAsync(Guard) == 1,
+                "echo after runtime switch");
+            var newIn = current.Single(x => (x.Address & 0x80) != 0);
+            var newOut = current.Single(x => (x.Address & 0x80) == 0);
+            for (byte i = 0; i < 3; i++)
+            {
+                byte[] message = [target, round, i];
+                var next = session.TransferAsync(0, newIn, result, 2000);
+                Check(await session.TransferAsync(0, newOut, message, 2000).WaitAsync(Guard) == message.Length &&
+                    await next.WaitAsync(Guard) == message.Length && result.AsSpan(0, message.Length).SequenceEqual(message),
+                    "new endpoint transfer");
+            }
+        }
+        Console.WriteLine("PASS runtime SET_INTERFACE: 16 switches, 64 reads drained, 16 unaffected reads, 48 new echoes");
+        Check(await session.ControlAsync(0x40, 0x5d, 0, 0, [], 2000).WaitAsync(Guard) == 0, "arm SET_INTERFACE stall");
+        try { await session.SetAlternateAsync(0, 7).WaitAsync(Guard); throw new Exception("Expected SET_INTERFACE failure"); }
+        catch (UsbfsException ex) when (ex.Errno == 32 && ex.Message.Contains("USBDEVFS_SETINTERFACE")) { }
+        RejectStale(session, current);
+        Throws<InvalidOperationException>(() => session.LoadEndpoints(0));
+        await session.SetAlternateAsync(0, 7).WaitAsync(Guard);
+        RejectStale(session, current);
+        CheckPair(session.LoadEndpoints(0), 7);
+        Console.WriteLine("PASS rejected native SET_INTERFACE invalidated old endpoints, retry confirmed setting 7");
     }
 
     private static async Task CancelThird(UsbfsSession session, UsbEndpointDescriptor input, UsbEndpointDescriptor output, byte target)

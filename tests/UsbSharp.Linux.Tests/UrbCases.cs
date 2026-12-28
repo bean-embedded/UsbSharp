@@ -86,6 +86,7 @@ internal static class UrbCases
         finally { await queue.Stop().WaitAsync(Guard); }
 
         await FourReadDisconnect();
+        await AlternateCases();
         port = new Port();
         queue = new UsbfsUrbQueue(port);
         try
@@ -160,6 +161,113 @@ internal static class UrbCases
         Console.WriteLine("PASS injected four-read disconnect: status mapping, array collection, old-token isolation");
     }
 
+    private static async Task AlternateCases()
+    {
+        var port = new Port();
+        var queue = new UsbfsUrbQueue(port);
+        using var blocked = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        try
+        {
+            // Pause the owner inside an unrelated submit. More than a whole dispatch
+            // budget of old work must be rejected, never submitted under the new setting.
+            port.BeforeSubmit = () => { blocked.Set(); Check(release.Wait(Guard), "release submit"); };
+            var other = queue.Submit(3, 0x81, new byte[8], 8, -1, default, interfaceNumber: 1);
+            Check(blocked.Wait(Guard), "owner reached submit");
+            var old = Enumerable.Range(0, 70).Select(_ =>
+                queue.Submit(1, 0x85, new byte[8], 8, -1, default, interfaceNumber: 0)).ToArray();
+            var change = queue.ChangeInterface(0, () => Check(old.All(r => r.IsFaulted), "all queued tasks retired"));
+            try
+            {
+                _ = queue.Submit(3, 0x85, new byte[8], 8, -1, default, interfaceNumber: 0);
+                throw new Exception("new request admitted during drain");
+            }
+            catch (InvalidOperationException) { }
+            port.BeforeSubmit = null;
+            release.Set();
+            await change.WaitAsync(Guard);
+            foreach (var read in old) await ExpectChange(read);
+            nint otherAddress = port.Submissions.Take(Guard);
+            Check(port.Submissions.Count == 0 && port.Discards.Count == 0 && !other.IsCompleted, "interface isolation");
+
+            // Two already accepted target requests. The SET_INTERFACE callback must not
+            // run on DISCARD, and a successful late completion must win its race.
+            var one = queue.Submit(1, 0x85, new byte[8], 8, -1, default, interfaceNumber: 0);
+            var two = queue.Submit(2, 0, new byte[8], 0, -1, default, interfaceNumber: 0);
+            nint first = port.Submissions.Take(Guard), second = port.Submissions.Take(Guard);
+            var changeAfterReap = queue.ChangeInterface(0, () =>
+                Check(one.IsCompletedSuccessfully && two.IsFaulted, "change before terminal completions"));
+            var discarded = new[] { port.Discards.Take(Guard), port.Discards.Take(Guard) };
+            Check(discarded.Contains(first) && discarded.Contains(second), "wrong discard target");
+            port.Complete(second, -2, 0);
+            await ExpectChange(two);
+            Check(!changeAfterReap.IsCompleted, "still waiting for first URB");
+            port.Complete(otherAddress, 0, 5);
+            Check(await other.WaitAsync(Guard) == 5, "unrelated request stalled during drain");
+            port.Complete(first, 0, 4);
+            await changeAfterReap.WaitAsync(Guard);
+            Check(await one == 4, "success lost to setting change");
+            await ExpectUsb(queue.ChangeInterface(0, () => throw new UsbfsException("SET_INTERFACE", 32)), 32);
+            await queue.ChangeInterface(0, () => { }).WaitAsync(Guard);
+
+            var last = queue.Submit(1, 0x85, new byte[8], 8, -1, default, interfaceNumber: 0);
+            nint address = port.Submissions.Take(Guard);
+            int applied = 0;
+            var interrupted = queue.ChangeInterface(0, () => applied++);
+            Check(port.Discards.Take(Guard) == address, "close race discard");
+            Task close = queue.Stop();
+            port.Complete(address, -104, 0);
+            await close.WaitAsync(Guard);
+            await ExpectChange(last);
+            try { await interrupted.WaitAsync(Guard); throw new Exception("applied after close"); }
+            catch (ObjectDisposedException) { }
+            Check(applied == 0 && port.CloseCount == 1, "close won before native switch");
+        }
+        finally { release.Set(); await queue.Stop().WaitAsync(Guard); }
+        port = new Port();
+        queue = new UsbfsUrbQueue(port);
+        using var applyEntered = new ManualResetEventSlim();
+        using var applyReturn = new ManualResetEventSlim();
+        try
+        {
+            var changing = queue.ChangeInterface(0, () =>
+            {
+                applyEntered.Set();
+                Check(applyReturn.Wait(Guard), "release setter");
+            });
+            Check(applyEntered.Wait(Guard), "setter entered");
+            var close = queue.Stop();
+            Check(!changing.IsCompleted && !close.IsCompleted && port.CloseCount == 0, "close raced active setter");
+            applyReturn.Set();
+            await Task.WhenAll(changing, close).WaitAsync(Guard);
+            Check(port.CloseCount == 1, "fd closed once after setter");
+        }
+        finally { applyReturn.Set(); await queue.Stop().WaitAsync(Guard); }
+
+        port = new Port();
+        queue = new UsbfsUrbQueue(port);
+        try
+        {
+            var lost = queue.Submit(1, 0x85, new byte[8], 8, -1, default, interfaceNumber: 0);
+            nint address = port.Submissions.Take(Guard);
+            int applied = 0;
+            var changing = queue.ChangeInterface(0, () => applied++);
+            Check(port.Discards.Take(Guard) == address, "disconnect discard");
+            port.Disconnect();
+            await ExpectUsb(changing, 19);
+            await ExpectUsb(lost, 19);
+            Check(applied == 0 && port.CloseCount == 1, "setter suppressed on disconnect");
+        }
+        finally { await queue.Stop().WaitAsync(Guard); }
+        Console.WriteLine("PASS runtime setting: backlog, drain/reap, unrelated interface, late success, switch failure, close and disconnect");
+    }
+
+    private static async Task ExpectChange(Task task)
+    {
+        try { await task.WaitAsync(Guard); throw new Exception("missing interface change error"); }
+        catch (UsbfsInterfaceChangedException) { }
+    }
+
     private static async Task<UsbfsException> ExpectUsb(Task task, int errno)
     {
         try { await task.WaitAsync(Guard); }
@@ -178,8 +286,10 @@ internal static class UrbCases
         private volatile bool disconnected;
         internal nint ReadBeforeClose;
         internal int CloseCount;
+        internal Action? BeforeSubmit;
         public void Submit(nint address)
         {
+            BeforeSubmit?.Invoke();
             if (FailSubmit) throw new UsbfsException("fake submit", 12);
             Submissions.Add(address);
         }
