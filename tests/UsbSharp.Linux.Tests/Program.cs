@@ -3,6 +3,11 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using UsbSharp.Linux;
 
+if (args is ["gadget-l2"])
+{
+    await GadgetCases.Run();
+    return 0;
+}
 if (args is ["verify", var abi])
 {
     using var json = JsonDocument.Parse(File.ReadAllText(abi));
@@ -95,5 +100,5 @@ if (args is ["board-l2" or "board-l2-cancel" or "board-l2-depth4" or "board-l2-d
     await BoardUrbCases.Run(args[0], args is [_, "6632"] ? (ushort)0x6632 : (ushort)0x6877);
     return 0;
 }
-Console.Error.WriteLine("verify <abi.json> | board-l2[-cancel|-depth4|-disconnect] [6632|6877] | probe <VID hex> <PID hex> [--claim <bInterfaceNumber decimal>]");
+Console.Error.WriteLine("verify <abi.json> | gadget-l2 | board-l2[-cancel|-depth4|-disconnect] [6632|6877] | probe <VID hex> <PID hex> [--claim <bInterfaceNumber decimal>]");
 return 2;

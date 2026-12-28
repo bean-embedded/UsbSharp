@@ -7,7 +7,8 @@ internal static class SessionCases
     {
         var snapshot = new UsbfsDeviceInfo("/dev/null", "fixture", 0x34b7, 0x6877);
         byte[] device = [18, 1, 0, 2, 0, 0, 0, 64, 0xb7, 0x34, 0x77, 0x68, 0, 1, 0, 0, 0, 2];
-        byte[] config = [9, 2, 18, 0, 1, 7, 0, 0x80, 50, 9, 4, 2, 0, 0, 0xff, 0, 0, 0];
+        byte[] config = [9, 2, 32, 0, 1, 7, 0, 0x80, 50, 9, 4, 2, 0, 2, 0xff, 0, 0, 0,
+                         7, 5, 0x85, 3, 16, 0, 4, 7, 5, 0x03, 3, 16, 0, 4];
         bool shortRead = false, busy = true;
         int claimed = 0, released = 0;
         int Read(SafeFileHandle fd, byte request, ushort value, Span<byte> buffer)
@@ -19,7 +20,7 @@ internal static class SessionCases
                 (6, 0x0201) => config, _ => throw new InvalidOperationException()
             };
             bytes[..buffer.Length].CopyTo(buffer);
-            return buffer.Length - (shortRead && buffer.Length == 18 && value == 0x0201 ? 1 : 0);
+            return buffer.Length - (shortRead && buffer.Length == config.Length && value == 0x0201 ? 1 : 0);
         }
         void Interface(SafeFileHandle fd, bool claim, byte number)
         {
@@ -44,11 +45,33 @@ internal static class SessionCases
         busy = false;
         session.Claim(2);
         Throws<InvalidOperationException>(() => session.Claim(2));
+        shortRead = false;
+        var first = session.LoadEndpoints(2);
+        var second = session.LoadEndpoints(2);
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        // A pre-canceled transfer validates the endpoint without touching /dev/null.
+        if (!session.TransferAsync(2, first[0], new byte[16], token: stop.Token).IsCanceled ||
+            !session.TransferAsync(2, second[1], new byte[16], token: stop.Token).IsCanceled)
+            throw new Exception("Repeated discovery invalidated an active endpoint");
+        config[24] = 8; // change bInterval but keep the address and setting
+        var changed = session.LoadEndpoints(2);
+        if (changed[0].Interval != 8) throw new Exception("Stale interval");
+        Throws<ArgumentException>(() => session.TransferAsync(2, first[0], [], token: stop.Token));
+        shortRead = true;
+        Throws<InvalidDataException>(() => session.LoadEndpoints(2));
+        Throws<ArgumentException>(() => session.TransferAsync(2, changed[0], [], token: stop.Token));
+        shortRead = false;
+        var old = session.LoadEndpoints(2);
         session.Release(2);
         Throws<InvalidOperationException>(() => session.Release(2));
+        session.Claim(2);
+        session.LoadEndpoints(2);
+        Throws<ArgumentException>(() => session.TransferAsync(2, old[0], [], token: stop.Token));
+        session.Release(2);
         session.Dispose();
         Throws<ObjectDisposedException>(() => session.Claim(2));
-        if (claimed != 1 || released != 1) throw new Exception("Duplicate interface ioctl");
-        Console.WriteLine("PASS injected controls: address reuse, config value != index, nonzero interface, short reply, busy/retry, claim lifetime");
+        if (claimed != 2 || released != 2) throw new Exception("Duplicate interface ioctl");
+        Console.WriteLine("PASS injected controls: address reuse, config value != index, nonzero interface, short reply, busy/retry, repeated lookup, changed descriptor, claim lifetime");
     }
 }

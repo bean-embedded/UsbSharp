@@ -1,10 +1,10 @@
 # 阶段 11 提案：Linux usbfs 后端
 
-状态：L1 已完成 WSL2 真机验证。L2 深度 4 定向取消和四笔在途物理拔插在 D 型原生 Linux 直连通过，S 型 WSL2 的第四笔超时仍待同板对照，见 [L2 验收记录](Linux-usbfs-L2验收.md)。目标是让普通 .NET 应用用同一套 Bulk / Interrupt 读写访问 Windows 和 Linux；本文不表示 Linux 已可用。Windows `0.1.0-preview.5` 的 API 与 IOCP 完成路径作为回归基线。
+状态：L1 已完成 WSL2 真机验证。L2 深度 4 定向取消和四笔在途物理拔插在 D 型原生 Linux 直连通过，Interrupt 和启动异步传输前的多备用设置切换已通过 [Gadget 验收](Linux-usbfs-Gadget验收.md)，S 型 WSL2 的第四笔超时仍待同板对照，见 [L2 验收记录](Linux-usbfs-L2验收.md)。目标是让普通 .NET 应用用同一套 Bulk / Interrupt 读写访问 Windows 和 Linux；本文不表示 Linux 已可用。Windows `0.1.0-preview.5` 的 API 与 IOCP 完成路径作为回归基线。
 
 ## 1. 范围与包结构
 
-一个 `UsbSharp` 包，建议先保留 `net11.0-windows` 资产，增加 `net11.0` 可移植资产。可移植资产在运行时按 OS 选择后端；Windows 上也应可运行公共子集。首轮认证 Linux x64/glibc，arm64/glibc 在相应 ABI、集成测试与设备验收后标为支持。macOS、musl 和 32 位 Linux 不在首轮承诺中。Linux 支持的是主机模式；不写内核驱动，不分发 C shim，不依赖 libusb 或 libudev。C 仅用于 CI ABI 探针和独立性能对照。
+一个 `UsbSharp` 包，建议先保留 `net11.0-windows` 资产，增加 `net11.0` 可移植资产。可移植资产在运行时按 OS 选择后端；Windows 上也应可运行公共子集。首轮认证 Linux x64/glibc，arm64/glibc 在相应 ABI、集成测试与设备验收后标为支持。macOS、musl 和 32 位 Linux 不在首轮承诺中。Linux 支持的是主机模式；不写内核驱动，不分发 C shim，不依赖 libusb 或 libudev。C 仅用于 CI ABI 探针、虚拟测试设备和独立对照。
 
 共享描述符解析、端点快照、调用方缓冲区契约和通用错误分类。打开会话时绑定后端，提交与完成走各后端自己的实现；不要求 IOCP 和 usbfs 共用原生请求基类、队列或等待线程。先建 Linux 内部原型，跨平台入口通过后再接公开 API，不先大改 Windows 热路径。
 
@@ -30,9 +30,9 @@
 | L3 可移植 API/打包 | 中立发现和按号接口视图、公开读写、能力边界、外部消费项目 | 同一份应用代码在 Windows/Linux 编译运行；两个 TFM 在 Windows 均验，Linux 使用通用资产；实测 Windows 热路径不回退 |
 | L4 性能/扩展 | 原生 Linux x64 基线；arm64 认证；按需扩展会话和监听 | 同板同配置同深度，与最小 C/usbfs 共用相同传输尺寸、并发、完成计数口径，交错运行；记录全进程 CPU/笔、分配/笔、校验吞吐、P99、取消排空、线程数和空闲 CPU。先测短报文深度 1 与持续回环深度 4，不用 Windows 成绩代替 Linux 验收 |
 
-CI 分三层：无特权 mock 做状态机和故障注入；可配置内核的 VM 用 `dummy_hcd` + configfs gadget 做真正的 claim/submit/discard/reap、断连与多接口测试；原生 Linux 物理主机做实拔、重开、吞吐和 CPU。USB2CANFD-S 只是已有验证设备，至少增加一个非 CAN 的通用回环或多接口 gadget。WSL/USB 转发可做联调，不作为原生 CPU 的验收机。
+CI 分三层：无特权 mock 做状态机和故障注入；隔离的 VM 用 `dummy_hcd` + Raw Gadget 验证 claim/submit/discard/reap、Interrupt 收发与多备用设置；原生 Linux 物理主机做实拔、重开、吞吐和 CPU。USB2CANFD-S 只是已有验证设备，至少增加一个非 CAN 的通用回环或多接口 gadget。WSL/USB 转发可做联调，不作为原生 CPU 的验收机。
 
-**本次建议批准 L1。** 暂不冻结新增公开类型名，不承诺 Linux CPU 倍数；L1 评审带回 ABI 输出、普通用户示例、异常路径记录和 Windows 回归结果。
+L1 的 ABI、用户权限和接口声明见 [L1 验收记录](Linux-usbfs-L1验收.md)。L2 仍为内部原型，跨平台公开入口与性能目标留到后续阶段评审。
 
 ## 4. L4 如何参考原生 C libusb
 
