@@ -42,9 +42,19 @@ Ubuntu 22.04.5 x86-64、内核 6.8.0-163-generic、GCC 11.4、.NET SDK 11.0.100�
 
 [逐进程记录](../benchmarks/experiments/linux-usbfs-l2/native-d.jsonl)保存输出、环境和二进制哈希。可在仓库根目录执行 `python3 -B benchmarks/experiments/linux-usbfs-l2/verify.py` [离线核对](../benchmarks/experiments/linux-usbfs-l2/verify.py)。这里只比较正确性，进程模型不同，不能比较性能。
 
+### 四笔在途时物理拔插
+
+在同一台原生 Ubuntu 主机上使用上述 D 型板和同一份探针（`872f496`）。本次实拔 1 次，重插后复测的数据与前八组分开统计。[内核事件与探针输出](../benchmarks/experiments/linux-usbfs-l2/physical-d.json)可用同一条 `verify.py` 命令核对。
+
+1. 端点 `0x82` 提交四笔 512 B 读取，随后一笔控制请求完成时四个 Task 仍全部挂起。此时拔下 USB 线。
+2. 四个 Task 全部以 USB 错误结束。按提交顺序，第一笔为 `EPROTO`（71），其余三笔为 `ESHUTDOWN`（108）。没有请求超时，`DisposeAsync()` 在探针的 8 秒保护期限内返回。日志没有记录精确排空耗时。一次实测的错误分布不约束其他主机的返回顺序或错误码。
+3. 内核在同一物理端口 `1-8` 记录设备号 6 移除、设备号 7 重新枚举。旧节点消失，新的普通用户进程打开 `/dev/bus/usb/001/007`，重新声明接口 1。C# 32 轮正常读取和 32 轮定向取消第三笔均通过，共校验 224 个深度 4 应答。C 对照也分别通过 1 轮。另验静默超时、关闭重开和释放接口，临时设备权限已恢复。
+
+实际拔插验证的是任务终态、关闭和重新打开。补充的 [无硬件回归](../tests/UsbSharp.Linux.Tests/UrbCases.cs) 在同一进程内按不同于提交的顺序注入上述错误，核对每个任务的错误归属、四块缓冲数组可被 GC 回收、设备只关闭一次，以及旧令牌触发后新队列仍能完成读取。本次实拔未直接统计原生分配或 fd 泄漏。
+
 ### 剩余验收
 
-D 型原生直连与 S 型 WSL2 的设备、固件、内核和传输路径都不同。D 型成功仍无法解释 S 型第四笔超时。需补同一块 S 型的原生直连对照、四笔在途时物理拔插、Interrupt 和多备用设置验收。当前 WSL 内核未启用 `CONFIG_USB_GADGET`。L3 暂不放行。
+D 型原生直连与 S 型 WSL2 的设备、固件、内核和传输路径都不同。D 型成功仍无法解释 S 型第四笔超时。需补同一块 S 型的原生直连对照、Interrupt 和多备用设置验收。当前 WSL 内核未启用 `CONFIG_USB_GADGET`。L3 暂不放行。
 
 ## 复测
 

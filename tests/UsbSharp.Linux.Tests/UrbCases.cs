@@ -85,6 +85,7 @@ internal static class UrbCases
         }
         finally { await queue.Stop().WaitAsync(Guard); }
 
+        await FourReadDisconnect();
         port = new Port();
         queue = new UsbfsUrbQueue(port);
         try
@@ -111,6 +112,52 @@ internal static class UrbCases
         }
         finally { await queue.Stop().WaitAsync(Guard); }
         Console.WriteLine("PASS URB injected: discard/reap, success racing cancel, submit error, deadline, short/partial/zero completions, close and disconnect");
+    }
+
+    // Keep only weak references to the arrays in the test. An unreleased pin is a GC root.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static (Task<int> Task, WeakReference Buffer) SubmitTracked(UsbfsUrbQueue queue, CancellationToken token)
+    {
+        var data = new byte[512];
+        return (queue.Submit(3, 0x82, data, data.Length, -1, token), new WeakReference(data));
+    }
+
+    private static async Task FourReadDisconnect()
+    {
+        // Replay the four different slots observed on the directly connected D board.
+        using var oldToken = new CancellationTokenSource();
+        var port = new Port();
+        var queue = new UsbfsUrbQueue(port);
+        var reads = Enumerable.Range(0, 4).Select(_ => SubmitTracked(queue, oldToken.Token)).ToArray();
+        try
+        {
+            var addresses = reads.Select(_ => port.Submissions.Take(Guard)).ToArray();
+            Check(addresses.Distinct().Count() == 4, "in-flight URB identity");
+            int[] errors = [71, 108, 108, 108];
+            // Completion order is independent of submission order.
+            foreach (int i in new[] { 2, 0, 3, 1 }) port.Complete(addresses[i], -errors[i], 0);
+            port.Disconnect();
+            for (int i = 0; i < reads.Length; i++)
+                Check((await ExpectUsb(reads[i].Task, errors[i])).BytesTransferred == 0, "disconnect byte count");
+            await queue.Stop().WaitAsync(Guard);
+            GC.Collect();
+            Check(reads.All(read => !read.Buffer.IsAlive), "disconnected buffers still rooted");
+            Check(port.CloseCount == 1, "disconnect closed device more than once");
+        }
+        finally { await queue.Stop().WaitAsync(Guard); }
+
+        var nextPort = new Port();
+        var next = new UsbfsUrbQueue(nextPort);
+        try
+        {
+            var read = next.Submit(3, 0x82, new byte[512], 512, -1, default);
+            var address = nextPort.Submissions.Take(Guard);
+            oldToken.Cancel();
+            nextPort.Complete(address, 0, 42);
+            Check(await read.WaitAsync(Guard) == 42 && nextPort.Discards.Count == 0, "old token canceled a new read");
+        }
+        finally { await next.Stop().WaitAsync(Guard); }
+        Console.WriteLine("PASS injected four-read disconnect: status mapping, array collection, old-token isolation");
     }
 
     private static async Task<UsbfsException> ExpectUsb(Task task, int errno)

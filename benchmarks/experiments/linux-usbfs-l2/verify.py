@@ -1,4 +1,4 @@
-"""Check the 8 paired native-D runs using only the saved per-process outputs."""
+"""Check the eight native-D runs and the independent physical unplug / reopen record."""
 import json
 from pathlib import Path
 from collections import Counter
@@ -7,6 +7,34 @@ from collections import Counter
 def check(condition, detail):
     if not condition:
         raise ValueError(detail)
+
+
+def check_physical(head, version):
+    record = json.loads(Path(__file__).with_name('physical-d.json').read_bytes())
+    check(all(record[key] == value for key, value in head.items()), 'Different build, board, or environment')
+    old, new = record['node'], record['nodeAfter']
+    events = [line.split('] ', 1)[1] for line in record['kernelEvents']]
+    check(old != new and len(events) == 4, 'Expected device re-enumeration')
+    check(events[0] == f'usb 1-8: USB disconnect, device number {int(Path(old).name)}', 'Missing disconnect')
+    check(events[1].startswith(f'usb 1-8: new high-speed USB device number {int(Path(new).name)} ') and
+          'idVendor=34b7, idProduct=6632' in events[2] and events[3].endswith('DM-USB2CANFD-D'), 'Wrong device')
+    control = 'PASS async Control IN: requested 64 B, matched 18 B device descriptor'
+    lines = record['unplug']
+    check(lines[:3] == [f'Board 34b7:6632 on {old}', control, 'READY 4 pending URBs; disconnect device now'],
+          'Four reads were not pending')
+    check(lines[-1] == 'PASS detach with four in-flight reads and bounded close', 'Close failed')
+    # These are the observed statuses in submission order for this recording only.
+    check(lines[3:-1] == [f'disconnect completion errno={n}' for n in [71, 108, 108, 108]], 'Missing or changed terminal status')
+    claim = [f'{new} topology=1-8 34b7:6632 active=1 interfaces=0,1,2,3,4', 'PASS claim/release bInterfaceNumber=1']
+    managed = [f'Board 34b7:6632 on {new}', control, version]
+    native = [f'slot {n} response 42 B (CRC verified)' for n in range(4)]
+    expected = (claim + native + managed + ['PASS 32 rounds of depth-four Bulk: 128 verified short replies',
+                'third request reaped status=-2'] + [native[i] for i in (0, 1, 3)] + managed +
+                ['PASS 32 rounds: third Bulk IN canceled with original token; 96 verified short replies on the other slots'] +
+                managed + ["PASS silent Bulk IN reports the request's deadline after reap",
+                           'PASS silent close drained all four URBs and allowed reopen and claim'] + claim)
+    check(record['reopen'] == expected, 'Incomplete re-open verification')
+    print('Physical unplug: four terminal results, bounded close, re-open and depth-four checks passed')
 
 
 def main():
@@ -43,6 +71,7 @@ def main():
             }
             check(lines[3:] == wanted[mode], (row['block'], mode, lines))
             counts[mode] += 1 if mode == 'board-l2' else 32
+    check_physical(head, version)
     print(version)
     print('Rounds:', dict(counts))
     print('Depth-four replies:', (counts['keep'] + counts['board-l2-depth4']) * 4 +
