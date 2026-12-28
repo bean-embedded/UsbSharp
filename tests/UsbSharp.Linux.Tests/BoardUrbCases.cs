@@ -5,9 +5,28 @@ internal static class BoardUrbCases
 {
     private static readonly TimeSpan Guard = TimeSpan.FromSeconds(8);
 
-    internal static async Task Run(string mode)
+    internal static void VerifyVersions()
     {
-        var snapshot = UsbfsDeviceInfo.Find(0x34b7, 0x6877).Single();
+        // Fixed S and D GET_VERSION vectors. Reject a valid CRC for the wrong model.
+        var single = Convert.FromHexString("A506000600415553020000D3AC5A");
+        var dual = Convert.FromHexString("A506002200415544020001303237366264622044656320203320323032362031373A30393A343137165A");
+        string Describe(byte[] frame, ushort pid) =>
+            Usb2CanFdProtocol.DescribeVersion(Usb2CanFdProtocol.ParseReply(Usb2CanFdProtocol.GetVersion, frame), pid);
+
+        Check(Describe(single, 0x6877) == "AUS 2.0.0", "S version payload");
+        Check(Describe(dual, 0x6632).StartsWith("AUD 2.0.1 (", StringComparison.Ordinal), "D version payload");
+        foreach (var (frame, pid) in new[] { (single, (ushort)0x6632), (dual, (ushort)0x6877) })
+        {
+            try { Describe(frame, pid); throw new InvalidOperationException("wrong model accepted"); }
+            catch (InvalidDataException) { }
+        }
+        Console.WriteLine("PASS GET_VERSION identity: 6877/AUS, 6632/AUD, rejected swapped PIDs");
+    }
+
+    internal static async Task Run(string mode, ushort product)
+    {
+        var snapshot = UsbfsDeviceInfo.Find(0x34b7, product).Single();
+        Console.WriteLine($"Board 34b7:{product:x4} on {snapshot.Node}");
         await using var session = UsbfsSession.Open(snapshot);
         session.Claim(1);
         // Single-setting firmware: don't issue a redundant SET_INTERFACE before these tests.
@@ -23,11 +42,13 @@ internal static class BoardUrbCases
 
         if (mode == "board-l2-disconnect")
         {
-            var pending = Enumerable.Range(0, 4).Select(_ => session.TransferAsync(1, input, new byte[512], 5000)).ToArray();
+            // Give a human operator time to unplug. The other three reads must then drain promptly.
+            var pending = Enumerable.Range(0, 4).Select(_ => session.TransferAsync(1, input, new byte[512], 90000)).ToArray();
             // A control completion following the four submissions proves they were accepted first.
             Check(await session.ControlAsync(0x80, 8, 0, 0, new byte[1], 2000).WaitAsync(Guard) == 1, "submission barrier");
             Check(pending.All(x => !x.IsCompleted), "pending before detach");
-            Console.WriteLine("READY 4 pending URBs; detach USB/IP now");
+            Console.WriteLine("READY 4 pending URBs; disconnect device now");
+            await Task.WhenAny(pending).WaitAsync(TimeSpan.FromSeconds(85));
             foreach (var task in pending)
             {
                 try { await task.WaitAsync(Guard); throw new InvalidOperationException("Pending URB succeeded after detach"); }
@@ -43,11 +64,11 @@ internal static class BoardUrbCases
         var preRead = session.TransferAsync(1, input, preflight, 2000);
         Check(await session.TransferAsync(1, output, query, 2000).WaitAsync(Guard) == query.Length, "preflight OUT length");
         int preSize = await preRead.WaitAsync(Guard);
-        string version = Usb2CanFdProtocol.DescribeVersion(Usb2CanFdProtocol.ParseReply(Usb2CanFdProtocol.GetVersion, preflight.AsSpan(0, preSize)));
+        string version = Usb2CanFdProtocol.DescribeVersion(Usb2CanFdProtocol.ParseReply(Usb2CanFdProtocol.GetVersion, preflight.AsSpan(0, preSize)), product);
         Console.WriteLine($"PASS depth-one Bulk IN/OUT: {preSize} B {version}");
         if (mode == "board-l2-cancel" || mode == "board-l2-depth4")
         {
-            await DepthFour(session, input, output, query, mode == "board-l2-cancel");
+            await DepthFour(session, input, output, query, mode == "board-l2-cancel", preflight.AsMemory(0, preSize));
             return;
         }
         // A quiet board lets a deadline or Dispose supply the only wake.
@@ -69,7 +90,7 @@ internal static class BoardUrbCases
         Console.WriteLine("PASS silent close drained all four URBs and allowed reopen and claim");
     }
 
-    private static async Task DepthFour(UsbfsSession session, UsbEndpointDescriptor input, UsbEndpointDescriptor output, byte[] query, bool cancelThird)
+    private static async Task DepthFour(UsbfsSession session, UsbEndpointDescriptor input, UsbEndpointDescriptor output, byte[] query, bool cancelThird, ReadOnlyMemory<byte> expected)
     {
         for (int round = 0; round < 32; round++)
         {
@@ -93,7 +114,8 @@ internal static class BoardUrbCases
                 try { n = await reads[slot].WaitAsync(Guard); }
                 catch (Exception ex) { throw new IOException($"round={round + 1} slot={slot} read tasks: {string.Join(',', reads.Select(x => x.Status))}", ex); }
                 Check(n < buffers[slot].Length, "short Bulk IN");
-                Usb2CanFdProtocol.DescribeVersion(Usb2CanFdProtocol.ParseReply(Usb2CanFdProtocol.GetVersion, buffers[slot].AsSpan(0, n)));
+                Usb2CanFdProtocol.ParseReply(Usb2CanFdProtocol.GetVersion, buffers[slot].AsSpan(0, n));
+                Check(buffers[slot].AsSpan(0, n).SequenceEqual(expected.Span), "version reply differs from preflight");
             }
         }
         Console.WriteLine(cancelThird ? "PASS 32 rounds: third Bulk IN canceled with original token; 96 verified short replies on the other slots"

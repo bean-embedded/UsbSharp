@@ -62,6 +62,7 @@ if (args is ["verify", var abi])
         Console.WriteLine("PASS sysfs snapshots and libc ENOENT, ENOTTY, EACCES");
     }
     finally { Directory.Delete(temp, recursive: true); }
+    BoardUrbCases.VerifyVersions();
     SessionCases.Run();
     await UrbCases.Run();
     return 0;
@@ -88,10 +89,11 @@ if (args.Length is 3 or 5 && args[0] == "probe" && ushort.TryParse(args[1], Numb
     }
     return 0;
 }
-if (args is ["board-l2" or "board-l2-cancel" or "board-l2-depth4" or "board-l2-disconnect"])
+if (args is ["board-l2" or "board-l2-cancel" or "board-l2-depth4" or "board-l2-disconnect", ..] &&
+    (args.Length == 1 || args is [_, "6632" or "6877"]))
 {
-    await BoardUrbCases.Run(args[0]);
+    await BoardUrbCases.Run(args[0], args is [_, "6632"] ? (ushort)0x6632 : (ushort)0x6877);
     return 0;
 }
-Console.Error.WriteLine("verify <abi.json> | board-l2 | board-l2-cancel | board-l2-depth4 | board-l2-disconnect | probe <VID hex> <PID hex> [--claim <bInterfaceNumber decimal>]");
+Console.Error.WriteLine("verify <abi.json> | board-l2[-cancel|-depth4|-disconnect] [6632|6877] | probe <VID hex> <PID hex> [--claim <bInterfaceNumber decimal>]");
 return 2;

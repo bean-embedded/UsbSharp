@@ -1,4 +1,4 @@
-// Diagnostic reference for WSL's depth-four, third-read cancel path. No libusb.
+// Diagnostic reference for the Linux depth-four, third-read cancel path. No libusb.
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/usbdevice_fs.h>
@@ -33,6 +33,12 @@ int main(int argc, char **argv) {
     int cancel = !strcmp(argv[2], "cancel"), result = 1;
     int fd = open(argv[1], O_RDWR | O_CLOEXEC);
     if (fd < 0) { perror("open"); return 1; }
+    // usbfs exposes cached descriptors at offset zero. Verify the target before sending a command.
+    unsigned char desc[18];
+    if (read(fd, desc, sizeof(desc)) != (ssize_t)sizeof(desc) || desc[0] != 18 || desc[1] != 1 ||
+        desc[8] != 0xb7 || desc[9] != 0x34) goto done;
+    unsigned pid = desc[10] + 256u * desc[11];
+    if (pid != 0x6877 && pid != 0x6632) goto done;
     unsigned iface = 1;
     unsigned char input[4][512] = {{0}}, request[] = {0xa5, 6, 0, 0, 0, 0, 0x5a};
     uint16_t crc = crc16(request + 1, 3);
@@ -46,7 +52,7 @@ int main(int argc, char **argv) {
     }
     if (cancel) {
         if (ioctl(fd, USBDEVFS_DISCARDURB, &reads[2]) < 0) { perror("DISCARD"); goto done; }
-        if (reap(fd, &packet) || packet != &reads[2] || !packet->status) goto done;
+        if (reap(fd, &packet) || packet != &reads[2] || (packet->status != -ENOENT && packet->status != -ECONNRESET)) goto done;
         printf("third request reaped status=%d\n", packet->status);
     }
     for (int i = 0; i < 4; i++) {
@@ -64,8 +70,9 @@ int main(int argc, char **argv) {
             seen |= bit;
             if (packet == &reads[i]) {
                 int size = packet->actual_length;
-                if (size < 8 || size > (int)sizeof(input[i]) || size != 8 + input[i][3] + 256 * input[i][4] ||
+                if (size < 14 || size > (int)sizeof(input[i]) || size != 8 + input[i][3] + 256 * input[i][4] ||
                     input[i][0] != 0xa5 || input[i][1] != 6 || input[i][2] || input[i][size-1] != 0x5a ||
+                    memcmp(input[i] + 5, pid == 0x6632 ? "AUD" : "AUS", 3) != 0 ||
                     crc16(input[i]+1, size-4) != input[i][size-3] + 256 * input[i][size-2]) goto done;
                 printf("slot %d response %d B (CRC verified)\n", i, size);
             } else if (packet->actual_length != (int)sizeof(request)) goto done;

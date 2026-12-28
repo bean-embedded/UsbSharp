@@ -1,6 +1,6 @@
 # 阶段 11 提案：Linux usbfs 后端
 
-状态：L1 已完成 WSL2 真机验证。L2 原型与边界测试已落地，深度 4 定向取消的端到端验收尚未通过，见 [L2 验收记录](Linux-usbfs-L2验收.md)。目标是让普通 .NET 应用用同一套 Bulk / Interrupt 读写访问 Windows 和 Linux；本文不表示 Linux 已可用。Windows `0.1.0-preview.5` 的 API 与 IOCP 完成路径作为回归基线。
+状态：L1 已完成 WSL2 真机验证。L2 深度 4 定向取消在 D 型原生 Linux 直连通过，S 型 WSL2 的第四笔超时仍待同板对照，见 [L2 验收记录](Linux-usbfs-L2验收.md)。目标是让普通 .NET 应用用同一套 Bulk / Interrupt 读写访问 Windows 和 Linux；本文不表示 Linux 已可用。Windows `0.1.0-preview.5` 的 API 与 IOCP 完成路径作为回归基线。
 
 ## 1. 范围与包结构
 
