@@ -95,6 +95,8 @@ internal static class UrbCases
 
         await FourReadDisconnect();
         await AlternateCases();
+        await QueueReuse();
+        await BurstWake();
         port = new Port();
         queue = new UsbfsUrbQueue(port);
         try
@@ -121,6 +123,83 @@ internal static class UrbCases
         }
         finally { await queue.Stop().WaitAsync(Guard); }
         Console.WriteLine("PASS URB injected: discard/reap, success racing cancel, submit error, deadline, short/partial/zero completions, close and disconnect");
+    }
+
+    private static async Task BurstWake()
+    {
+        // Stop at the boundary between observing an empty queue and entering poll.
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var port = new Port { BeforeWait = () => { entered.Set(); Check(resume.Wait(Guard), "wait release"); } };
+        var queue = new UsbfsUrbQueue(port);
+        try
+        {
+            Check(entered.Wait(Guard), "owner about to wait");
+            var requests = Enumerable.Range(0, 130).Select(_ =>
+                queue.Submit(3, 0x81, new byte[4], 4, -1, default)).ToArray();
+            Check(port.Wakes == 1, "one notification for the whole burst");
+            port.BeforeWait = null;
+            resume.Set();
+            // No completions, timeouts, or extra signals may help the owner cross
+            // the two 64-entry budget boundaries.
+            var ids = requests.Select(_ => port.Submissions.Take(Guard)).ToArray();
+            Check(ids.Distinct().Count() == requests.Length, "in-flight address collision");
+            for (int i = ids.Length - 1; i >= 0; i--) port.Complete(ids[i], 0, i % 5);
+            var lengths = await Task.WhenAll(requests).WaitAsync(Guard);
+            Check(lengths.Select((n, i) => n == i % 5).All(ok => ok), "out-of-order attribution");
+            var next = queue.Submit(3, 0x82, new byte[2], 2, -1, default);
+            var reused = port.Submissions.Take(Guard);
+            Check(ids.Contains(reused), "new wave did not reuse an idle URB");
+            port.Complete(reused, 0, 1);
+            Check(await next.WaitAsync(Guard) == 1, "empty queue not rearmed");
+        }
+        finally { resume.Set(); await queue.Stop().WaitAsync(Guard); }
+        Console.WriteLine("PASS one wake spans 130 admissions, out-of-order reap and rearm");
+    }
+
+    private static async Task QueueReuse()
+    {
+        var port = new Port();
+        var queue = new UsbfsUrbQueue(port);
+        try
+        {
+            using var old = new CancellationTokenSource();
+            var prior = SubmitTracked(queue, old.Token);
+            var address = port.Submissions.Take(Guard);
+            port.Complete(address, 0, 47);
+            Check(await prior.Task.WaitAsync(Guard) == 47, "initial result");
+            GC.Collect();
+            Check(!prior.Buffer.IsAlive, "idle request still roots caller buffer");
+            port.FailWake = true;
+            try { _ = queue.Submit(3, 1, new byte[2], 2, -1, old.Token); throw new Exception("missing wake failure"); }
+            catch (IOException) { }
+            port.FailWake = false;
+            using var current = new CancellationTokenSource();
+            var next = queue.Submit(3, 0x81, new byte[2], 2, -1, current.Token);
+            Check(port.Submissions.Take(Guard) == address && !ReferenceEquals(prior.Task, next), "storage vs task identity");
+            port.CheckReset(address);
+            old.Cancel();
+            current.Cancel();
+            Check(port.Discards.Take(Guard) == address && !next.IsCompleted, "discard is not retirement");
+            var other = queue.Submit(3, 0x82, new byte[1], 1, -1, default);
+            var second = port.Submissions.Take(Guard);
+            Check(second != address, "reused before reap");
+            port.Complete(address, -104, 0);
+            try { await next.WaitAsync(Guard); throw new Exception("missing cancellation"); }
+            catch (OperationCanceledException e) when (e.CancellationToken == current.Token) { }
+            using var finalToken = new CancellationTokenSource();
+            var last = queue.Submit(3, 0x81, new byte[2], 2, -1, finalToken.Token);
+            Check(port.Submissions.Take(Guard) == address, "retired canceled request not reused");
+            port.CheckReset(address);
+            finalToken.Cancel();
+            Check(port.Discards.Take(Guard) == address, "stale discard flag");
+            port.Complete(address, 0, 2);
+            port.Complete(second, 0, 1);
+            Check(await last.WaitAsync(Guard) == 2 && await other.WaitAsync(Guard) == 1 &&
+                  await prior.Task == 47 && next.IsCanceled && port.Submissions.Count == 0, "stale result or failed wake leaked");
+        }
+        finally { await queue.Stop().WaitAsync(Guard); }
+        Console.WriteLine("PASS recycled URB lifetime, failed wake, buffer release, old result and token isolation");
     }
 
     // Keep only weak references to the arrays in the test. An unreleased pin is a GC root.
@@ -298,7 +377,9 @@ internal static class UrbCases
         internal readonly TimedQueue Submissions = new(), Discards = new();
         private readonly ConcurrentQueue<nint> ready = new();
         private readonly AutoResetEvent signal = new(false);
-        internal volatile bool FailSubmit, RaceDiscard;
+        internal volatile bool FailSubmit, RaceDiscard, FailWake;
+        internal int Wakes;
+        internal Action? BeforeWait;
         private volatile bool disconnected;
         internal nint ReadBeforeClose;
         internal int CloseCount;
@@ -316,8 +397,19 @@ internal static class UrbCases
             if (race) throw UsbException.LinuxError("fake discard", 22);
         }
         public nint Reap() => ready.TryDequeue(out nint address) ? address : 0;
-        public bool Wait(int milliseconds) { signal.WaitOne(milliseconds); return disconnected; }
-        public void Wake() => signal.Set();
+        public bool Wait(int milliseconds) { BeforeWait?.Invoke(); signal.WaitOne(milliseconds); return disconnected; }
+        public void Wake()
+        {
+            if (FailWake) throw new IOException("injected eventfd failure");
+            Interlocked.Increment(ref Wakes);
+            signal.Set();
+        }
+        internal unsafe void CheckReset(nint address)
+        {
+            var urb = (UsbfsUrb*)address;
+            Check(urb->Status == 0 && urb->ActualLength == 0 && urb->Endpoint == 0x81 &&
+                  urb->BufferLength == 2 && urb->Buffer != 0, "reused URB fields");
+        }
         internal void Disconnect() { disconnected = true; Wake(); }
         internal unsafe void Complete(nint address, int status, int count)
         {

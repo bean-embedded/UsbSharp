@@ -11,6 +11,8 @@ internal sealed class UsbfsUrbQueue
     private readonly object gate = new();
     private readonly Queue<Request> queued = new();
     private readonly Dictionary<nint, Request> pending = new(); // owner thread only
+    // Bound only idle storage. The number of admitted requests is not capped.
+    private readonly Stack<Request> spare = new(Budget);
     // Normally cancel/close retires via reap. If the owner cannot collect after a
     // bounded shutdown grace period, close the private fd before retiring anything.
     private long shutdownDeadline = long.MaxValue;
@@ -50,22 +52,23 @@ internal sealed class UsbfsUrbQueue
             if (token.IsCancellationRequested) return Task.FromCanceled<int>(token);
             if (change is { } active && interfaceNumber == active.Number)
                 throw new InvalidOperationException("Interface setting change in progress.");
-            var item = new Request(type, endpoint, data, payloadLength,
-                timeoutMs < 0 ? long.MaxValue : Environment.TickCount64 + timeoutMs, token, controlDestination, interfaceNumber, pinnedAddress);
-            // A late callback only wakes the owner; it never carries a reusable URB address.
-            item.Registration = token.UnsafeRegister(static state => ((UsbfsUrbQueue)state!).Signal(), this);
+            var completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var item = spare.TryPop(out var cached) ? cached : new Request(this);
             // Wake under the same gate as dequeue. A failed wake must never leave a
             // borrowed buffer in the queue after its caller observes an exception.
             try
             {
+                item.Bind(completion, type, endpoint, data, payloadLength,
+                    timeoutMs < 0 ? long.MaxValue : Environment.TickCount64 + timeoutMs, token,
+                    controlDestination, interfaceNumber, pinnedAddress);
                 // The owner can block only after observing an empty queue under
                 // this gate. Hitting the submission budget forces a zero-time
                 // poll. Cancellation, change and stop still wake independently.
                 if (queued.Count == 0) port.Wake();
                 queued.Enqueue(item);
             }
-            catch { item.Registration.Unregister(); throw; }
-            return item.Completion.Task;
+            catch { item.Retire(); throw; }
+            return completion.Task;
         }
     }
 
@@ -137,6 +140,7 @@ internal sealed class UsbfsUrbQueue
             foreach (var item in pending.Values) item.Fail(error);
             pending.Clear();
             while (queued.TryDequeue(out var item)) item.Fail(error);
+            while (spare.TryPop(out var cached)) cached.ReleaseStorage();
             change?.Completion.SetException(error);
             change = null;
             port.Dispose();
@@ -225,16 +229,40 @@ internal sealed class UsbfsUrbQueue
         return true;
     }
 
-    private sealed unsafe class Request(byte type, byte endpoint, ReadOnlyMemory<byte> data, int payloadLength,
-        long deadline, CancellationToken token, Memory<byte> controlDestination, byte? interfaceNumber, nint pinnedAddress)
+    private sealed unsafe class Request(UsbfsUrbQueue owner)
     {
-        internal readonly byte? InterfaceNumber = interfaceNumber;
-        internal readonly TaskCompletionSource<int> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal readonly long Deadline = deadline;
-        internal CancellationTokenRegistration Registration;
+        internal byte? InterfaceNumber;
+        internal long Deadline;
         internal StopReason Discarded;
         internal nint Address;
+        private TaskCompletionSource<int>? completion;
+        private byte type, endpoint;
+        private ReadOnlyMemory<byte> data;
+        private int payloadLength;
+        private CancellationToken token;
+        private CancellationTokenRegistration registration;
+        private Memory<byte> controlDestination;
+        private nint pinnedAddress;
         private MemoryHandle pin;
+
+        internal void Bind(TaskCompletionSource<int> source, byte type, byte endpoint, ReadOnlyMemory<byte> data,
+            int payloadLength, long deadline, CancellationToken token, Memory<byte> controlDestination,
+            byte? interfaceNumber, nint pinnedAddress)
+        {
+            completion = source;
+            this.type = type;
+            this.endpoint = endpoint;
+            this.data = data;
+            this.payloadLength = payloadLength;
+            Deadline = deadline;
+            this.token = token;
+            this.controlDestination = controlDestination;
+            InterfaceNumber = interfaceNumber;
+            this.pinnedAddress = pinnedAddress;
+            Discarded = StopReason.None;
+            // Late callbacks may only wake the owner, never inspect a recycled slot.
+            registration = token.UnsafeRegister(static state => ((UsbfsUrbQueue)state!).Signal(), owner);
+        }
 
         internal StopReason Stop(bool closing, Change? barrier) =>
             token.IsCancellationRequested ? StopReason.Cancel :
@@ -246,33 +274,58 @@ internal sealed class UsbfsUrbQueue
         {
             // Only array-backed memory is pinned here. User Pin/Unpin never run on this owner.
             if (pinnedAddress == 0) pin = data.Pin();
-            var urb = (UsbfsUrb*)NativeMemory.AllocZeroed((nuint)sizeof(UsbfsUrb));
-            Address = (nint)urb;
-            urb->Type = type;
-            urb->Endpoint = endpoint;
-            urb->Buffer = pinnedAddress != 0 ? pinnedAddress : (nint)pin.Pointer;
-            urb->BufferLength = data.Length;
+            if (Address == 0) Address = (nint)NativeMemory.Alloc((nuint)sizeof(UsbfsUrb));
+            *(UsbfsUrb*)Address = new UsbfsUrb
+            {
+                Type = type, Endpoint = endpoint,
+                Buffer = pinnedAddress != 0 ? pinnedAddress : (nint)pin.Pointer,
+                BufferLength = data.Length
+            };
         }
 
-        private void Free()
+        internal void ReleaseStorage()
         {
-            Registration.Unregister();
             NativeMemory.Free((void*)Address);
+            Address = 0;
+        }
+
+        // Only before successful SUBMIT, after matching REAP, or after the final fd close.
+        // Publish through the detached source. Never access request fields after Retire.
+        internal TaskCompletionSource<int> Retire()
+        {
+            var result = completion!;
+            registration.Unregister();
             pin.Dispose();
+            pin = default;
+            registration = default;
+            completion = null;
+            token = default;
+            controlDestination = default;
+            data = default;
+            pinnedAddress = 0;
+            lock (owner.gate)
+            {
+                if (!owner.stopping && owner.spare.Count < Budget) owner.spare.Push(this);
+                else ReleaseStorage();
+            }
+            return result;
         }
 
         internal void Fail(Exception error)
         {
-            Free();
             if (error is UsbException { PipeId: null } usb)
                 error = UsbException.LinuxError(usb.Operation, usb.NativeErrorCode, endpoint, usb.BytesTransferred, usb.Error);
-            Completion.SetException(error);
+            Retire().SetException(error);
         }
 
         internal void FailFor(StopReason reason, int bytesTransferred = 0, int nativeStatus = 0)
         {
-            Free();
-            if (bytesTransferred == 0 && reason == StopReason.Cancel) { Completion.SetCanceled(token); return; }
+            if (bytesTransferred == 0 && reason == StopReason.Cancel)
+            {
+                var original = token;
+                Retire().SetCanceled(original);
+                return;
+            }
             Exception error = reason switch
             {
                 StopReason.Cancel => new OperationCanceledException("usbfs URB canceled.", token),
@@ -286,9 +339,9 @@ internal sealed class UsbfsUrbQueue
             {
                 var builder = System.Runtime.CompilerServices.AsyncTaskMethodBuilder<int>.Create();
                 builder.SetException(error);
-                Completion.SetFromTask(builder.Task);
+                Retire().SetFromTask(builder.Task);
             }
-            else Completion.SetException(error);
+            else Retire().SetException(error);
         }
 
         private void CopyControl(int count)
@@ -306,8 +359,7 @@ internal sealed class UsbfsUrbQueue
             else if (status == 0)
             {
                 CopyControl(count);
-                Free();
-                Completion.SetResult(count);
+                Retire().SetResult(count);
             }
             else if ((status is -2 or -104) && Discarded != StopReason.None)
             {
