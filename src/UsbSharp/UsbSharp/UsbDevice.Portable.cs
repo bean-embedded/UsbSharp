@@ -60,12 +60,30 @@ public sealed partial class UsbDevice : IDisposable, IAsyncDisposable
     private Task<int> TransferLinux(UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer, bool input, CancellationToken token)
     {
         if (token.IsCancellationRequested) return Task.FromCanceled<int>(token);
+        ValidateLinuxEndpoint(endpoint, input);
+        return linux!.TransferMemoryAsync(endpoint.InterfaceNumber, endpoint.LinuxDescriptor!, buffer, -1, token);
+    }
+
+    private void ValidateLinuxEndpoint(UsbEndpoint endpoint, bool input)
+    {
         ArgumentNullException.ThrowIfNull(endpoint);
-        if (!ReferenceEquals(endpoint.SessionToken, linux!.Identity) || endpoint.LinuxDescriptor is null)
+        if (linux is null || !ReferenceEquals(endpoint.SessionToken, linux.Identity) || endpoint.LinuxDescriptor is null)
             throw new ArgumentException("Endpoint belongs to another device session.", nameof(endpoint));
         if (endpoint.IsIn != input || endpoint.Number == 0 || (endpoint.PipeId & 0x70) != 0)
             throw new ArgumentException("Invalid endpoint direction or address.", nameof(endpoint));
-        return linux.TransferMemoryAsync(endpoint.InterfaceNumber, endpoint.LinuxDescriptor, buffer, -1, token);
+    }
+
+    // Internal array-only study. Never turn a read-only view into a writable IN buffer.
+    internal UsbfsReceipt ReadReceipt(UsbfsResultSlot slot, UsbEndpoint endpoint, Memory<byte> buffer, CancellationToken token)
+    {
+        ValidateLinuxEndpoint(endpoint, true);
+        return linux!.TransferReceipt(slot, endpoint.InterfaceNumber, endpoint.LinuxDescriptor!, buffer, token);
+    }
+
+    internal UsbfsReceipt WriteReceipt(UsbfsResultSlot slot, UsbEndpoint endpoint, ReadOnlyMemory<byte> buffer, CancellationToken token)
+    {
+        ValidateLinuxEndpoint(endpoint, false);
+        return linux!.TransferReceipt(slot, endpoint.InterfaceNumber, endpoint.LinuxDescriptor!, buffer, token);
     }
 
     /// <summary>从默认控制端点读取应答，跨平台接收区最多 4096 字节。</summary>

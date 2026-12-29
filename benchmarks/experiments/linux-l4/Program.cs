@@ -22,6 +22,9 @@ var buffers = Enumerable.Range(0, 4).Select(_ => new byte[can ? 4096 : 512]).ToA
 byte[] request = [0xa5, 6, 0, 0, 0, 0, 0x5a];
 WriteUInt16LittleEndian(request.AsSpan(4), Crc(request.AsSpan(1, 3)));
 byte[]? reference = null;
+var readSlots = buffers.Select(_ => new PipeSlot(device)).ToArray();
+var statusSlot = new PipeSlot(device);
+var writeSlot = new PipeSlot(device);
 
 #if FIXED_STUDY
 var consumer = new Consumer(device);
@@ -43,7 +46,7 @@ async Task Measure()
 
         // A separate set of silent reads, out of the throughput window.
         using var stop = new CancellationTokenSource();
-        var pending = buffers.Take(can ? 4 : 1).Select(b => device.ReadAsync(input, b, stop.Token)).ToArray();
+        var pending = buffers.Take(can ? 4 : 1).Select((b,i) => readSlots[i].Read(input, b, stop.Token)).ToArray();
         await Delay(10, token);
         Check(pending.All(t => !t.IsCompleted));
         long start = Now();
@@ -52,19 +55,20 @@ async Task Measure()
         if (consumer.Fixed) consumer.Drain(pending);
         else
 #endif
-            await ((Task)Task.WhenAll(pending)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await ((Task)Task.WhenAll(pending.Select(op => op.Task))).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         long drainNs = Now() - start;
-        Check(pending.All(t => t.IsCanceled));
+        Check(pending.All(t => t.IsCompleted));
         foreach (var task in pending)
         {
-            try { await task; }
+            try { task.Take(); throw new IOException("Expected cancellation"); }
             catch (OperationCanceledException ex) { Check(ex.CancellationToken == stop.Token); }
         }
+        long consumedNs = Now() - start;
         long idleNs = 0, idleWallNs = 0;
         if (pass == 1)
         {
             using var idle = new CancellationTokenSource();
-            var silent = device.ReadAsync(input, buffers[0], idle.Token);
+            var silent = readSlots[0].Read(input, buffers[0], idle.Token);
             await Delay(800, token);
             long cpu = Cpu(), wall = Now();
             await Delay(500, token);
@@ -78,12 +82,12 @@ async Task Measure()
                 if (consumer.Fixed) consumer.Result(silent);
                 else
 #endif
-                    await silent;
+                    await silent.Task;
                 throw new IOException("Silent IN completed");
             }
             catch (OperationCanceledException ex) when (ex.CancellationToken == idle.Token) { }
         }
-        Console.WriteLine(JsonSerializer.Serialize(new { drainNs, pending = pending.Length, canceled = pending.Length,
+        Console.WriteLine(JsonSerializer.Serialize(new { drainNs, consumedNs, pending = pending.Length, canceled = pending.Length,
             late = 0, idleNs, idleWallNs }));
     }
 }
@@ -117,20 +121,20 @@ async Task Query(int count, CancellationToken token)
         ThreadProfile.MarkCaller();
 #endif
         long start = Now();
-        var read = device.ReadAsync(input, data, token);
-        var write = device.WriteAsync(output, request, token);
+        var read = readSlots[0].Read(input, data, token);
+        var write = writeSlot.Write(output, request, token);
 #if FIXED_STUDY
-        Check((consumer.Fixed ? consumer.Result(write) : await write) == 7);
+        Check((consumer.Fixed ? consumer.Result(write) : await write.Task) == 7);
 #else
-        Check(await write == 7);
+        Check(await write.Task == 7);
 #endif
 #if THREAD_PROFILE
         ThreadProfile.MarkCaller();
 #endif
 #if FIXED_STUDY
-        int n = consumer.Fixed ? consumer.Result(read) : await read;
+        int n = consumer.Fixed ? consumer.Result(read) : await read.Task;
 #else
-        int n = await read;
+        int n = await read.Task;
 #endif
         samples[i] = Now() - start;
         if (reference is null)
@@ -154,17 +158,17 @@ async Task Stream(int count, CancellationToken token, uint tag)
 {
     using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
     byte[] packet = new byte[512], batchBuffer = new byte[504], frame = new byte[80];
-    var reads = new Task<int>[4];
+    var reads = new PipeOperation[4];
     long[] submitted = new long[4];
     int head = 0, issued = 0, seen = 0, batch = 0, rx = 0, tx = 0, reports = 0, bytes = 0, n = 0, tail = 0;
     void Post(int i)
     {
         submitted[i] = Now();
-        reads[i] = device.ReadAsync(input, buffers[i], stop.Token);
+        reads[i] = readSlots[i].Read(input, buffers[i], stop.Token);
     }
     for (int i = 0; i < 4; i++) Post(i);
-    var report = device.ReadAsync(status!, packet, stop.Token);
-    Task<int>? write = null;
+    var report = statusSlot.Read(status!, packet, stop.Token);
+    PipeOperation? write = null;
 #if THREAD_PROFILE
     var before = ThreadProfile.Sample();
 #endif
@@ -179,7 +183,7 @@ async Task Stream(int count, CancellationToken token, uint tag)
 #endif
         if (reads[head].IsCompleted)
         {
-            int length = await reads[head];
+            int length = reads[head].Take();
             if (length > 0) samples[n++] = Now() - submitted[head];
             bytes += length; rx++;
             var data = buffers[head].AsSpan(0, length);
@@ -201,15 +205,15 @@ async Task Stream(int count, CancellationToken token, uint tag)
         }
         if (report.IsCompleted)
         {
-            int length = await report;
+            int length = report.Take();
             reports++; bytes += length;
             Check(length == 0 || (length >= 14 && ReadUInt16LittleEndian(packet) == 0x4344 && packet[2] == 2 &&
                 ReadUInt16LittleEndian(packet.AsSpan(4)) == length && ReadUInt32LittleEndian(packet.AsSpan(6)) == cookie));
-            report = device.ReadAsync(status!, packet, stop.Token);
+            report = statusSlot.Read(status!, packet, stop.Token);
         }
-        if (write is { IsCompleted: true })
+        if (write is { IsCompleted: true } completed)
         {
-            Check(await write == 72 * batch);
+            Check(completed.Take() == 72 * batch);
             bytes += 72 * batch; tx++; batch = 0; write = null;
         }
         if (batch == 0 && issued < count && issued - seen <= 7)
@@ -224,7 +228,7 @@ async Task Stream(int count, CancellationToken token, uint tag)
                 WriteInt32LittleEndian(p[12..], issued);
                 p[16..].Fill((byte)(issued ^ 0xa5));
             }
-            write = device.WriteAsync(output, batchBuffer.AsMemory(0, batch * 72), stop.Token);
+            write = writeSlot.Write(output, batchBuffer.AsMemory(0, batch * 72), stop.Token);
         }
         if ((seen < count || batch > 0) && !reads[head].IsCompleted && !report.IsCompleted && write?.IsCompleted != true)
         {
@@ -233,8 +237,8 @@ async Task Stream(int count, CancellationToken token, uint tag)
             else
 #endif
             {
-                if (write is null) await Task.WhenAny(reads[head], report);
-                else await Task.WhenAny(reads[head], report, write);
+                if (write is null) await Task.WhenAny(reads[head].Task, report.Task);
+                else await Task.WhenAny(reads[head].Task, report.Task, write.Value.Task);
             }
         }
     }
@@ -250,9 +254,9 @@ async Task Stream(int count, CancellationToken token, uint tag)
         try
         {
 #if FIXED_STUDY
-            Check((consumer.Fixed ? consumer.Result(remaining) : await remaining) == 0);
+            Check((consumer.Fixed ? consumer.Result(remaining) : await remaining.Task) == 0);
 #else
-            Check(await remaining == 0);
+            Check(await remaining.Task == 0);
 #endif
         }
         catch (OperationCanceledException ex) when (ex.CancellationToken == stop.Token) { }
@@ -263,7 +267,7 @@ async Task Stream(int count, CancellationToken token, uint tag)
         if (consumer.Fixed) consumer.Result(report);
         else
 #endif
-            await report;
+            await report.Task;
     }
     catch (OperationCanceledException ex) when (ex.CancellationToken == stop.Token) { }
     Report(count, rx, tx, reports, bytes, n, elapsed, used, alloc);

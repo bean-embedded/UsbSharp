@@ -4,8 +4,7 @@ using System.Runtime.InteropServices;
 using UsbSharp;
 using UsbSharp.Linux;
 
-// B and C run both windows on one dedicated, unpinned native thread. Only
-// C can block on publication notifications without registering a continuation.
+// B, C and R run on one dedicated thread. C and R share the same retained signal.
 internal sealed class Consumer
 {
     private readonly UsbfsCompletionSignal? signal;
@@ -16,10 +15,10 @@ internal sealed class Consumer
 
     internal Consumer(UsbDevice device)
     {
-        if (Mode is not ("A" or "B" or "C") ||
+        if (Mode is not ("A" or "B" or "C" or "R") ||
             !AppContext.TryGetSwitch("UsbSharp.Linux.ExperimentalDirectSubmit", out bool direct) || !direct)
             throw new ArgumentException("Expected direct submission and a consumer mode");
-        if (Mode == "C") signal = device.EnableCompletionSignal();
+        if (Mode is "C" or "R") signal = device.EnableCompletionSignal();
     }
 
     [DllImport("libc")] private static extern int gettid();
@@ -46,29 +45,31 @@ internal sealed class Consumer
             throw new InvalidOperationException("Consumer changed OS thread");
     }
 
-    internal int Result(Task<int> task)
+    internal int Result(Task<int> task) => Result(new PipeOperation(task));
+
+    internal int Result(PipeOperation task)
     {
         if (signal is not null)
             while (!task.IsCompleted) Wait();
-        return task.GetAwaiter().GetResult();
+        return task.Take();
     }
 
-    internal void WaitForAny(Task<int> head, Task<int> status, Task<int>? write)
+    internal void WaitForAny(PipeOperation head, PipeOperation status, PipeOperation? write)
     {
         if (signal is null)
         {
-            var pending = write is null ? Task.WhenAny(head, status) : Task.WhenAny(head, status, write);
+            var pending = write is null ? Task.WhenAny(head.Task, status.Task) : Task.WhenAny(head.Task, status.Task, write.Value.Task);
             pending.GetAwaiter().GetResult();
             return;
         }
         while (!head.IsCompleted && !status.IsCompleted && write?.IsCompleted != true) Wait();
     }
 
-    internal void Drain(Task<int>[] pending)
+    internal void Drain(PipeOperation[] pending)
     {
         if (signal is null)
         {
-            ((Task)Task.WhenAll(pending)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+            ((Task)Task.WhenAll(pending.Select(op => op.Task))).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
             return;
         }
         foreach (var task in pending)

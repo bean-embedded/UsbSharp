@@ -11,8 +11,8 @@ COUNTS = {'query': (32768, 32768), 'can': (35000, 28000)}
 MODE = 'LinuxPerf.Consumer'
 
 
-def prepare(src, dest, app='LinuxPerf'):
-    for label in 'ABC':
+def prepare(src, dest, app='LinuxPerf', labels='ABC'):
+    for label in labels:
         folder = Path(dest)/label
         folder.mkdir(parents=True, exist_ok=False)
         for name in ('UsbSharp.dll', app+'.dll', app+'.deps.json'):
@@ -25,9 +25,9 @@ def prepare(src, dest, app='LinuxPerf'):
         (folder/name).write_text(json.dumps(cfg))
 
 
-def binaries(root, app='LinuxPerf'):
+def binaries(root, app='LinuxPerf', labels='ABC'):
     hashes, configs = {}, []
-    for label in 'ABC':
+    for label in labels:
         folder = Path(root)/label
         for name in ('UsbSharp.dll', app+'.dll', app+'.deps.json'):
             digest = sha(folder/name)
@@ -39,7 +39,7 @@ def binaries(root, app='LinuxPerf'):
                 props['System.Threading.ThreadPool.UnfairSemaphoreSpinLimit'] == 0, 'host mismatch')
         configs.append(cfg)
         hashes[label+'Config'] = sha(path)
-    require(configs[0] == configs[1] == configs[2], 'other host settings changed')
+    require(all(cfg == configs[0] for cfg in configs), 'other host settings changed')
     return hashes
 
 
