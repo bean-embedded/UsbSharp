@@ -97,6 +97,7 @@ internal static class UrbCases
         await AlternateCases();
         await QueueReuse();
         await BurstWake();
+        await DirectCases();
         port = new Port();
         queue = new UsbfsUrbQueue(port);
         try
@@ -123,6 +124,91 @@ internal static class UrbCases
         }
         finally { await queue.Stop().WaitAsync(Guard); }
         Console.WriteLine("PASS URB injected: discard/reap, success racing cancel, submit error, deadline, short/partial/zero completions, close and disconnect");
+    }
+
+    private static async Task DirectCases()
+    {
+        var port = new Port();
+        using var polling = new ManualResetEventSlim();
+        using var reaped = new ManualResetEventSlim();
+        using var changing = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        port.BeforeWait = polling.Set;
+        var queue = new UsbfsUrbQueue(port, direct: true);
+        try
+        {
+            Check(polling.Wait(Guard), "direct owner entered poll");
+            int caller = Environment.CurrentManagedThreadId;
+            port.OnReap = reaped.Set;
+            port.OnSubmit = ptr =>
+            {
+                Check(Environment.CurrentManagedThreadId == caller && port.Wakes == 0, "direct caller and no eventfd");
+                port.Complete(ptr, 0, 3);
+                Check(reaped.Wait(Guard), "reap before submission returned");
+            };
+            var early = queue.Submit(3, 0x81, new byte[4], 4, -1, default);
+            var address = port.Submissions.Take(Guard);
+            Check(await early.WaitAsync(Guard) == 3, "early result");
+            port.OnSubmit = null;
+            port.OnReap = null;
+            port.FailSubmit = true;
+            var failed = queue.Submit(3, 0x81, new byte[4], 4, -1, default);
+            await ExpectUsb(failed, 12);
+            port.FailSubmit = false;
+            Check(port.Submissions.Count == 0, "submit failure registered an URB");
+
+            using var cancel = new CancellationTokenSource();
+            port.OnSubmit = _ => cancel.Cancel();
+            var stopped = queue.Submit(3, 0x81, new byte[4], 4, -1, cancel.Token);
+            port.OnSubmit = null;
+            Check(port.Submissions.Take(Guard) == address && port.Discards.Take(Guard) == address &&
+                  !stopped.IsCompleted, "cancel during submit must reap");
+            port.Complete(address, -104, 0);
+            try { await stopped.WaitAsync(Guard); throw new Exception("missing direct cancellation"); }
+            catch (OperationCanceledException ex) when (ex.CancellationToken == cancel.Token) { }
+            port.FailWake = true;
+            try { _ = queue.Submit(3, 0x81, new byte[4], 4, 100, default); throw new Exception("wake succeeded"); }
+            catch (IOException) { }
+            port.FailWake = false;
+            Check(port.Submissions.Count == 0, "failed deadline wake left a live URB");
+            var timeout = queue.Submit(3, 0x81, new byte[4], 4, 250, default);
+            var timed = port.Submissions.Take(Guard);
+            Check(port.Discards.Take(Guard) == timed && !timeout.IsCompleted, "direct deadline didn't wake owner");
+            port.Complete(timed, -2, 0);
+            try { await timeout.WaitAsync(Guard); throw new Exception("missing timeout"); }
+            catch (TimeoutException) when (timeout.IsFaulted) { }
+
+            var prior = queue.Submit(3, 0x81, new byte[4], 4, -1, default, interfaceNumber: 1);
+            var priorId = port.Submissions.Take(Guard);
+            var change = queue.ChangeInterface(1, () =>
+            {
+                Check(prior.IsFaulted, "change must wait for direct reads");
+                changing.Set();
+                Check(release.Wait(Guard), "setter timeout");
+            });
+            Check(port.Discards.Take(Guard) == priorId, "direct change discard");
+            port.Complete(priorId, -104, 0);
+            await ExpectChange(prior);
+            Check(changing.Wait(Guard), "missing setter");
+            var deferred = queue.Submit(3, 0x82, new byte[4], 4, -1, default, interfaceNumber: 2);
+            Check(port.Submissions.Count == 0, "submission overlapped native setter");
+            release.Set();
+            await change.WaitAsync(Guard);
+            var next = queue.Submit(3, 0x82, new byte[4], 4, -1, default, interfaceNumber: 2);
+            var firstId = port.Submissions.Take(Guard);
+            var nextId = port.Submissions.Take(Guard);
+            port.Complete(nextId, 0, 2);
+            port.Complete(firstId, 0, 1);
+            Check(await deferred.WaitAsync(Guard) == 1 && await next.WaitAsync(Guard) == 2, "deferred overtaken");
+
+            var last = queue.Submit(3, 0x81, new byte[4], 4, -1, default);
+            port.ReadBeforeClose = port.Submissions.Take(Guard);
+            port.Disconnect();
+            await ExpectDisconnect(last);
+            Check(port.ReadBeforeClose == 0 && port.CloseCount == 1, "direct disconnect lifetime");
+        }
+        finally { release.Set(); await queue.Stop().WaitAsync(Guard); }
+        Console.WriteLine("PASS direct submit: early reap, rejection, cancellation, deadline, setting order, disconnect");
     }
 
     private static async Task BurstWake()
@@ -402,11 +488,14 @@ internal static class UrbCases
         internal nint ReadBeforeClose;
         internal int CloseCount;
         internal Action? BeforeSubmit;
+        internal Action<nint>? OnSubmit;
+        internal Action? OnReap;
         public void Submit(nint address)
         {
             BeforeSubmit?.Invoke();
             if (FailSubmit) throw UsbException.LinuxError("fake submit", 12);
             Submissions.Add(address);
+            OnSubmit?.Invoke(address);
         }
         public void Discard(nint address)
         {
@@ -414,7 +503,12 @@ internal static class UrbCases
             Discards.Add(address);
             if (race) throw UsbException.LinuxError("fake discard", 22);
         }
-        public nint Reap() => ready.TryDequeue(out nint address) ? address : 0;
+        public nint Reap()
+        {
+            if (!ready.TryDequeue(out nint address)) return 0;
+            OnReap?.Invoke();
+            return address;
+        }
         public bool Wait(int milliseconds) { BeforeWait?.Invoke(); signal.WaitOne(milliseconds); return disconnected; }
         public void Wake()
         {

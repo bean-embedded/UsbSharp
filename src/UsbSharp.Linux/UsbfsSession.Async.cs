@@ -99,7 +99,7 @@ internal sealed partial class UsbfsSession
         return reply[0];
     }
 
-    // Select by bAlternateSetting value. After the first I/O only the URB owner may use the fd.
+    // Select by bAlternateSetting value. Only the owner applies the setting.
     // On failure the descriptor for validation is retained, but the old endpoints stay invalid.
     internal Task SetAlternateAsync(byte number, byte setting)
     {
@@ -149,7 +149,8 @@ internal sealed partial class UsbfsSession
         }
     }
 
-    private UsbfsUrbQueue Queue() => asyncQueue ??= new(new UsbfsUrbPort(fd));
+    private UsbfsUrbQueue Queue() => asyncQueue ??= new(new UsbfsUrbPort(fd),
+        AppContext.TryGetSwitch("UsbSharp.Linux.ExperimentalDirectSubmit", out bool direct) && direct);
 
     internal Task<int> TransferAsync(byte number, UsbEndpointDescriptor endpoint, byte[] buffer, int timeoutMs = -1,
         CancellationToken token = default)

@@ -22,7 +22,8 @@ internal struct UsbfsPollFd
     internal short Events, Returned;
 }
 
-// One owner submits, cancels, reaps and closes. Wake is the only concurrent call.
+// One owner polls, discards, reaps, switches and closes. In the direct experiment
+// a caller can submit while the owner polls or reaps. Wake can run concurrently.
 internal interface IUsbfsUrbPort : IDisposable
 {
     void Submit(nint address);
