@@ -19,6 +19,9 @@ public sealed partial class UsbDevice : IDisposable, IAsyncDisposable
     internal UsbfsCompletionSignal EnableCompletionSignal() =>
         (linux ?? throw new PlatformNotSupportedException()).EnableCompletionSignal();
 
+    internal void RunInline(Action<UsbfsUrbQueue> consume) =>
+        (linux ?? throw new PlatformNotSupportedException()).RunInline(consume);
+
     /// <summary>本次打开的路径，重新连接后可能变化。</summary>
     public string DevicePath { get; }
 

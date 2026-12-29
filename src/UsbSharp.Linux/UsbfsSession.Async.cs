@@ -107,6 +107,8 @@ internal sealed partial class UsbfsSession
         {
             CheckOpen();
             if (InUnpin) throw new InvalidOperationException("Cannot change settings from Unpin.");
+            if (asyncQueue?.IsInlineOwner == true)
+                throw new InvalidOperationException("An inline consumer cannot wait for its own interface change.");
             if (changing.HasValue) throw new InvalidOperationException("Another setting change is in progress.");
             if (!claimed.Contains(number)) throw new InvalidOperationException("Claim the interface before selecting a setting.");
             if (asyncQueue is null && !configurations.ContainsKey(number)) LoadEndpoints(number);
@@ -150,6 +152,23 @@ internal sealed partial class UsbfsSession
     }
 
     private UsbfsCompletionSignal? completionSignal;
+
+    internal void RunInline(Action<UsbfsUrbQueue> consume)
+    {
+        ArgumentNullException.ThrowIfNull(consume);
+        UsbfsUrbQueue queue;
+        lock (gate)
+        {
+            EnsureSetup();
+            if (completionSignal is not null)
+                throw new InvalidOperationException("Inline and signaled consumers are mutually exclusive.");
+            asyncQueue = queue = new(new UsbfsUrbPort(fd), inline: true);
+        }
+        // Never hold the session lock over the consumer or poll. Keep this
+        // session rooted until the queue has finished draining the private fd.
+        try { queue.RunInline(consume); }
+        finally { GC.KeepAlive(this); }
+    }
 
     internal UsbfsCompletionSignal EnableCompletionSignal()
     {
@@ -195,6 +214,8 @@ internal sealed partial class UsbfsSession
             if (buffer.IsEmpty || !IsCustom(buffer))
                 return Queue().SubmitMemory(type, endpoint.Address, buffer.IsEmpty ? default : buffer,
                     buffer.Length, timeoutMs, token, interfaceNumber: number);
+            if (asyncQueue?.IsInlineOwner == true)
+                throw new NotSupportedException("The inline experiment requires array memory.");
         }
         return SubmitCustom(number, endpoint, buffer, timeoutMs, token);
     }
@@ -206,7 +227,8 @@ internal sealed partial class UsbfsSession
         lock (gate)
         {
             byte type = ValidatePipe(number, endpoint);
-            if (completionSignal is null) throw new InvalidOperationException("Enable the completion signal first.");
+            if (completionSignal is null && asyncQueue?.IsInlineOwner != true)
+                throw new InvalidOperationException("Enable the completion signal or run inside the inline owner.");
             return Queue().SubmitReceipt(slot, type, endpoint.Address, buffer, -1, token, number);
         }
     }
@@ -227,7 +249,11 @@ internal sealed partial class UsbfsSession
         if ((requestType & 0x60) == 0 && (request is 5 or 9 or 11))
             throw new NotSupportedException("Changing address, configuration or alternate setting through the async control path is not supported.");
         if (!buffer.IsEmpty && IsCustom(buffer))
+        {
+            if (asyncQueue?.IsInlineOwner == true)
+                throw new NotSupportedException("The inline experiment requires array memory.");
             return SubmitCustomControl(requestType, request, value, index, buffer, timeoutMs, token);
+        }
         return SubmitControl(requestType, request, value, index, buffer, timeoutMs, token, out _);
     }
 

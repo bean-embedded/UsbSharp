@@ -6,7 +6,7 @@ internal static class BoardUrbCases
 {
     private static readonly TimeSpan Guard = TimeSpan.FromSeconds(8);
 
-    internal static async Task Receipts(ushort product)
+    internal static async Task Receipts(ushort product, bool inline = false)
     {
         AppContext.SetSwitch("UsbSharp.Linux.ExperimentalDirectSubmit", true);
         var match = UsbSharp.Discovery.UsbDiscovery.Find(0x34b7, product).Single();
@@ -14,51 +14,65 @@ internal static class BoardUrbCases
         var endpoints = device.ClaimInterface(1).QueryActiveEndpoints();
         var input = endpoints.Single(e => e.PipeId == 0x82);
         var output = endpoints.Single(e => e.PipeId == 0x02);
-        var signal = device.EnableCompletionSignal();
-        var slots = Enumerable.Range(0, 4).Select(_ => new UsbfsResultSlot()).ToArray();
-        var buffers = slots.Select(_ => new byte[514]).ToArray();
-        var reads = new UsbfsReceipt[4];
-        var write = new UsbfsResultSlot();
-        var query = Usb2CanFdProtocol.BuildQuery(Usb2CanFdProtocol.GetVersion);
-        using var limit = new CancellationTokenSource(Guard);
-        int Read(UsbfsReceipt receipt)
+        if (inline) device.RunInline(queue => Exercise(null, queue));
+        else Exercise(device.EnableCompletionSignal(), null);
+        Check(!inline || device.IsDisposed, "inline device remained open");
+        Console.WriteLine($"PASS receipt third-read cancellation, stale copy and slice guards: 32 rounds, 96 replies, inline={inline}");
+
+        void Exercise(UsbfsCompletionSignal? signal, UsbfsUrbQueue? queue)
         {
-            while (!receipt.IsCompleted) Check(signal.Wait(8000), "receipt wake");
-            return receipt.GetResult();
+            void Wait()
+            {
+                if (queue is null) Check(signal!.Wait(8000), "receipt wake");
+                else queue.Pump(1000);
+            }
+            var slots = Enumerable.Range(0, 4).Select(_ => new UsbfsResultSlot()).ToArray();
+            var buffers = slots.Select(_ => new byte[514]).ToArray();
+            var reads = new UsbfsReceipt[4];
+            var write = new UsbfsResultSlot();
+            var query = Usb2CanFdProtocol.BuildQuery(Usb2CanFdProtocol.GetVersion);
+            using var limit = new CancellationTokenSource(Guard);
+            int Read(UsbfsReceipt receipt)
+            {
+                while (!receipt.IsCompleted) Wait();
+                return receipt.GetResult();
+            }
+            for (int round = 0; round < 32; round++)
+            {
+                using var third = new CancellationTokenSource();
+                var stale = reads[2];
+                for (int i = 0; i < 4; i++)
+                {
+                    Array.Fill(buffers[i], (byte)0xcc);
+                    reads[i] = device.ReadReceipt(slots[i], input, buffers[i].AsMemory(1,512),
+                        i == 2 ? third.Token : limit.Token);
+                }
+                if (round != 0)
+                {
+                    bool rejected = false;
+                    try { stale.GetResult(); }
+                    catch (InvalidOperationException) { rejected = true; }
+                    Check(rejected, "stale copy still usable");
+                }
+                var barrier = device.ControlReadAsync(UsbRequestType.Standard, UsbRequestRecipient.Device,
+                    8, 0, 0, new byte[1], limit.Token);
+                while (!barrier.IsCompleted) Wait();
+                Check(barrier.GetAwaiter().GetResult() == 1 && reads.All(x => !x.IsCompleted), "four pending IN");
+                if (inline) third.CancelAfter(5); // canceled by a timer while the owner waits in poll
+                else third.Cancel();
+                try { Read(reads[2]); throw new Exception("missing independent cancellation"); }
+                catch (OperationCanceledException error) when (error.CancellationToken == third.Token) { }
+                foreach (int i in new[] { 0, 1, 3 })
+                {
+                    Check(!reads[i].IsCompleted, "unrelated input affected");
+                    Check(Read(device.WriteReceipt(write, output, query, limit.Token)) == query.Length, "short OUT");
+                    int n = Read(reads[i]);
+                    var data = Usb2CanFdProtocol.ParseReply(Usb2CanFdProtocol.GetVersion, buffers[i].AsSpan(1,n));
+                    Usb2CanFdProtocol.DescribeVersion(data, product);
+                    Check(buffers[i][0] == 0xcc && !buffers[i].AsSpan(1+n).ContainsAnyExcept((byte)0xcc), "slice");
+                }
+            }
         }
-        for (int round = 0; round < 32; round++)
-        {
-            using var third = new CancellationTokenSource();
-            var stale = reads[2];
-            for (int i = 0; i < 4; i++)
-            {
-                Array.Fill(buffers[i], (byte)0xcc);
-                reads[i] = device.ReadReceipt(slots[i], input, buffers[i].AsMemory(1,512),
-                    i == 2 ? third.Token : limit.Token);
-            }
-            if (round != 0)
-            {
-                bool rejected = false;
-                try { stale.GetResult(); }
-                catch (InvalidOperationException) { rejected = true; }
-                Check(rejected, "stale copy still usable");
-            }
-            Check(await device.ControlReadAsync(UsbRequestType.Standard, UsbRequestRecipient.Device,
-                8, 0, 0, new byte[1], limit.Token) == 1 && reads.All(x => !x.IsCompleted), "four pending IN");
-            third.Cancel();
-            try { Read(reads[2]); throw new Exception("missing independent cancellation"); }
-            catch (OperationCanceledException error) when (error.CancellationToken == third.Token) { }
-            foreach (int i in new[] { 0, 1, 3 })
-            {
-                Check(!reads[i].IsCompleted, "unrelated input affected");
-                Check(Read(device.WriteReceipt(write, output, query, limit.Token)) == query.Length, "short OUT");
-                int n = Read(reads[i]);
-                var data = Usb2CanFdProtocol.ParseReply(Usb2CanFdProtocol.GetVersion, buffers[i].AsSpan(1,n));
-                Usb2CanFdProtocol.DescribeVersion(data, product);
-                Check(buffers[i][0] == 0xcc && !buffers[i].AsSpan(1+n).ContainsAnyExcept((byte)0xcc), "slice");
-            }
-        }
-        Console.WriteLine("PASS receipt third-read cancellation, stale copy and slice guards: 32 rounds, 96 replies");
     }
 
     internal static void VerifyVersions()

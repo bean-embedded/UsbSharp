@@ -8,6 +8,8 @@ using UsbSharp.Linux;
 internal sealed class Consumer
 {
     private readonly UsbfsCompletionSignal? signal;
+    private readonly UsbDevice device;
+    private UsbfsUrbQueue? inline;
     private int managedId;
     internal int Tid { get; private set; }
     internal string Mode { get; } = AppContext.GetData("LinuxPerf.Consumer") as string ?? "";
@@ -15,7 +17,8 @@ internal sealed class Consumer
 
     internal Consumer(UsbDevice device)
     {
-        if (Mode is not ("A" or "B" or "C" or "R") ||
+        this.device = device;
+        if (Mode is not ("A" or "B" or "C" or "R" or "S") ||
             !AppContext.TryGetSwitch("UsbSharp.Linux.ExperimentalDirectSubmit", out bool direct) || !direct)
             throw new ArgumentException("Expected direct submission and a consumer mode");
         if (Mode is "C" or "R") signal = device.EnableCompletionSignal();
@@ -31,11 +34,18 @@ internal sealed class Consumer
             Thread.CurrentThread.Name = "LinuxPerf fixed";
             managedId = Environment.CurrentManagedThreadId;
             Tid = gettid();
+            if (Mode == "S")
+                device.RunInline(queue => { inline = queue; Execute(); });
+            else Execute();
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+        void Execute()
+        {
             var result = measure();
             if (!result.IsCompleted) throw new InvalidOperationException("Consumer yielded to the pool");
             result.GetAwaiter().GetResult();
             CheckThread();
-        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
     }
 
     [Conditional("THREAD_PROFILE")]
@@ -49,14 +59,14 @@ internal sealed class Consumer
 
     internal int Result(PipeOperation task)
     {
-        if (signal is not null)
+        if (signal is not null || inline is not null)
             while (!task.IsCompleted) Wait();
         return task.Take();
     }
 
     internal void WaitForAny(PipeOperation head, PipeOperation status, PipeOperation? write)
     {
-        if (signal is null)
+        if (signal is null && inline is null)
         {
             var pending = write is null ? Task.WhenAny(head.Task, status.Task) : Task.WhenAny(head.Task, status.Task, write.Value.Task);
             pending.GetAwaiter().GetResult();
@@ -67,7 +77,7 @@ internal sealed class Consumer
 
     internal void Drain(PipeOperation[] pending)
     {
-        if (signal is null)
+        if (signal is null && inline is null)
         {
             ((Task)Task.WhenAll(pending.Select(op => op.Task))).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
             return;
@@ -76,8 +86,22 @@ internal sealed class Consumer
             while (!task.IsCompleted) Wait();
     }
 
+    internal void Delay(int milliseconds)
+    {
+        if (inline is null) { Thread.Sleep(milliseconds); return; }
+        long end = Environment.TickCount64 + milliseconds;
+        long left;
+        while ((left = end - Environment.TickCount64) > 0)
+            inline.Pump((int)left);
+    }
+
     private void Wait()
     {
+        if (inline is not null)
+        {
+            inline.Pump(30000);
+            return;
+        }
         if (!signal!.Wait(30000)) throw new TimeoutException("Missing terminal notification");
     }
 }

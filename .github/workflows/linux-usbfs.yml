@@ -33,3 +33,5 @@ jobs:
           python3 -BO test_fixed.py
           python3 -B receipt_report.py
           python3 -BO test_receipt.py
+          python3 -B owner_report.py
+          python3 -BO test_owner.py

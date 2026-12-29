@@ -20,7 +20,9 @@ def metrics(row):
             None if h['alloc'] is None else h['alloc'] / transfers]
 
 
-def verify(lines, plan, expected=None):
+def verify(lines, plan, expected=None, native=None):
+    if native is None:
+        native = 'AB' if plan is run else ''
     groups, binaries = {}, None
     for g in lines:
         key = (g['mode'], g['group'])
@@ -40,7 +42,7 @@ def verify(lines, plan, expected=None):
         for row in g['results']:
             require(row['mode'] == key[0], 'mode')
             for w in ('warm', 'hot'):
-                require((row[w]['alloc'] is None) == (plan is run and row['backend'] in 'AB'), 'allocation units')
+                require((row[w]['alloc'] is None) == (row['backend'] in native), 'allocation units')
             run.check(row, counts)
             for w in ('warm', 'hot'):
                 m = row[w]
