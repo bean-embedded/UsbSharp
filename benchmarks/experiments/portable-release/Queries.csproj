@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net11.0;net11.0-windows</TargetFrameworks>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="UsbSharp" Version="[0.1.0-preview.5]" Condition="'$(TargetFramework)' == 'net11.0-windows'" />
+    <PackageReference Include="UsbSharp" Version="[0.2.0-preview.1]" Condition="'$(TargetFramework)' == 'net11.0'" />
+    <Compile Include="../../../samples/UsbSharp.Console/Usb2CanFdProtocol.cs" Link="Usb2CanFdProtocol.cs" />
+    <RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.UnfairSemaphoreSpinLimit" Value="0" />
+  </ItemGroup>
+</Project>

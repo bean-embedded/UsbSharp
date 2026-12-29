@@ -24,9 +24,12 @@ jobs:
       - name: 从本地 NuGet 包构建仓库外示例并枚举设备
         shell: pwsh
         run: ./scripts/verify-package.ps1
-      - name: 编译 L3 Windows 契约样例并枚举（不会打开设备）
+      - name: 在 Windows 上验证通用与 Windows 目标的设备枚举（不会打开设备）
         shell: pwsh
         run: |
-          dotnet build tests/UsbSharp.Portable.Contract -c Release -f net11.0-windows -warnaserror
+          dotnet build tests/UsbSharp.Portable.Contract -c Release -warnaserror
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          dotnet run --project tests/UsbSharp.Portable.Contract -f net11.0-windows -c Release --no-build -- list
+          foreach ($tfm in 'net11.0', 'net11.0-windows') {
+            dotnet run --project tests/UsbSharp.Portable.Contract -f $tfm -c Release --no-build -- list
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }

@@ -3,9 +3,6 @@ using System.Runtime.InteropServices;
 
 namespace UsbSharp.Linux;
 
-internal sealed class UsbfsInterfaceChangedException(Exception? error = null)
-    : IOException("Transfer interrupted by an alternate setting change.", error);
-
 internal sealed class UsbfsUrbQueue
 {
     private const int Budget = 64;
@@ -38,7 +35,13 @@ internal sealed class UsbfsUrbQueue
         catch { port.Dispose(); throw; }
     }
 
-    internal Task<int> Submit(byte type, byte endpoint, byte[] data, int payloadLength, int timeoutMs, CancellationToken token, byte[]? controlDestination = null, byte? interfaceNumber = null)
+    internal Task<int> Submit(byte type, byte endpoint, byte[] data, int payloadLength, int timeoutMs,
+        CancellationToken token, byte[]? controlDestination = null, byte? interfaceNumber = null)
+        => SubmitMemory(type, endpoint, data, payloadLength, timeoutMs, token, controlDestination, interfaceNumber);
+
+    internal Task<int> SubmitMemory(byte type, byte endpoint, ReadOnlyMemory<byte> data, int payloadLength, int timeoutMs,
+        CancellationToken token, Memory<byte> controlDestination = default, byte? interfaceNumber = null,
+        nint pinnedAddress = 0)
     {
         if (timeoutMs < -1) throw new ArgumentOutOfRangeException(nameof(timeoutMs));
         lock (gate)
@@ -48,11 +51,17 @@ internal sealed class UsbfsUrbQueue
             if (change is { } active && interfaceNumber == active.Number)
                 throw new InvalidOperationException("Interface setting change in progress.");
             var item = new Request(type, endpoint, data, payloadLength,
-                timeoutMs < 0 ? long.MaxValue : Environment.TickCount64 + timeoutMs, token, controlDestination, interfaceNumber);
+                timeoutMs < 0 ? long.MaxValue : Environment.TickCount64 + timeoutMs, token, controlDestination, interfaceNumber, pinnedAddress);
             // A late callback only wakes the owner; it never carries a reusable URB address.
             item.Registration = token.UnsafeRegister(static state => ((UsbfsUrbQueue)state!).Signal(), this);
-            queued.Enqueue(item);
-            port.Wake();
+            // Wake under the same gate as dequeue. A failed wake must never leave a
+            // borrowed buffer in the queue after its caller observes an exception.
+            try
+            {
+                port.Wake();
+                queued.Enqueue(item);
+            }
+            catch { item.Registration.Unregister(); throw; }
             return item.Completion.Task;
         }
     }
@@ -64,8 +73,8 @@ internal sealed class UsbfsUrbQueue
             if (stopping) return Task.FromException(fault ?? new ObjectDisposedException(nameof(UsbfsUrbQueue)));
             if (change is not null) throw new InvalidOperationException("Another setting change is pending.");
             var operation = new Change(number, apply);
-            change = operation;
             port.Wake();
+            change = operation;
             return operation.Completion.Task;
         }
     }
@@ -98,7 +107,7 @@ internal sealed class UsbfsUrbQueue
                 if (disconnect)
                 {
                     if (more) continue;
-                    throw new UsbfsException("usbfs disconnect", 19);
+                    throw UsbException.LinuxError("usbfs disconnect", 0, reason: UsbError.DeviceDisconnected);
                 }
                 bool backlog = SubmitQueued(out bool closing, out var barrier);
                 int wait = DiscardStopped(closing, barrier);
@@ -170,7 +179,7 @@ internal sealed class UsbfsUrbQueue
             if (reason == StopReason.None) { nearest = Math.Min(nearest, item.Deadline); continue; }
             item.Discarded = reason;
             try { port.Discard(item.Address); }
-            catch (UsbfsException ex) when (ex.Errno is 19 or 22) { } // disconnected or already completed; still reap
+            catch (UsbException ex) when (ex.NativeErrorCode is 19 or 22) { } // disconnected or already completed; still reap
         }
         return nearest == long.MaxValue ? -1 : (int)Math.Clamp(nearest - Environment.TickCount64, 0, int.MaxValue);
     }
@@ -213,7 +222,8 @@ internal sealed class UsbfsUrbQueue
         return true;
     }
 
-    private sealed unsafe class Request(byte type, byte endpoint, byte[] data, int payloadLength, long deadline, CancellationToken token, byte[]? controlDestination, byte? interfaceNumber)
+    private sealed unsafe class Request(byte type, byte endpoint, ReadOnlyMemory<byte> data, int payloadLength,
+        long deadline, CancellationToken token, Memory<byte> controlDestination, byte? interfaceNumber, nint pinnedAddress)
     {
         internal readonly byte? InterfaceNumber = interfaceNumber;
         internal readonly TaskCompletionSource<int> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -231,12 +241,13 @@ internal sealed class UsbfsUrbQueue
 
         internal void Prepare()
         {
-            pin = data.AsMemory().Pin();
+            // Only array-backed memory is pinned here. User Pin/Unpin never run on this owner.
+            if (pinnedAddress == 0) pin = data.Pin();
             var urb = (UsbfsUrb*)NativeMemory.AllocZeroed((nuint)sizeof(UsbfsUrb));
             Address = (nint)urb;
             urb->Type = type;
             urb->Endpoint = endpoint;
-            urb->Buffer = (nint)pin.Pointer;
+            urb->Buffer = pinnedAddress != 0 ? pinnedAddress : (nint)pin.Pointer;
             urb->BufferLength = data.Length;
         }
 
@@ -247,7 +258,13 @@ internal sealed class UsbfsUrbQueue
             pin.Dispose();
         }
 
-        internal void Fail(Exception error) { Free(); Completion.SetException(error); }
+        internal void Fail(Exception error)
+        {
+            Free();
+            if (error is UsbException { PipeId: null } usb)
+                error = UsbException.LinuxError(usb.Operation, usb.NativeErrorCode, endpoint, usb.BytesTransferred, usb.Error);
+            Completion.SetException(error);
+        }
 
         internal void FailFor(StopReason reason, int bytesTransferred = 0, int nativeStatus = 0)
         {
@@ -257,8 +274,8 @@ internal sealed class UsbfsUrbQueue
             {
                 StopReason.Cancel => new OperationCanceledException("usbfs URB canceled.", token),
                 StopReason.Timeout => new TimeoutException("usbfs URB deadline elapsed."),
-                StopReason.Change => new UsbfsInterfaceChangedException(nativeStatus == 0 ? null :
-                    new UsbfsException("usbfs URB completion", -nativeStatus) { BytesTransferred = bytesTransferred }),
+                StopReason.Change => UsbException.LinuxError("SET_INTERFACE", -nativeStatus, endpoint,
+                    nativeStatus == 0 ? null : bytesTransferred, UsbError.InterfaceChanged),
                 _ => new ObjectDisposedException(nameof(UsbfsUrbQueue))
             };
             if (bytesTransferred > 0) error.Data["BytesTransferred"] = bytesTransferred;
@@ -273,7 +290,7 @@ internal sealed class UsbfsUrbQueue
 
         private void CopyControl(int count)
         {
-            if (controlDestination is not null) data.AsSpan(8, count).CopyTo(controlDestination);
+            if (!controlDestination.IsEmpty) data.Span.Slice(8, count).CopyTo(controlDestination.Span);
         }
 
         internal void Finish()
@@ -281,7 +298,7 @@ internal sealed class UsbfsUrbQueue
             // Only read these fields after the REAP returned this exact pointer.
             var urb = (UsbfsUrb*)Address;
             int status = urb->Status, count = urb->ActualLength;
-            if ((uint)count > (uint)payloadLength || status > 0)
+            if ((uint)count > (uint)payloadLength || status > 0 || status == int.MinValue)
                 Fail(new InvalidDataException("Invalid usbfs URB completion."));
             else if (status == 0)
             {
@@ -297,7 +314,7 @@ internal sealed class UsbfsUrbQueue
             else
             {
                 CopyControl(count);
-                Fail(new UsbfsException("usbfs URB completion", status == int.MinValue ? 5 : -status) { BytesTransferred = count });
+                Fail(UsbException.LinuxError("usbfs URB completion", -status, endpoint, count));
             }
         }
     }

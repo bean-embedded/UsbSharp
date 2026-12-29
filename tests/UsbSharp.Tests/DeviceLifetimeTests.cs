@@ -14,6 +14,7 @@ internal static unsafe class DeviceLifetimeTests
     [
         ("Recovery: Pin 期间已恢复管道，旧投递被拒绝", RecoverDuringPin),
         ("Policies: Pin 期间启用 RAW_IO，投递前按最新约束校验", RawIoDuringPin),
+        ("Settings: 切换中断保留 Win32 995 和接口变更分类", SwitchError),
         ("Settings: Pin 期间切换并切回也不会投递旧快照", () => SwitchDuringPin(false)),
         ("Settings: 缓存命中后 Pin 期间切换再切回仍拒绝旧端点", () => SwitchDuringPin(true)),
         ("Settings: 单设置接口在原生确认成功后才复用", CacheAfterConfirmation),
@@ -397,6 +398,19 @@ internal static unsafe class DeviceLifetimeTests
             Check.Throws<InvalidOperationException>(() => request.Start(empty: true, current: Changed));
             Check.Equal(2L, fake.Device.ReadAlternateQueryCount());
         }
+    }
+
+    private static void SwitchError()
+    {
+        using var fake = new FakeDevice();
+        var read = fake.Start();
+        Finish(fake.Device.SetAlternateSettingCore(null, 1, (_, _) => true,
+            (_, _) => { read.Complete(995); return true; }));
+        var ex = Check.Throws<UsbException>(() => read.Result());
+        Check.True(ex.Error == UsbError.InterfaceChanged && ex.NativeErrorSource == UsbNativeErrorSource.Win32);
+        Check.Equal(995, ex.NativeErrorCode);
+        Check.Equal((byte?)0x81, ex.PipeId);
+        Check.Equal(1, read.Memory.UnpinCalls);
     }
 
     private static void SwitchDuringPin(bool reuse)

@@ -1,18 +1,23 @@
-// Compile the proposed additions against the unmodified Windows implementation.
 using System.Runtime.InteropServices;
 using UsbSharp.Interop;
 
+#if WINDOWS
 namespace UsbSharp;
+#else
+namespace UsbSharp.WinUsb;
+#endif
 
-public sealed partial class UsbDevice
+sealed partial class UsbDevice
 {
-    private readonly Dictionary<byte, UsbClaimedInterface> claims = [];
+    private Dictionary<byte, UsbClaimedInterface>? claims;
 
+    /// <summary>按接口号声明当前 WinUSB 功能中的接口，重复调用返回同一视图。</summary>
     public UsbClaimedInterface ClaimInterface(byte interfaceNumber)
     {
         lock (_lifecycleSync)
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
+            claims ??= [];
             if (claims.TryGetValue(interfaceNumber, out var existing)) return existing;
             if (!WinUsbNative.WinUsb_QueryInterfaceSettings(_interfaceHandle, 0, out var initial))
                 throw new UsbException("WinUsb_QueryInterfaceSettings", Marshal.GetLastPInvokeError());
@@ -51,41 +56,5 @@ public sealed partial class UsbDevice
             }
             throw new InvalidDataException("Active setting not found.");
         }
-    }
-}
-
-public sealed class UsbClaimedInterface
-{
-    private readonly UsbDevice device;
-    private readonly UsbInterface? associated;
-    internal UsbClaimedInterface(UsbDevice device, byte number, UsbInterface? associated)
-        => (this.device, InterfaceNumber, this.associated) = (device, number, associated);
-    public byte InterfaceNumber { get; }
-    public IReadOnlyList<UsbEndpoint> QueryActiveEndpoints() => device.QueryActive(associated?.AssociatedIndex);
-    public Task SetAlternateSettingAsync(byte settingNumber) =>
-        associated is null ? device.SetAlternateSettingAsync(settingNumber) : associated.SetAlternateSettingAsync(settingNumber);
-}
-
-internal static class ProbeChecks
-{
-    internal static void RequireVirtualController(Discovery.UsbDeviceMatch match)
-        => throw new PlatformNotSupportedException("Gadget mode requires the isolated Linux test VM.");
-
-    internal static void VerifyDescriptor(UsbDevice device, Descriptors.UsbDeviceDescriptor descriptor, byte[] control)
-    {
-        var wire = Descriptors.UsbDeviceDescriptor.Parse(control);
-        if (wire != descriptor)
-        {
-            // On the measured S board WinUSB's descriptor API reports a different product string index.
-            if (wire with { ProductIndex = descriptor.ProductIndex } != descriptor ||
-                descriptor.ProductId != 0x6877 || descriptor.ProductIndex != 4 || wire.ProductIndex != 2)
-                throw new InvalidDataException("Unexpected device descriptor difference.");
-            Console.WriteLine("Observed Windows S-board iProduct difference, verifying the control reply independently.");
-        }
-        var direct = new byte[18];
-        if (device.ControlTransfer(0x80, 6, 0x0100, 0, direct) != 18 || !direct.AsSpan().SequenceEqual(control))
-            throw new InvalidDataException("Synchronous and asynchronous GET_DESCRIPTOR differ.");
-        Console.WriteLine($"ControlTransfer and ControlReadAsync matched 18 bytes: {Convert.ToHexString(control)}");
-        Console.WriteLine($"Windows completion: {(device.UsesThreadPoolIo ? "IOCP" : "events")}");
     }
 }

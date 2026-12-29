@@ -33,9 +33,14 @@ for module in "$root"/modules/*.ko; do
     [[ $(modinfo -F vermagic "$module") == "$release "* ]] || { echo "Wrong guest kernel for $(basename "$module")" >&2; exit 2; }
 done
 dotnet build "$src/UsbSharp.Linux.Tests.csproj" -c Release -warnaserror --nologo
-cp "$src/bin/Release/net11.0/"{UsbSharp.Linux*.dll,UsbSharp.Linux.Tests.*json} "$root/app"
-dotnet build tests/UsbSharp.Portable.Contract/UsbSharp.Portable.Contract.csproj -f net11.0 -c Release -warnaserror --nologo
-cp tests/UsbSharp.Portable.Contract/bin/Release/net11.0/UsbSharp.Portable.Contract.{dll,deps.json,runtimeconfig.json} "$root/app"
+cp "$src/bin/Release/net11.0/"{UsbSharp.dll,UsbSharp.Linux.Tests.dll,UsbSharp.Linux.Tests.*json} "$root/app"
+if [[ -n ${USB_SHARP_PACKAGE_CONSUMER:-} ]]; then
+    cp "$USB_SHARP_PACKAGE_CONSUMER/"{UsbSharp.dll,UsbSharp.Portable.Contract.{dll,deps.json,runtimeconfig.json}} "$root/app"
+    sha256sum "$root/app/UsbSharp.dll"
+else
+    dotnet build tests/UsbSharp.Portable.Contract/UsbSharp.Portable.Contract.csproj -f net11.0 -c Release -warnaserror --nologo
+    cp tests/UsbSharp.Portable.Contract/bin/Release/net11.0/UsbSharp.Portable.Contract.{dll,deps.json,runtimeconfig.json} "$root/app"
+fi
 cc -Wall -Wextra -Werror -O2 -std=c11 -D_GNU_SOURCE "$src/gadget/interrupt.c" -o "$root/bin/interrupt-gadget"
 cp "$dotnet_dir/dotnet" "$root/dotnet"
 cp -r "$dotnet_dir/host/fxr/$runtime" "$root/dotnet/host/fxr/"

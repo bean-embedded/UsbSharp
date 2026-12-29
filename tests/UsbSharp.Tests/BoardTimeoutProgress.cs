@@ -54,7 +54,7 @@ internal static class BoardTimeoutProgress
                         WinUsbNative.WinUsb_ReadPipe, Query);
                     }
                     try { return new(await pending, null); }
-                    catch (UsbException ex) { return new(ex.ReportedReadBytes, ex); }
+                    catch (UsbException ex) { return new(ex.BytesTransferred, ex); }
                 }
                 unsafe bool Query(nint h, NativeOverlapped* ov, out uint count)
                 {

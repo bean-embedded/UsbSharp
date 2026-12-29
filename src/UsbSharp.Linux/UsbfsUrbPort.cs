@@ -49,7 +49,7 @@ internal sealed unsafe partial class UsbfsUrbPort : IUsbfsUrbPort
         Call(device, GetCapabilities, (nint)(&caps), "USBDEVFS_GET_CAPABILITIES");
         if ((caps & ReapAfterDisconnect) == 0) throw new NotSupportedException("usbfs cannot reap URBs after disconnect.");
         int fd = EventFd(0, EventFlags);
-        if (fd < 0) throw new UsbfsException("eventfd", Marshal.GetLastPInvokeError());
+        if (fd < 0) throw UsbException.LinuxError("eventfd", Marshal.GetLastPInvokeError());
         this.device = device;
         signal = new(fd, ownsHandle: true);
     }
@@ -70,7 +70,7 @@ internal sealed unsafe partial class UsbfsUrbPort : IUsbfsUrbPort
         while (Ioctl(fd, command, arg) < 0)
         {
             int error = Marshal.GetLastPInvokeError();
-            if (error != Interrupted) throw new UsbfsException(operation, error);
+            if (error != Interrupted) throw UsbException.LinuxError(operation, error);
         }
     }
 
@@ -84,7 +84,7 @@ internal sealed unsafe partial class UsbfsUrbPort : IUsbfsUrbPort
         {
             int error = Marshal.GetLastPInvokeError();
             if (error == Again) return 0;
-            if (error != Interrupted) throw new UsbfsException("USBDEVFS_REAPURBNDELAY", error);
+            if (error != Interrupted) throw UsbException.LinuxError("USBDEVFS_REAPURBNDELAY", error);
         }
         if (completed == 0) throw new InvalidDataException("usbfs returned a null completed URB.");
         return completed;
@@ -99,7 +99,7 @@ internal sealed unsafe partial class UsbfsUrbPort : IUsbfsUrbPort
         {
             int error = Marshal.GetLastPInvokeError();
             if (error == Interrupted) return false; // owner recomputes the remaining time
-            throw new UsbfsException("poll", error);
+            throw UsbException.LinuxError("poll", error);
         }
         if ((fds[1].Returned & (Err | Hup | Invalid)) != 0) throw new IOException("usbfs eventfd is no longer usable.");
         if ((fds[1].Returned & In) != 0)
@@ -109,7 +109,7 @@ internal sealed unsafe partial class UsbfsUrbPort : IUsbfsUrbPort
             {
                 int error = Marshal.GetLastPInvokeError();
                 if (error == Again) break;
-                if (error != Interrupted) throw new UsbfsException("eventfd read", error);
+                if (error != Interrupted) throw UsbException.LinuxError("eventfd read", error);
             }
         }
         return (fds[0].Returned & (Hup | Err | Invalid)) != 0;
@@ -122,7 +122,7 @@ internal sealed unsafe partial class UsbfsUrbPort : IUsbfsUrbPort
         {
             int error = Marshal.GetLastPInvokeError();
             if (error == Again) return; // already signaled
-            if (error != Interrupted) throw new UsbfsException("eventfd write", error);
+            if (error != Interrupted) throw UsbException.LinuxError("eventfd write", error);
         }
     }
 

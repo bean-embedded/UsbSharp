@@ -1,10 +1,18 @@
 using System.Runtime.InteropServices;
 using UsbSharp.Interop;
 
+#if WINDOWS
 namespace UsbSharp;
+#else
+namespace UsbSharp.WinUsb;
+#endif
 
 /// <summary>WinUSB 的一字节布尔管道策略。枚举值对应 Windows SDK 的策略编号。</summary>
+#if WINDOWS
 public enum UsbBooleanPipePolicy : uint
+#else
+internal enum UsbBooleanPipePolicy : uint
+#endif
 {
     /// <summary>整包写入后发送一个零长度包。</summary>
     ShortPacketTerminate = 1,
@@ -22,7 +30,7 @@ public enum UsbBooleanPipePolicy : uint
     ResetPipeOnResume = 9
 }
 
-public sealed partial class UsbDevice
+sealed partial class UsbDevice
 {
     /// <summary>读取 Bulk 或 Interrupt 管道的布尔策略。</summary>
     public unsafe bool GetPipePolicy(UsbEndpoint endpoint, UsbBooleanPipePolicy policy)

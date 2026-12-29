@@ -1,9 +1,17 @@
 using UsbSharp.Interop;
 
+#if WINDOWS
 namespace UsbSharp;
+#else
+namespace UsbSharp.WinUsb;
+#endif
 
 /// <summary>打开会话中的一个 WinUSB 关联接口。所属 UsbDevice 负责释放接口句柄。</summary>
+#if WINDOWS
 public sealed partial class UsbInterface
+#else
+internal sealed partial class UsbInterface
+#endif
 {
     private readonly UsbDevice _device;
 

@@ -13,7 +13,10 @@ internal sealed partial class UsbfsSession : IDisposable, IAsyncDisposable
     private readonly object gate = new();
     private readonly SafeFileHandle fd;
     private readonly HashSet<byte> claimed = [];
+    private readonly Dictionary<byte, UsbClaimedInterface> views = [];
     internal UsbDeviceDescriptor Descriptor { get; }
+    internal object Identity { get; } = new();
+    internal bool IsDisposed => Volatile.Read(ref disposing) || fd.IsClosed;
 
     private UsbfsSession(SafeFileHandle fd, UsbDeviceDescriptor descriptor, ReadControl read, InterfaceIo interfaceIo)
         => (this.fd, Descriptor, this.read, this.interfaceIo) = (fd, descriptor, read, interfaceIo);
@@ -67,6 +70,28 @@ internal sealed partial class UsbfsSession : IDisposable, IAsyncDisposable
         }
     }
 
+    internal UsbClaimedInterface ClaimView(byte number)
+    {
+        // Do not let the first async transfer freeze setup between CLAIM and
+        // endpoint discovery (including rollback on a short descriptor read).
+        lock (gate)
+        {
+            CheckOpen();
+            if (views.TryGetValue(number, out var view)) return view;
+            Claim(number);
+            try
+            {
+                LoadEndpoints(number);
+                return views[number] = new(this, number);
+            }
+            catch
+            {
+                Release(number);
+                throw;
+            }
+        }
+    }
+
     internal void Claim(byte number)
     {
         lock (gate)
@@ -86,6 +111,7 @@ internal sealed partial class UsbfsSession : IDisposable, IAsyncDisposable
             if (!claimed.Contains(number)) throw new InvalidOperationException("Interface not claimed in this session.");
             interfaceIo(fd, false, number);
             claimed.Remove(number);
+            views.Remove(number);
             activeEndpoints.Remove(number);
             configurations.Remove(number);
         }
@@ -98,7 +124,11 @@ internal sealed partial class UsbfsSession : IDisposable, IAsyncDisposable
         catch { /* Finalizer: the owner will observe a broken eventfd. */ }
     }
 
-    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+    public void Dispose()
+    {
+        if (InUnpin) throw new InvalidOperationException("Use DisposeAsync without blocking inside Unpin.");
+        DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
 
     private Task? closeTask;
 
@@ -111,6 +141,7 @@ internal sealed partial class UsbfsSession : IDisposable, IAsyncDisposable
             if (asyncQueue is { } queue)
             {
                 Task stopped = queue.Stop();
+                if (custom is { Count: > 0 }) stopped = Task.WhenAll(stopped, CustomDrain(null));
                 closeTask = changeTask is { IsCompleted: false } active
                     ? FinishClose(stopped, active) : stopped;
             }

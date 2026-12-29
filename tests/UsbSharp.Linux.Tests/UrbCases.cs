@@ -1,3 +1,4 @@
+using UsbSharp;
 using System.Collections.Concurrent;
 using UsbSharp.Linux;
 
@@ -65,6 +66,13 @@ internal static class UrbCases
             port.Complete(c, -32, 1);
             Check((await ExpectUsb(partial, 32)).BytesTransferred == 1 && dest[0] == 41, "partial control read and status");
 
+            byte[] packet = [0xcc, 0xcc, 0xcc, 0xcc];
+            var slice = queue.SubmitMemory(3, 0x82, packet.AsMemory(1, 2), 2, -1, default);
+            nint ptr = port.Submissions.Take(Guard);
+            port.SetPipeByte(ptr, 42);
+            port.Complete(ptr, -71, 1);
+            Check((await ExpectUsb(slice, 71)) is { Error: UsbError.TransferFailed, PipeId: 0x82, BytesTransferred: 1 } &&
+                packet.AsSpan().SequenceEqual(new byte[] { 0xcc, 42, 0xcc, 0xcc }), "slice offset, guard and partial count");
             var zero = queue.Submit(3, 1, [], 0, -1, default);
             port.Complete(port.Submissions.Take(Guard), 0, 0);
             Check(await zero.WaitAsync(Guard) == 0, "real zero length request");
@@ -95,7 +103,7 @@ internal static class UrbCases
             nint address = port.Submissions.Take(Guard);
             port.ReadBeforeClose = address;
             port.Disconnect(); // no terminal pointer can be reaped; last close must precede release
-            await ExpectUsb(lost, 19);
+            await ExpectDisconnect(lost);
             await queue.Stop().WaitAsync(Guard);
             Check(port.CloseCount == 1 && port.ReadBeforeClose == 0, "fallback close was invoked with the URB still alive");
         }
@@ -207,7 +215,7 @@ internal static class UrbCases
             port.Complete(first, 0, 4);
             await changeAfterReap.WaitAsync(Guard);
             Check(await one == 4, "success lost to setting change");
-            await ExpectUsb(queue.ChangeInterface(0, () => throw new UsbfsException("SET_INTERFACE", 32)), 32);
+            await ExpectUsb(queue.ChangeInterface(0, () => throw UsbException.LinuxError("SET_INTERFACE", 32)), 32);
             await queue.ChangeInterface(0, () => { }).WaitAsync(Guard);
 
             var last = queue.Submit(1, 0x85, new byte[8], 8, -1, default, interfaceNumber: 0);
@@ -254,8 +262,8 @@ internal static class UrbCases
             var changing = queue.ChangeInterface(0, () => applied++);
             Check(port.Discards.Take(Guard) == address, "disconnect discard");
             port.Disconnect();
-            await ExpectUsb(changing, 19);
-            await ExpectUsb(lost, 19);
+            await ExpectDisconnect(changing);
+            await ExpectDisconnect(lost);
             Check(applied == 0 && port.CloseCount == 1, "setter suppressed on disconnect");
         }
         finally { await queue.Stop().WaitAsync(Guard); }
@@ -265,13 +273,21 @@ internal static class UrbCases
     private static async Task ExpectChange(Task task)
     {
         try { await task.WaitAsync(Guard); throw new Exception("missing interface change error"); }
-        catch (UsbfsInterfaceChangedException) { }
+        catch (UsbException ex) when (ex.Error == UsbError.InterfaceChanged) { }
     }
 
-    private static async Task<UsbfsException> ExpectUsb(Task task, int errno)
+    private static async Task ExpectDisconnect(Task task)
     {
         try { await task.WaitAsync(Guard); }
-        catch (UsbfsException ex) when (ex.Errno == errno) { return ex; }
+        catch (UsbException ex) when (ex.Error == UsbError.DeviceDisconnected &&
+            ex.NativeErrorSource == UsbNativeErrorSource.None && ex.NativeErrorCode == 0) { return; }
+        throw new Exception("expected disconnect without fabricated errno");
+    }
+
+    private static async Task<UsbException> ExpectUsb(Task task, int errno)
+    {
+        try { await task.WaitAsync(Guard); }
+        catch (UsbException ex) when (ex.NativeErrorCode == errno) { return ex; }
         throw new Exception($"expected errno {errno}");
     }
 
@@ -290,14 +306,14 @@ internal static class UrbCases
         public void Submit(nint address)
         {
             BeforeSubmit?.Invoke();
-            if (FailSubmit) throw new UsbfsException("fake submit", 12);
+            if (FailSubmit) throw UsbException.LinuxError("fake submit", 12);
             Submissions.Add(address);
         }
         public void Discard(nint address)
         {
             bool race = RaceDiscard;
             Discards.Add(address);
-            if (race) throw new UsbfsException("fake discard", 22);
+            if (race) throw UsbException.LinuxError("fake discard", 22);
         }
         public nint Reap() => ready.TryDequeue(out nint address) ? address : 0;
         public bool Wait(int milliseconds) { signal.WaitOne(milliseconds); return disconnected; }
@@ -308,6 +324,12 @@ internal static class UrbCases
             var urb = (UsbfsUrb*)address;
             urb->Status = status; urb->ActualLength = count;
             ready.Enqueue(address); Wake();
+        }
+        internal unsafe void SetPipeByte(nint address, byte value)
+        {
+            var urb = (UsbfsUrb*)address;
+            Check(urb->BufferLength == 2, "slice transfer length");
+            *(byte*)urb->Buffer = value;
         }
         internal unsafe void SetControlByte(nint address, byte value) => ((byte*)((UsbfsUrb*)address)->Buffer)[8] = value;
         public unsafe void CloseDevice()

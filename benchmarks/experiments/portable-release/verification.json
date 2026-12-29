@@ -1,0 +1,88 @@
+{
+  "net11.0 Windows default": [
+    "GET_DESCRIPTOR 18 B, iProduct descriptor=4 control=2",
+    "UsbSharp=3CC7DE43A39DF13B995042E69C922C4046D3B41EDCCBA812DC7902F15B8A7E1F OS=Win32NT",
+    "Windows completion: events",
+    "Firmware AUS 2.0.3 (386297c Dec  3 2026 10:50:42)",
+    "PASS portable depth 4: third canceled with original token, slots 1/2/4 verified",
+    "PASS custom memory: pre-cancel, Pin cancellation, original token, short read, OUT, control, Unpin close",
+    "PASS portable consumer 34b7:6877 interface=1 setting=0 transfers=32 verified replies"
+  ],
+  "net11.0 Windows iocp": [
+    "GET_DESCRIPTOR 18 B, iProduct descriptor=4 control=2",
+    "UsbSharp=3CC7DE43A39DF13B995042E69C922C4046D3B41EDCCBA812DC7902F15B8A7E1F OS=Win32NT",
+    "Windows completion: IOCP",
+    "Firmware AUS 2.0.3 (386297c Dec  3 2026 10:50:42)",
+    "PASS portable depth 4: third canceled with original token, slots 1/2/4 verified",
+    "PASS custom memory: pre-cancel, Pin cancellation, original token, short read, OUT, control, Unpin close",
+    "PASS portable consumer 34b7:6877 interface=1 setting=0 transfers=32 verified replies"
+  ],
+  "net11.0-windows Windows default": [
+    "GET_DESCRIPTOR 18 B, iProduct descriptor=4 control=2",
+    "UsbSharp=ADBF6FD3E76D910596A868D9CFF8618F1EEF94C3AC32DB3CAECFC1933554A13B OS=Win32NT",
+    "Windows completion: events",
+    "Firmware AUS 2.0.3 (386297c Dec  3 2026 10:50:42)",
+    "PASS portable depth 4: third canceled with original token, slots 1/2/4 verified",
+    "PASS custom memory: pre-cancel, Pin cancellation, original token, short read, OUT, control, Unpin close",
+    "PASS portable consumer 34b7:6877 interface=1 setting=0 transfers=32 verified replies"
+  ],
+  "net11.0-windows Windows iocp": [
+    "GET_DESCRIPTOR 18 B, iProduct descriptor=4 control=2",
+    "UsbSharp=ADBF6FD3E76D910596A868D9CFF8618F1EEF94C3AC32DB3CAECFC1933554A13B OS=Win32NT",
+    "Windows completion: IOCP",
+    "Firmware AUS 2.0.3 (386297c Dec  3 2026 10:50:42)",
+    "PASS portable depth 4: third canceled with original token, slots 1/2/4 verified",
+    "PASS custom memory: pre-cancel, Pin cancellation, original token, short read, OUT, control, Unpin close",
+    "PASS portable consumer 34b7:6877 interface=1 setting=0 transfers=32 verified replies"
+  ],
+  "net11.0 Ubuntu": [
+    "GET_DESCRIPTOR 18 B, iProduct descriptor=2 control=2",
+    "UsbSharp=3CC7DE43A39DF13B995042E69C922C4046D3B41EDCCBA812DC7902F15B8A7E1F OS=Unix",
+    "Firmware AUD 2.0.1 (0276bdb Dec  3 2026 17:09:41)",
+    "PASS portable depth 4: third canceled with original token, slots 1/2/4 verified",
+    "PASS custom memory: pre-cancel, Pin cancellation, original token, short read, OUT, control, Unpin close",
+    "PASS portable consumer 34b7:6632 interface=1 setting=0 transfers=32 verified replies"
+  ],
+  "net11.0 KVM": [
+    "PASS alt=7 descriptor, invalid setting and stale snapshot checks",
+    "PASS alt=7 interrupt cancellation, deadline and setup guard",
+    "PASS alt=7 cancel third, ordered interrupt reads 1/2/4",
+    "PASS alt=7 65 interrupt OUT/IN echoes including zero, short and full packets after EP0 stall",
+    "PASS alt=7 silent interrupt drain",
+    "PASS alt=0 descriptor, invalid setting and stale snapshot checks",
+    "PASS alt=0 interrupt cancellation, deadline and setup guard",
+    "PASS alt=0 cancel third, ordered interrupt reads 1/2/4",
+    "PASS alt=0 65 interrupt OUT/IN echoes including zero, short and full packets after EP0 stall",
+    "PASS alt=0 silent interrupt drain",
+    "PASS runtime SET_INTERFACE: 16 switches, 64 reads drained, 16 unaffected reads, 48 new echoes",
+    "PASS rejected native SET_INTERFACE invalidated old endpoints, retry confirmed setting 7",
+    "PASS USB and eventfd counts returned to baseline",
+    "PASS gadget-l2",
+    "GET_DESCRIPTOR 18 B, iProduct descriptor=0 control=0",
+    "UsbSharp=3CC7DE43A39DF13B995042E69C922C4046D3B41EDCCBA812DC7902F15B8A7E1F OS=Unix",
+    "PASS portable error classification and custom memory during setting change",
+    "PASS portable consumer f055:1102 interface=0 setting=7 transfers=3 verified replies",
+    "PASS UsbSharp usbfs gadget guest"
+  ],
+  "linux regression": [
+    "PASS Linux C headers vs managed ABI: control, URB, pollfd, ioctl requests and event flags",
+    "PASS sysfs snapshots and libc ENOENT, ENOTTY, EACCES",
+    "PASS GET_VERSION identity: 6877/AUS, 6632/AUD, rejected swapped PIDs",
+    "PASS error mapping, operation-dependent ENOENT and partial progress",
+    "PASS injected controls: address reuse, config value != index, nonzero interface, short reply, busy/retry, repeated lookup, changed descriptor, claim lifetime",
+    "PASS injected four-read disconnect: status mapping, array collection, old-token isolation",
+    "PASS runtime setting: backlog, drain/reap, unrelated interface, late success, switch failure, close and disconnect",
+    "PASS URB injected: discard/reap, success racing cancel, submit error, deadline, short/partial/zero completions, close and disconnect"
+  ],
+  "x64": [
+    "RESULT 349/349; X64; .NET 11.0.0"
+  ],
+  "x86": [
+    "RESULT 349/349; X86; .NET 11.0.0"
+  ],
+  "sha256": {
+    "lib/net11.0-windows7.0/UsbSharp.dll": "adbf6fd3e76d910596a868d9cff8618f1eef94c3ac32db3caecfc1933554a13b",
+    "lib/net11.0/UsbSharp.dll": "3cc7de43a39df13b995042e69c922c4046d3b41edccba812dc7902f15b8a7e1f",
+    "UsbSharp.0.2.0-preview.1.nupkg": "76e91cdc391878891f374b8a6bb632570dbcc7617f11de8cf643b78955bc2e68"
+  }
+}

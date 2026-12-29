@@ -2,6 +2,11 @@ using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
 using UsbSharp.Interop;
+#if !WINDOWS
+using WinUsbOwner = UsbSharp.WinUsb.UsbDevice;
+#else
+using WinUsbOwner = UsbSharp.UsbDevice;
+#endif
 
 namespace UsbSharp.Transfers;
 
@@ -27,15 +32,16 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
     private PortOperation? _lease;
     private readonly string _operation;
     private readonly byte? _pipeId;
-    private readonly UsbDevice? _unpinOwner;
+    private readonly WinUsbOwner? _unpinOwner;
     private MemoryHandle _pin;
     private NativeOverlapped* _overlapped;
     private State _state;
 
-    internal OverlappedRequest(ReadOnlyMemory<byte> buffer, string operation, byte? pipeId = null, UsbDevice? owner = null,
+    internal OverlappedRequest(ReadOnlyMemory<byte> buffer, string operation, byte? pipeId = null, WinUsbOwner? owner = null,
         PipeEventPool? pool = null, PipeCompletionPort? port = null)
         : base(port is not null ? TaskCreationOptions.None : TaskCreationOptions.RunContinuationsAsynchronously)
     {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         ArgumentException.ThrowIfNullOrWhiteSpace(operation);
         _length = buffer.Length;
         _operation = operation;
@@ -199,7 +205,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
             Exception? failure = !success
                 ? new UsbException("WinUsb_GetOverlappedResult", error, _pipeId)
                 {
-                    ReportedReadBytes = error == NativeConstants.ERROR_SEM_TIMEOUT && _operation == "WinUsb_ReadPipe" &&
+                    BytesTransferred = error == NativeConstants.ERROR_SEM_TIMEOUT && _operation == "WinUsb_ReadPipe" &&
                         count > 0 && count <= _length ? (int)count : null
                 }
                 : count > (uint)_length ? new InvalidDataException("异步传输完成长度超过缓冲区。") : null;
@@ -266,9 +272,12 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
         StopNotifications();
         try { ReleaseResources(); }
         catch (Exception exception) { failure ??= exception; }
+        if (failure is UsbException { NativeErrorCode: NativeConstants.ERROR_OPERATION_ABORTED } aborted)
+        {
+            if (_cancelAccepted) failure = new OperationCanceledException("本次管道传输已取消。", failure, _token);
+            else if (IsChangingInterface) failure = aborted.AsInterfaceChange();
+        }
         OnReleased();
-        if (_cancelAccepted && failure is UsbException { NativeErrorCode: NativeConstants.ERROR_OPERATION_ABORTED })
-            failure = new OperationCanceledException("本次管道传输已取消。", failure, _token);
         return failure ?? _coordinationFailure;
     }
 
@@ -288,6 +297,7 @@ internal unsafe partial class OverlappedRequest : TaskCompletionSource<int>, IDi
     }
 
     // 登记过的设备请求在解除固定后退出排空计数。
+    protected virtual bool IsChangingInterface => false;
     protected virtual void OnReleased() { }
     protected virtual void ReturnPortArray() { }
 

@@ -1,3 +1,4 @@
+using UsbSharp;
 using UsbSharp.Descriptors;
 using UsbSharp.Linux;
 
@@ -52,7 +53,7 @@ internal static class BoardUrbCases
             foreach (var task in pending)
             {
                 try { await task.WaitAsync(Guard); throw new InvalidOperationException("Pending URB succeeded after detach"); }
-                catch (UsbfsException ex) when (ex.Errno is 19 or 108 or 71 or 104 or 2) { Console.WriteLine($"disconnect completion errno={ex.Errno}"); }
+                catch (UsbException ex) when (ex.Error == UsbError.DeviceDisconnected || ex.NativeErrorCode is 71 or 104 or 2) { Console.WriteLine($"disconnect completion errno={ex.NativeErrorCode}"); }
             }
             await session.DisposeAsync().AsTask().WaitAsync(Guard);
             Console.WriteLine("PASS detach with four in-flight reads and bounded close");

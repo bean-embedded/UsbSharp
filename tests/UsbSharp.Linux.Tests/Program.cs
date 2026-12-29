@@ -1,3 +1,4 @@
+using UsbSharp;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -55,7 +56,7 @@ if (args is ["verify", var abi])
         void Error(string path, int errno)
         {
             try { using var ignored = UsbfsSession.Open(snapshot with { Node = path }); }
-            catch (UsbfsException ex) when (ex.Errno == errno) { return; }
+            catch (UsbException ex) when (ex.NativeErrorCode == errno) { return; }
             throw new Exception($"Expected errno {errno}");
         }
         Error(Path.Combine(temp, "absent"), 2); // ENOENT
@@ -68,6 +69,19 @@ if (args is ["verify", var abi])
     }
     finally { Directory.Delete(temp, recursive: true); }
     BoardUrbCases.VerifyVersions();
+    foreach (var (errno, error) in new[] { (13, UsbError.AccessDenied), (16, UsbError.InterfaceBusy),
+             (19, UsbError.DeviceDisconnected), (108, UsbError.DeviceDisconnected), (71, UsbError.TransferFailed),
+             (32, UsbError.Stall), (75, UsbError.Overflow), (110, UsbError.Timeout), (45678, UsbError.Unknown) })
+    {
+        var ex = UsbException.LinuxError("usbfs URB completion", errno, 0x82, 7);
+        Check(ex.Error == error && ex.NativeErrorSource == UsbNativeErrorSource.LinuxErrno &&
+            ex.NativeErrorCode == errno && ex.BytesTransferred == 7 && ex.PipeId == 0x82, $"errno mapping {errno}");
+    }
+    Check(UsbException.LinuxError("open", 2).Error == UsbError.DeviceNotFound &&
+          UsbException.LinuxError("usbfs URB completion", 2).Error != UsbError.DeviceNotFound, "ENOENT context");
+    Check(new UsbException("WinUsb_ReadPipe", 121, 0x82) is { Error: UsbError.Timeout,
+        NativeErrorSource: UsbNativeErrorSource.Win32, BytesTransferred: null }, "Win32 timeout");
+    Console.WriteLine("PASS error mapping, operation-dependent ENOENT and partial progress");
     SessionCases.Run();
     await UrbCases.Run();
     return 0;
