@@ -58,7 +58,10 @@ internal sealed class UsbfsUrbQueue
             // borrowed buffer in the queue after its caller observes an exception.
             try
             {
-                port.Wake();
+                // The owner can block only after observing an empty queue under
+                // this gate. Hitting the submission budget forces a zero-time
+                // poll. Cancellation, change and stop still wake independently.
+                if (queued.Count == 0) port.Wake();
                 queued.Enqueue(item);
             }
             catch { item.Registration.Unregister(); throw; }
