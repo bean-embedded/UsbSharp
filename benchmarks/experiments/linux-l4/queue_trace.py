@@ -45,11 +45,11 @@ def count_calls(lines):
     return dict(**calls, addresses=len(addresses))
 
 
-def trace(label, bus, addr, digest):
+def trace(label, bus, addr, digest, roots=ROOTS):
     with tempfile.TemporaryDirectory() as tmp:
         file = Path(tmp)/'trace'
         cmd = ['strace', '-f', '-qq', '-yy', '-e', 'trace=ioctl,poll,read,write,futex', '-o', file,
-               'dotnet', ROOTS[label]/'LinuxPerf.dll', 'query', str(bus), str(addr), '256', '1792', '0']
+               'dotnet', roots[label]/'LinuxPerf.dll', 'query', str(bus), str(addr), '256', '1792', '0']
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=True, timeout=45)
         warm, first, hot, drain = map(json.loads, proc.stdout.splitlines())
         require([warm['count'],hot['count'],first['canceled'],drain['canceled']] == [256,1792,1,1],

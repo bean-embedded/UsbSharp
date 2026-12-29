@@ -9,7 +9,7 @@ COUNTS = {'query': (8192, 24576), 'can': (7000, 28000)}
 SWITCH = 'UsbSharp.Linux.ExperimentalDirectSubmit'
 
 
-def binaries(root='direct', app='LinuxPerf', labels='AQD'):
+def binaries(root='direct', app='LinuxPerf', labels='AQD', original=True):
     hashes = {}
     configs = []
     for label in labels:
@@ -28,7 +28,7 @@ def binaries(root='direct', app='LinuxPerf', labels='AQD'):
         hashes[label] = sha(folder/'UsbSharp.dll')
     require(all(cfg == configs[0] for cfg in configs), 'host mismatch')
     require(hashes['Q'] == hashes['D'] and hashes.get('A') != hashes['D'], 'wrong library')
-    if app == 'LinuxPerf':
+    if app == 'LinuxPerf' and original:
         require(hashes['LinuxPerf.dll'] == sha(BIN/'LinuxPerf.dll'), 'wrong original caller')
     return hashes
 

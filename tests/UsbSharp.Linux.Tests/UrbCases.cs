@@ -98,6 +98,7 @@ internal static class UrbCases
         await QueueReuse();
         await BurstWake();
         await DirectCases();
+        await CloseDuringDirectSubmit();
         port = new Port();
         queue = new UsbfsUrbQueue(port);
         try
@@ -124,6 +125,39 @@ internal static class UrbCases
         }
         finally { await queue.Stop().WaitAsync(Guard); }
         Console.WriteLine("PASS URB injected: discard/reap, success racing cancel, submit error, deadline, short/partial/zero completions, close and disconnect");
+    }
+
+    private static async Task CloseDuringDirectSubmit()
+    {
+        var port = new Port();
+        var queue = new UsbfsUrbQueue(port, direct: true);
+        using var accepted = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        using var stopping = new ManualResetEventSlim();
+        port.OnSubmit = _ =>
+        {
+            accepted.Set();
+            Check(resume.Wait(Guard), "submit ioctl blocked");
+            Check(port.CloseCount == 0, "device closed inside submit");
+        };
+        try
+        {
+            var pending = Task.Run(() => queue.Submit(3, 0x81, new byte[4], 4, -1, default));
+            Check(accepted.Wait(Guard), "missing direct submit");
+            var id = port.Submissions.Take(Guard);
+            var close = Task.Run(() => { stopping.Set(); return queue.Stop(); });
+            Check(stopping.Wait(Guard) && !close.IsCompleted, "close while submitting");
+            resume.Set();
+            Check(port.Discards.Take(Guard) == id && !pending.IsCompleted && !close.IsCompleted,
+                "direct close must drain accepted request");
+            port.Complete(id, -104, 0);
+            try { await pending.WaitAsync(Guard); throw new Exception("missing close"); }
+            catch (ObjectDisposedException) { }
+            await close.WaitAsync(Guard);
+            Check(port.CloseCount == 1 && CachedAddresses(queue).Count == 0, "direct final close");
+        }
+        finally { resume.Set(); await queue.Stop().WaitAsync(Guard); }
+        Console.WriteLine("PASS direct close waits for outstanding submit and final reap");
     }
 
     private static async Task DirectCases()
