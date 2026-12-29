@@ -78,7 +78,7 @@ internal sealed class UsbfsUrbQueue
             try
             {
                 if (stopping) receipt.Publish(0, fault ?? new ObjectDisposedException(nameof(UsbfsUrbQueue)));
-                else if (token.IsCancellationRequested) receipt.Publish(0, new OperationCanceledException(token));
+                else if (token.IsCancellationRequested) receipt.Cancel(token);
                 else if (buffer.IsEmpty && (endpoint & 0x80) != 0) receipt.Publish(0);
                 else
                 {
@@ -334,7 +334,10 @@ internal sealed class UsbfsUrbQueue
 
         internal void SetCanceled(CancellationToken token, OperationCanceledException? error = null)
         {
-            if (task is null) receipt.Publish(0, error ?? new OperationCanceledException(token));
+            // Keep cancellation metadata on partial transfers. For a zero-byte
+            // cancellation defer constructing the exception until consumption.
+            if (task is null && error is null) receipt.Cancel(token);
+            else if (task is null) receipt.Publish(0, error);
             else if (error is null) task.SetCanceled(token);
             else
             {

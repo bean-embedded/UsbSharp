@@ -17,10 +17,11 @@ var slots = data.Select(_ => new PipeSlot(device)).ToArray();
 byte[] configuration = new byte[1];
 using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));
 long[] elapsed = new long[128];
+long[] consumed = new long[elapsed.Length];
 #if FIXED_STUDY
 var consumer = new Consumer(device);
 await consumer.Run(Measure);
-Console.WriteLine(JsonSerializer.Serialize(new { depth, warmup = 16, ns = elapsed, mode = consumer.Mode, tid = consumer.Tid }));
+Console.WriteLine(JsonSerializer.Serialize(new { depth, warmup = 16, ns = elapsed, consumed, mode = consumer.Mode, tid = consumer.Tid }));
 #else
 await Measure();
 Console.WriteLine(JsonSerializer.Serialize(new { depth, warmup = 16, ns = elapsed }));
@@ -63,6 +64,11 @@ async Task Measure()
             try { task.Take(); throw new IOException("Expected cancellation"); }
             catch (OperationCanceledException ex) when (ex.CancellationToken == cancellation.Token) { }
         }
-        if (round >= 0) elapsed[round] = ns;
+        long throughTake = Stopwatch.GetTimestamp() - start;
+        if (round >= 0)
+        {
+            elapsed[round] = ns;
+            consumed[round] = throughTake;
+        }
     }
 }

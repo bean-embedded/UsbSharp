@@ -11,6 +11,7 @@ internal sealed class UsbfsResultSlot
     private bool occupied;
     private int count;
     private Exception? error;
+    private CancellationToken canceled;
 
     internal UsbfsReceipt Reserve()
     {
@@ -32,7 +33,7 @@ internal sealed class UsbfsResultSlot
         return false;
     }
 
-    internal void Publish(long generation, int bytes, Exception? failure)
+    internal void Publish(long generation, int bytes, Exception? failure, CancellationToken cancellation = default)
     {
         lock (gate)
         {
@@ -40,23 +41,31 @@ internal sealed class UsbfsResultSlot
                 throw new InvalidOperationException("Invalid or duplicate completion.");
             count = bytes;
             error = failure;
+            canceled = cancellation;
             Volatile.Write(ref completed, generation);
         }
     }
 
     internal int Take(long generation)
     {
+        int bytes;
+        Exception? failure;
+        CancellationToken cancellation;
         lock (gate)
         {
             if (!occupied || generation != issued || completed != generation)
                 throw new InvalidOperationException("Receipt is stale or still pending.");
-            var failure = error;
+            bytes = count;
+            failure = error;
+            cancellation = canceled;
+            canceled = default;
             error = null;
             occupied = false;
             Volatile.Write(ref completed, -generation);
-            if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
-            return count;
         }
+        if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        cancellation.ThrowIfCancellationRequested();
+        return bytes;
     }
 }
 
@@ -65,4 +74,5 @@ internal readonly struct UsbfsReceipt(UsbfsResultSlot slot, long generation)
     internal bool IsCompleted => slot.IsReady(generation);
     internal int GetResult() => slot.Take(generation);
     internal void Publish(int count, Exception? error = null) => slot.Publish(generation, count, error);
+    internal void Cancel(CancellationToken token) => slot.Publish(generation, 0, null, token);
 }

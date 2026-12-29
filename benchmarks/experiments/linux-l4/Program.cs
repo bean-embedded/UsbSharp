@@ -63,6 +63,7 @@ async Task Measure()
             try { task.Take(); throw new IOException("Expected cancellation"); }
             catch (OperationCanceledException ex) { Check(ex.CancellationToken == stop.Token); }
         }
+        long consumedNs = Now() - start;
         long idleNs = 0, idleWallNs = 0;
         if (pass == 1)
         {
@@ -86,7 +87,7 @@ async Task Measure()
             }
             catch (OperationCanceledException ex) when (ex.CancellationToken == idle.Token) { }
         }
-        Console.WriteLine(JsonSerializer.Serialize(new { drainNs, pending = pending.Length, canceled = pending.Length,
+        Console.WriteLine(JsonSerializer.Serialize(new { drainNs, consumedNs, pending = pending.Length, canceled = pending.Length,
             late = 0, idleNs, idleWallNs }));
     }
 }
