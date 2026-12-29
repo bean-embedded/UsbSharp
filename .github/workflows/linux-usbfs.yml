@@ -15,5 +15,8 @@ jobs:
         run: |
           cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsyntax-only native.c
           dotnet build -c Release -warnaserror -p:RestoreSources="$GITHUB_WORKSPACE/artifacts/packages"
+          dotnet build ../linux-l4-cancel/Drain.csproj -c Release -warnaserror -p:RestoreSources="$GITHUB_WORKSPACE/artifacts/packages"
           python3 -B report.py
           python3 -BO test_report.py
+          python3 -B queue_report.py
+          python3 -BO test_queue.py

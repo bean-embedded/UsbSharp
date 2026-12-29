@@ -1,0 +1,42 @@
+using System.Diagnostics;
+using System.Text.Json;
+using UsbSharp;
+using UsbSharp.Discovery;
+
+if (!OperatingSystem.IsLinux() || args.Length != 2 || args[1] is not ("1" or "4") ||
+    Stopwatch.Frequency != 1_000_000_000) return 2;
+var match = UsbDiscovery.Find(0x34b7, 0x6632).Single();
+if (match.DevicePath != args[0]) throw new IOException("Device moved");
+await using var device = match.Open();
+int depth = int.Parse(args[1]);
+var pipe = device.ClaimInterface(depth == 1 ? (byte)1 : (byte)2).QueryActiveEndpoints()
+    .Single(e => e.PipeId == (depth == 1 ? 0x82 : 0x81));
+var data = Enumerable.Range(0, depth).Select(_ => new byte[depth == 1 ? 512 : 4096]).ToArray();
+var tasks = new Task<int>[depth];
+byte[] configuration = new byte[1];
+using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+long[] elapsed = new long[128];
+for (int round = -16; round < elapsed.Length; round++)
+{
+    using var cancellation = new CancellationTokenSource();
+    for (int i = 0; i < depth; i++) tasks[i] = device.ReadAsync(pipe, data[i], cancellation.Token);
+    // Ordered after every IN submission. No CAN configuration or frame traffic.
+    if (await device.ControlReadAsync(UsbRequestType.Standard, UsbRequestRecipient.Device, 8,
+            0, 0, configuration, guard.Token) != 1 || configuration[0] != 1)
+        throw new IOException("GET_CONFIGURATION failed");
+    await Task.Delay(10, guard.Token);
+    if (tasks.Any(t => t.IsCompleted)) throw new IOException("IN was not silent");
+    long start = Stopwatch.GetTimestamp();
+    cancellation.Cancel();
+    await ((Task)Task.WhenAll(tasks)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+    long ns = Stopwatch.GetTimestamp() - start;
+    foreach (var task in tasks)
+    {
+        if (!task.IsCanceled) throw new IOException("Expected canceled task");
+        try { await task; }
+        catch (OperationCanceledException ex) when (ex.CancellationToken == cancellation.Token) { }
+    }
+    if (round >= 0) elapsed[round] = ns;
+}
+Console.WriteLine(JsonSerializer.Serialize(new { depth, warmup = 16, ns = elapsed }));
+return 0;
