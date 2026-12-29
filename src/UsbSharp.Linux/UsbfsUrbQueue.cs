@@ -56,34 +56,74 @@ internal sealed class UsbfsUrbQueue
         {
             if (stopping) return Task.FromException<int>(fault ?? new ObjectDisposedException(nameof(UsbfsUrbQueue)));
             if (token.IsCancellationRequested) return Task.FromCanceled<int>(token);
-            if (change is { } active && interfaceNumber == active.Number)
-                throw new InvalidOperationException("Interface setting change in progress.");
+            CheckChange(interfaceNumber);
             var completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var item = spare.TryPop(out var cached) ? cached : new Request(this);
-            // During a change, defer other interfaces to the owner. Don't let a
-            // later direct submission overtake a deferred one.
-            bool submitHere = direct && change is null && queued.Count == 0;
-            try
-            {
-                item.Bind(completion, type, endpoint, data, payloadLength,
-                    timeoutMs < 0 ? long.MaxValue : Environment.TickCount64 + timeoutMs, token,
-                    controlDestination, interfaceNumber, pinnedAddress);
-                // A finite deadline can shorten an existing poll. Signal before
-                // committing the URB so a failed wake cannot strand a live buffer.
-                if (submitHere)
-                {
-                    if (timeoutMs >= 0) port.Wake();
-                }
-                else
-                {
-                    if (queued.Count == 0) port.Wake();
-                    queued.Enqueue(item);
-                }
-            }
-            catch { item.Retire(); throw; }
-            if (submitHere) Start(item, item.Stop(false, null));
+            Accept(new(completion, default), type, endpoint, data, payloadLength, timeoutMs, token,
+                controlDestination, interfaceNumber, pinnedAddress);
             return completion.Task;
         }
+    }
+
+    internal UsbfsReceipt SubmitReceipt(UsbfsResultSlot slot, byte type, byte endpoint, ReadOnlyMemory<byte> buffer,
+        int timeoutMs, CancellationToken token, byte interfaceNumber)
+    {
+        ArgumentNullException.ThrowIfNull(slot);
+        if (timeoutMs < -1) throw new ArgumentOutOfRangeException(nameof(timeoutMs));
+        lock (gate)
+        {
+            if (completionSignal is null || !direct)
+                throw new InvalidOperationException("Receipts require direct submission and a single consumer.");
+            CheckChange(interfaceNumber);
+            var receipt = slot.Reserve();
+            try
+            {
+                if (stopping) receipt.Publish(0, fault ?? new ObjectDisposedException(nameof(UsbfsUrbQueue)));
+                else if (token.IsCancellationRequested) receipt.Publish(0, new OperationCanceledException(token));
+                else if (buffer.IsEmpty && (endpoint & 0x80) != 0) receipt.Publish(0);
+                else
+                {
+                    Accept(new(null, receipt), type, endpoint, buffer, buffer.Length, timeoutMs, token,
+                        default, interfaceNumber, 0);
+                    return receipt;
+                }
+            }
+            catch (Exception ex) { receipt.Publish(0, ex); }
+            completionSignal.Notify();
+            return receipt;
+        }
+    }
+
+    private void CheckChange(byte? number)
+    {
+        if (change is { } active && number == active.Number)
+            throw new InvalidOperationException("Interface setting change in progress.");
+    }
+
+    // Under gate. Only failures before kernel ownership escape this method.
+    private void Accept(Completion completion, byte type, byte endpoint, ReadOnlyMemory<byte> data,
+        int payloadLength, int timeoutMs, CancellationToken token, Memory<byte> controlDestination,
+        byte? interfaceNumber, nint pinnedAddress)
+    {
+        var item = spare.TryPop(out var cached) ? cached : new Request(this);
+        // Don't overtake submissions deferred during a setting change.
+        bool submitHere = direct && change is null && queued.Count == 0;
+        try
+        {
+            item.Bind(completion, type, endpoint, data, payloadLength,
+                timeoutMs < 0 ? long.MaxValue : Environment.TickCount64 + timeoutMs, token,
+                controlDestination, interfaceNumber, pinnedAddress);
+            if (submitHere)
+            {
+                if (timeoutMs >= 0) port.Wake();
+            }
+            else
+            {
+                if (queued.Count == 0) port.Wake();
+                queued.Enqueue(item);
+            }
+        }
+        catch { item.Retire(); throw; }
+        if (submitHere) Start(item, item.Stop(false, null));
     }
 
     internal Task ChangeInterface(byte number, Action apply)
@@ -277,13 +317,41 @@ internal sealed class UsbfsUrbQueue
     private Request RemoveCompleted(nint address) => pending.Remove(address, out var item) ? item :
         throw new InvalidDataException("Unknown completed usbfs URB.");
 
+    // Detached before publication, so reuse of the request cannot alias a result.
+    private readonly struct Completion(TaskCompletionSource<int>? task, UsbfsReceipt receipt)
+    {
+        internal void SetResult(int count)
+        {
+            if (task is not null) task.SetResult(count);
+            else receipt.Publish(count);
+        }
+
+        internal void SetException(Exception error)
+        {
+            if (task is not null) task.SetException(error);
+            else receipt.Publish(0, error);
+        }
+
+        internal void SetCanceled(CancellationToken token, OperationCanceledException? error = null)
+        {
+            if (task is null) receipt.Publish(0, error ?? new OperationCanceledException(token));
+            else if (error is null) task.SetCanceled(token);
+            else
+            {
+                var builder = System.Runtime.CompilerServices.AsyncTaskMethodBuilder<int>.Create();
+                builder.SetException(error);
+                task.SetFromTask(builder.Task);
+            }
+        }
+    }
+
     private sealed unsafe class Request(UsbfsUrbQueue owner)
     {
         internal byte? InterfaceNumber;
         internal long Deadline;
         internal StopReason Discarded;
         internal nint Address;
-        private TaskCompletionSource<int>? completion;
+        private Completion completion;
         private byte type, endpoint;
         private ReadOnlyMemory<byte> data;
         private int payloadLength;
@@ -293,7 +361,7 @@ internal sealed class UsbfsUrbQueue
         private nint pinnedAddress;
         private MemoryHandle pin;
 
-        internal void Bind(TaskCompletionSource<int> source, byte type, byte endpoint, ReadOnlyMemory<byte> data,
+        internal void Bind(Completion source, byte type, byte endpoint, ReadOnlyMemory<byte> data,
             int payloadLength, long deadline, CancellationToken token, Memory<byte> controlDestination,
             byte? interfaceNumber, nint pinnedAddress)
         {
@@ -339,14 +407,14 @@ internal sealed class UsbfsUrbQueue
 
         // Only before successful SUBMIT, after matching REAP, or after the final fd close.
         // Publish through the detached source. Never access request fields after Retire.
-        internal TaskCompletionSource<int> Retire()
+        internal Completion Retire()
         {
-            var result = completion!;
+            var result = completion;
             registration.Unregister();
             pin.Dispose();
             pin = default;
             registration = default;
-            completion = null;
+            completion = default;
             token = default;
             controlDestination = default;
             data = default;
@@ -387,12 +455,7 @@ internal sealed class UsbfsUrbQueue
                 _ => new ObjectDisposedException(nameof(UsbfsUrbQueue))
             };
             if (bytesTransferred > 0) error.Data["BytesTransferred"] = bytesTransferred;
-            if (reason == StopReason.Cancel)
-            {
-                var builder = System.Runtime.CompilerServices.AsyncTaskMethodBuilder<int>.Create();
-                builder.SetException(error);
-                Retire().SetFromTask(builder.Task);
-            }
+            if (error is OperationCanceledException canceled) Retire().SetCanceled(canceled.CancellationToken, canceled);
             else Retire().SetException(error);
             signal?.Notify();
         }

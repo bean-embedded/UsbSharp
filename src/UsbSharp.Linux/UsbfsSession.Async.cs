@@ -199,6 +199,18 @@ internal sealed partial class UsbfsSession
         return SubmitCustom(number, endpoint, buffer, timeoutMs, token);
     }
 
+    internal UsbfsReceipt TransferReceipt(UsbfsResultSlot slot, byte number, UsbEndpointDescriptor endpoint,
+        ReadOnlyMemory<byte> buffer, CancellationToken token)
+    {
+        if (IsCustom(buffer)) throw new NotSupportedException("Use the Task API for custom memory.");
+        lock (gate)
+        {
+            byte type = ValidatePipe(number, endpoint);
+            if (completionSignal is null) throw new InvalidOperationException("Enable the completion signal first.");
+            return Queue().SubmitReceipt(slot, type, endpoint.Address, buffer, -1, token, number);
+        }
+    }
+
     internal Task<int> ControlAsync(byte requestType, byte request, ushort value, ushort index, byte[] buffer,
         int timeoutMs = -1, CancellationToken token = default)
     {

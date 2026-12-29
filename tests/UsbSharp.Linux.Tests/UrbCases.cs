@@ -100,6 +100,7 @@ internal static class UrbCases
         await DirectCases();
         await CloseDuringDirectSubmit();
         await FixedSignalCases();
+        await ReceiptCases();
         port = new Port();
         queue = new UsbfsUrbQueue(port);
         try
@@ -126,6 +127,108 @@ internal static class UrbCases
         }
         finally { await queue.Stop().WaitAsync(Guard); }
         Console.WriteLine("PASS URB injected: discard/reap, success racing cancel, submit error, deadline, short/partial/zero completions, close and disconnect");
+    }
+
+    private static async Task ReceiptCases()
+    {
+        var port = new Port();
+        var signal = new UsbfsCompletionSignal();
+        var queue = new UsbfsUrbQueue(port, direct: true, completionSignal: signal);
+        var slot = new UsbfsResultSlot();
+        UsbfsReceipt Submit(CancellationToken token = default, int timeoutMs = -1)
+            => queue.SubmitReceipt(slot, 3, 0x81, new byte[8], timeoutMs, token, 1);
+        static T Throws<T>(Action action) where T : Exception
+        {
+            try { action(); } catch (T error) { return error; }
+            throw new Exception($"Expected {typeof(T).Name}");
+        }
+        void Wait(UsbfsReceipt receipt)
+        {
+            while (!receipt.IsCompleted) Check(signal.Wait(5000), "missing receipt wake");
+        }
+
+        try
+        {
+            using var canceled = new CancellationTokenSource();
+            canceled.Cancel();
+            var skipped = Submit(canceled.Token);
+            Check(skipped.IsCompleted && port.Submissions.Count == 0, "pre-cancel submitted");
+            Check(Throws<OperationCanceledException>(() => skipped.GetResult()).CancellationToken == canceled.Token,
+                "pre-canceled token");
+            var empty = queue.SubmitReceipt(slot, 3, 0x81, default, -1, default, 1);
+            Check(empty.GetResult() == 0 && port.Submissions.Count == 0, "empty read");
+            port.FailWake = true;
+            var noWake = Submit(timeoutMs: 100);
+            port.FailWake = false;
+            Throws<IOException>(() => noWake.GetResult());
+            port.FailSubmit = true;
+            var rejected = Submit();
+            port.FailSubmit = false;
+            Check(Throws<UsbException>(() => rejected.GetResult()).NativeErrorCode == 12, "failed submit");
+            using var old = new CancellationTokenSource();
+            var first = Submit(old.Token);
+            var id = port.Submissions.Take(Guard);
+            Throws<InvalidOperationException>(() => first.GetResult());
+            Throws<InvalidOperationException>(() => Submit());
+            port.Complete(id, 0, 5);
+            Wait(first);
+            Throws<InvalidOperationException>(() => Submit());
+            var saved = first;
+            Check(first.GetResult() == 5, "wrong receipt length");
+            Throws<InvalidOperationException>(() => saved.GetResult());
+            using var stop = new CancellationTokenSource();
+            var second = Submit(stop.Token);
+            Check(port.Submissions.Take(Guard) == id, "native storage not reused");
+            old.Cancel();
+            Throws<InvalidOperationException>(() => _ = saved.IsCompleted);
+            Throws<InvalidOperationException>(() => saved.GetResult());
+            stop.Cancel();
+            Check(port.Discards.Take(Guard) == id && !second.IsCompleted, "discard granted early reuse");
+            Throws<InvalidOperationException>(() => Submit());
+            port.Complete(id, -104, 2);
+            Wait(second);
+            var cancel = Throws<OperationCanceledException>(() => second.GetResult());
+            Check(cancel.CancellationToken == stop.Token && cancel.Data["BytesTransferred"] is 2, "cancel progress");
+
+            byte[] guarded = [0xcc, 0xcc, 0xcc, 0xcc];
+            var slice = queue.SubmitReceipt(slot, 3, 0x81, guarded.AsMemory(1, 2), -1, default, 1);
+            id = port.Submissions.Take(Guard);
+            port.SetPipeByte(id, 42);
+            port.Complete(id, -71, 1);
+            Wait(slice);
+            var error = Throws<UsbException>(() => slice.GetResult());
+            Check(error.BytesTransferred == 1 && error.NativeErrorCode == 71 && error.PipeId == 0x81 &&
+                  guarded.AsSpan().SequenceEqual(new byte[] { 0xcc, 42, 0xcc, 0xcc }), "error and slice");
+            var timed = Submit(timeoutMs: 250);
+            id = port.Submissions.Take(Guard);
+            Check(port.Discards.Take(Guard) == id && !timed.IsCompleted, "deadline before reap");
+            port.Complete(id, -2, 0);
+            Wait(timed);
+            Throws<TimeoutException>(() => timed.GetResult());
+
+            var changing = Submit();
+            id = port.Submissions.Take(Guard);
+            var switched = queue.ChangeInterface(1, () => Check(changing.IsCompleted, "switch before retirement"));
+            Check(port.Discards.Take(Guard) == id, "change target");
+            port.Complete(id, -104, 0);
+            await switched.WaitAsync(Guard);
+            Check(Throws<UsbException>(() => changing.GetResult()).Error == UsbError.InterfaceChanged, "change result");
+            var held = Submit();
+            port.Complete(port.Submissions.Take(Guard), 0, 7);
+            Wait(held);
+            // Close can drain another operation without waiting for an already
+            // published result to be consumed. Neither receipt is a kernel handle.
+            var other = queue.SubmitReceipt(new(), 3, 0x82, new byte[4], -1, default, 2);
+            id = port.Submissions.Take(Guard);
+            var close = queue.Stop();
+            Check(port.Discards.Take(Guard) == id && !other.IsCompleted, "close before reap");
+            port.Complete(id, -104, 0);
+            await close.WaitAsync(Guard);
+            Check(held.GetResult() == 7, "held result after close");
+            Throws<ObjectDisposedException>(() => other.GetResult());
+        }
+        finally { await queue.Stop().WaitAsync(Guard); }
+        Console.WriteLine("PASS receipts: pending and held reuse, stale copies, progress, cancel, deadline, switch, close");
     }
 
     private static async Task FixedSignalCases()

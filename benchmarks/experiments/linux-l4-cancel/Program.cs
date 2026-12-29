@@ -12,7 +12,8 @@ int depth = int.Parse(args[1]);
 var pipe = device.ClaimInterface(depth == 1 ? (byte)1 : (byte)2).QueryActiveEndpoints()
     .Single(e => e.PipeId == (depth == 1 ? 0x82 : 0x81));
 var data = Enumerable.Range(0, depth).Select(_ => new byte[depth == 1 ? 512 : 4096]).ToArray();
-var tasks = new Task<int>[depth];
+var tasks = new PipeOperation[depth];
+var slots = data.Select(_ => new PipeSlot(device)).ToArray();
 byte[] configuration = new byte[1];
 using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));
 long[] elapsed = new long[128];
@@ -31,7 +32,7 @@ async Task Measure()
     for (int round = -16; round < elapsed.Length; round++)
     {
         using var cancellation = new CancellationTokenSource();
-        for (int i = 0; i < depth; i++) tasks[i] = device.ReadAsync(pipe, data[i], cancellation.Token);
+        for (int i = 0; i < depth; i++) tasks[i] = slots[i].Read(pipe, data[i], cancellation.Token);
         // Ordered after every IN submission. No CAN configuration or frame traffic.
         var barrier = device.ControlReadAsync(UsbRequestType.Standard, UsbRequestRecipient.Device, 8,
                 0, 0, configuration, guard.Token);
@@ -54,12 +55,12 @@ async Task Measure()
         if (consumer.Fixed) consumer.Drain(tasks);
         else
 #endif
-            await ((Task)Task.WhenAll(tasks)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await ((Task)Task.WhenAll(tasks.Select(op => op.Task))).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         long ns = Stopwatch.GetTimestamp() - start;
         foreach (var task in tasks)
         {
-            if (!task.IsCanceled) throw new IOException("Expected canceled task");
-            try { await task; }
+            if (!task.IsCompleted) throw new IOException("Expected canceled task");
+            try { task.Take(); throw new IOException("Expected cancellation"); }
             catch (OperationCanceledException ex) when (ex.CancellationToken == cancellation.Token) { }
         }
         if (round >= 0) elapsed[round] = ns;

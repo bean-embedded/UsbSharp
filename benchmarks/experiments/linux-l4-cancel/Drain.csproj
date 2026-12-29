@@ -15,6 +15,9 @@
     <AssemblyName>LinuxPerf</AssemblyName>
     <DefineConstants>$(DefineConstants);FIXED_STUDY</DefineConstants>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../linux-l4/PipeOperation.cs" Link="PipeOperation.cs" />
+  </ItemGroup>
   <ItemGroup Condition="'$(LinuxConsumerStudy)' == 'true'">
     <ProjectReference Include="../../../src/UsbSharp/UsbSharp/UsbSharp.csproj" />
     <Compile Include="../linux-l4/Consumer.cs" Link="Consumer.cs" />
