@@ -23,9 +23,45 @@ internal static class GadgetCases
         }
         await FixedCustomRead(snapshot);
         await RuntimeSwitches(snapshot);
+        await ReceiptSwitch(snapshot);
         Check(UsbDescriptors(snapshot.Node) == initialFds, "runtime switches left descriptors open");
         Console.WriteLine("PASS USB and eventfd counts returned to baseline");
         Console.WriteLine("PASS gadget-l2");
+    }
+
+    private static async Task ReceiptSwitch(UsbfsDeviceInfo snapshot)
+    {
+        AppContext.SetSwitch("UsbSharp.Linux.ExperimentalDirectSubmit", true);
+        await using var session = UsbfsSession.Open(snapshot);
+        session.Claim(0);
+        var old = session.LoadEndpoints(0, out byte setting).Single(e => (e.Address & 0x80) != 0);
+        var signal = session.EnableCompletionSignal();
+        var slot = new UsbfsResultSlot();
+        var request = session.TransferReceipt(slot, 0, old, new byte[old.MaxPacketSize], default);
+        byte[] actual = new byte[1];
+        Check(await session.ControlAsync(0x81, 10, 0, 0, actual, 2000).WaitAsync(Guard) == 1 &&
+            actual[0] == setting && !request.IsCompleted, "in-flight receipt");
+        byte target = setting == 0 ? (byte)7 : (byte)0;
+        await session.SetAlternateAsync(0, target).WaitAsync(Guard);
+        Check(request.IsCompleted, "setting change must retire the original URB");
+        try { request.GetResult(); throw new Exception("receipt survived change"); }
+        catch (UsbException error) when (error.Error == UsbError.InterfaceChanged) { }
+        Throws<ArgumentException>(() => session.TransferReceipt(slot, 0, old, new byte[8], default));
+        var current = session.LoadEndpoints(0);
+        var input = current.Single(e => (e.Address & 0x80) != 0);
+        var output = current.Single(e => (e.Address & 0x80) == 0);
+        Check(await session.ControlAsync(0x40, 0x5a, 3, target, [0xa5], 2000).WaitAsync(Guard) == 1, "arm echo");
+        var writeSlot = new UsbfsResultSlot();
+        for (byte i = 0; i < 3; i++)
+        {
+            byte[] reply = new byte[input.MaxPacketSize], message = [target, 0x31, i];
+            var next = session.TransferReceipt(slot, 0, input, reply, default);
+            var write = session.TransferReceipt(writeSlot, 0, output, message, default);
+            while (!next.IsCompleted || !write.IsCompleted) Check(signal.Wait(5000), "receipt echo wake");
+            Check(write.GetResult() == message.Length && next.GetResult() == message.Length &&
+                reply.AsSpan(0, message.Length).SequenceEqual(message), "receipt echo");
+        }
+        Console.WriteLine("PASS receipt interrupt switch, stale endpoint rejection and new setting echo");
     }
 
     private static async Task FixedCustomRead(UsbfsDeviceInfo snapshot)

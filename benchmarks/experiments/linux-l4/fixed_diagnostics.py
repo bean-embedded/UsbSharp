@@ -10,12 +10,12 @@ from fixed_study import ORDER, binaries
 from queue_trace import trace
 
 
-def drain(bus, node):
-    hashes = binaries('fixed-drain')
-    for group, order in enumerate(ORDER, 1):
+def drain(bus, node, root='fixed-drain', orders=ORDER, labels='ABC'):
+    hashes = binaries(root, labels=labels)
+    for group, order in enumerate(orders, 1):
         for depth in (1, 4):
             for label in order:
-                app = Path('fixed-drain')/label/'LinuxPerf.dll'
+                app = Path(root)/label/'LinuxPerf.dll'
                 result = json.loads(subprocess.check_output(
                     ['dotnet', app, f'/dev/bus/usb/{bus:03}/{node:03}', str(depth)], timeout=35, text=True))
                 require(result['depth'] == depth and result['mode'] == label and len(result['ns']) == 128,
