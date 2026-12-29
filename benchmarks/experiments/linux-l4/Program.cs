@@ -69,12 +69,21 @@ for (int pass = 0; pass < 2; pass++)
 async Task Query(int count, CancellationToken token)
 {
     byte[] data = buffers[0];
+#if THREAD_PROFILE
+    var before = ThreadProfile.Sample();
+#endif
     long memory = GC.GetTotalAllocatedBytes(true), cpu = Cpu(), wall = Now();
     for (int i = 0; i < count; i++)
     {
+#if THREAD_PROFILE
+        ThreadProfile.MarkCaller();
+#endif
         long start = Now();
         var read = device.ReadAsync(input, data, token);
         Check(await device.WriteAsync(output, request, token) == 7);
+#if THREAD_PROFILE
+        ThreadProfile.MarkCaller();
+#endif
         int n = await read;
         samples[i] = Now() - start;
         if (reference is null)
@@ -87,7 +96,11 @@ async Task Query(int count, CancellationToken token)
         }
         Check(data.AsSpan(0,n).SequenceEqual(reference));
     }
-    Report(count, count, count, 0, count * 49, count, Now() - wall, Cpu() - cpu, GC.GetTotalAllocatedBytes(true) - memory);
+    long elapsed = Now() - wall, used = Cpu() - cpu, alloc = GC.GetTotalAllocatedBytes(true) - memory;
+#if THREAD_PROFILE
+    ThreadProfile.End(before);
+#endif
+    Report(count, count, count, 0, count * 49, count, elapsed, used, alloc);
 }
 
 async Task Stream(int count, CancellationToken token, uint tag)
@@ -105,9 +118,15 @@ async Task Stream(int count, CancellationToken token, uint tag)
     for (int i = 0; i < 4; i++) Post(i);
     var report = device.ReadAsync(status!, packet, stop.Token);
     Task<int>? write = null;
+#if THREAD_PROFILE
+    var before = ThreadProfile.Sample();
+#endif
     long memory = GC.GetTotalAllocatedBytes(true), cpu = Cpu(), wall = Now();
     while (seen < count || batch != 0)
     {
+#if THREAD_PROFILE
+        ThreadProfile.MarkCaller();
+#endif
         if (reads[head].IsCompleted)
         {
             int length = await reads[head];
@@ -164,6 +183,9 @@ async Task Stream(int count, CancellationToken token, uint tag)
         }
     }
     long elapsed = Now() - wall, used = Cpu() - cpu, alloc = GC.GetTotalAllocatedBytes(true) - memory;
+#if THREAD_PROFILE
+    ThreadProfile.End(before);
+#endif
     Check(issued == count && tail == 0);
     stop.Cancel();
     for (int i = 0; i < 3; i++)
@@ -181,6 +203,9 @@ void Report(int count, int rx, int tx, int status, int bytes, int n, long wallNs
     Check(n > 0);
     Array.Sort(samples, 0, n);
     Console.WriteLine(JsonSerializer.Serialize(new { count, rx, tx, status, bytes, samples = n,
+#if THREAD_PROFILE
+        profile = ThreadProfile.Result,
+#endif
         wallNs, cpuNs, p99Ns = samples[(99*n-1)/100], alloc, threads = Directory.GetDirectories("/proc/self/task").Length }));
 }
 static ushort Crc(ReadOnlySpan<byte> data)

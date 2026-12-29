@@ -10,7 +10,10 @@ internal sealed class UsbfsUrbQueue
     private readonly IUsbfsUrbPort port;
     private readonly object gate = new();
     private readonly Queue<Request> queued = new();
-    private readonly Dictionary<nint, Request> pending = new(); // owner thread only
+    // Owner-only by default. Direct mode serializes admission and table access
+    // with gate, but never holds gate over poll or the native interface setter.
+    private readonly Dictionary<nint, Request> pending = new();
+    private readonly bool direct;
     // Bound only idle storage. The number of admitted requests is not capped.
     private readonly Stack<Request> spare = new(Budget);
     // Normally cancel/close retires via reap. If the owner cannot collect after a
@@ -30,9 +33,10 @@ internal sealed class UsbfsUrbQueue
     private bool closed;
     private Exception? fault;
 
-    internal UsbfsUrbQueue(IUsbfsUrbPort port)
+    internal UsbfsUrbQueue(IUsbfsUrbPort port, bool direct = false)
     {
         this.port = port;
+        this.direct = direct;
         try { new Thread(Run) { IsBackground = true, Name = "UsbSharp usbfs" }.Start(); }
         catch { port.Dispose(); throw; }
     }
@@ -54,20 +58,28 @@ internal sealed class UsbfsUrbQueue
                 throw new InvalidOperationException("Interface setting change in progress.");
             var completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
             var item = spare.TryPop(out var cached) ? cached : new Request(this);
-            // Wake under the same gate as dequeue. A failed wake must never leave a
-            // borrowed buffer in the queue after its caller observes an exception.
+            // During a change, defer other interfaces to the owner. Don't let a
+            // later direct submission overtake a deferred one.
+            bool submitHere = direct && change is null && queued.Count == 0;
             try
             {
                 item.Bind(completion, type, endpoint, data, payloadLength,
                     timeoutMs < 0 ? long.MaxValue : Environment.TickCount64 + timeoutMs, token,
                     controlDestination, interfaceNumber, pinnedAddress);
-                // The owner can block only after observing an empty queue under
-                // this gate. Hitting the submission budget forces a zero-time
-                // poll. Cancellation, change and stop still wake independently.
-                if (queued.Count == 0) port.Wake();
-                queued.Enqueue(item);
+                // A finite deadline can shorten an existing poll. Signal before
+                // committing the URB so a failed wake cannot strand a live buffer.
+                if (submitHere)
+                {
+                    if (timeoutMs >= 0) port.Wake();
+                }
+                else
+                {
+                    if (queued.Count == 0) port.Wake();
+                    queued.Enqueue(item);
+                }
             }
             catch { item.Retire(); throw; }
+            if (submitHere) Start(item, item.Stop(false, null));
             return completion.Task;
         }
     }
@@ -115,8 +127,22 @@ internal sealed class UsbfsUrbQueue
                     if (more) continue;
                     throw UsbException.LinuxError("usbfs disconnect", 0, reason: UsbError.DeviceDisconnected);
                 }
-                bool backlog = SubmitQueued(out bool closing, out var barrier);
-                int wait = DiscardStopped(closing, barrier);
+                bool closing, backlog;
+                Change? barrier;
+                int wait;
+                if (direct)
+                {
+                    lock (gate)
+                    {
+                        backlog = SubmitQueued(out closing, out barrier);
+                        wait = DiscardStopped(closing, barrier);
+                    }
+                }
+                else
+                {
+                    backlog = SubmitQueued(out closing, out barrier);
+                    wait = DiscardStopped(closing, barrier);
+                }
                 if (!closing && barrier is not null)
                     wait = AdvanceChange(barrier, wait);
                 if (closing)
@@ -127,6 +153,11 @@ internal sealed class UsbfsUrbQueue
                     wait = wait < 0 ? (int)remaining : Math.Min(wait, (int)remaining);
                 }
                 disconnect = port.Wait(more || backlog ? 0 : wait);
+                if (disconnect && direct)
+                {
+                    // No new caller-side submissions while the last completions drain.
+                    lock (gate) stopping = true;
+                }
             }
         }
         catch (Exception ex) { failure = ex; }
@@ -163,17 +194,22 @@ internal sealed class UsbfsUrbQueue
                 if (!queued.TryDequeue(out item)) return false;
                 reason = item.Stop(closing, barrier);
             }
-            if (reason != StopReason.None) { item.FailFor(reason); continue; }
-            try
-            {
-                item.Prepare();
-                pending.Add(item.Address, item);
-                try { port.Submit(item.Address); }
-                catch { pending.Remove(item.Address); throw; } // submit failure means no kernel ownership
-            }
-            catch (Exception ex) { item.Fail(ex); }
+            Start(item, reason);
         }
         return true;
+    }
+
+    private void Start(Request item, StopReason reason)
+    {
+        if (reason != StopReason.None) { item.FailFor(reason); return; }
+        try
+        {
+            item.Prepare();
+            pending.Add(item.Address, item);
+            try { port.Submit(item.Address); }
+            catch { pending.Remove(item.Address); throw; } // submit failure means no kernel ownership
+        }
+        catch (Exception ex) { item.Fail(ex); }
     }
 
     private int DiscardStopped(bool closing, Change? barrier)
@@ -193,10 +229,10 @@ internal sealed class UsbfsUrbQueue
 
     private int AdvanceChange(Change barrier, int wait)
     {
-        bool draining = pending.Values.Any(item => item.InterfaceNumber == barrier.Number);
         lock (gate)
         {
             if (stopping) return 0; // the close path resolves the change after retiring all requests
+            bool draining = pending.Values.Any(item => item.InterfaceNumber == barrier.Number);
             // The submission budget may have left old requests queued. None can
             // join this interface while its change is registered.
             if (draining || queued.Any(item => item.InterfaceNumber == barrier.Number))
@@ -223,11 +259,21 @@ internal sealed class UsbfsUrbQueue
         {
             nint address = port.Reap();
             if (address == 0) return false;
-            if (!pending.Remove(address, out var item)) throw new InvalidDataException("Unknown completed usbfs URB.");
+            Request item;
+            if (direct)
+            {
+                // REAP can return before the submitting ioctl returns. Hold off
+                // retirement and reuse until the submitter leaves gate.
+                lock (gate) item = RemoveCompleted(address);
+            }
+            else item = RemoveCompleted(address);
             item.Finish();
         }
         return true;
     }
+
+    private Request RemoveCompleted(nint address) => pending.Remove(address, out var item) ? item :
+        throw new InvalidDataException("Unknown completed usbfs URB.");
 
     private sealed unsafe class Request(UsbfsUrbQueue owner)
     {

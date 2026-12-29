@@ -20,3 +20,6 @@ jobs:
           python3 -BO test_report.py
           python3 -B queue_report.py
           python3 -BO test_queue.py
+          dotnet build -c Release -warnaserror -p:DefineConstants=THREAD_PROFILE -p:RestoreSources="$GITHUB_WORKSPACE/artifacts/packages"
+          python3 -B direct_report.py
+          python3 -BO test_direct.py
