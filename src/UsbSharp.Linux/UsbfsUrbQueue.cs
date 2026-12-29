@@ -14,6 +14,7 @@ internal sealed class UsbfsUrbQueue
     // with gate, but never holds gate over poll or the native interface setter.
     private readonly Dictionary<nint, Request> pending = new();
     private readonly bool direct;
+    private readonly UsbfsCompletionSignal? completionSignal;
     // Bound only idle storage. The number of admitted requests is not capped.
     private readonly Stack<Request> spare = new(Budget);
     // Normally cancel/close retires via reap. If the owner cannot collect after a
@@ -33,10 +34,11 @@ internal sealed class UsbfsUrbQueue
     private bool closed;
     private Exception? fault;
 
-    internal UsbfsUrbQueue(IUsbfsUrbPort port, bool direct = false)
+    internal UsbfsUrbQueue(IUsbfsUrbPort port, bool direct = false, UsbfsCompletionSignal? completionSignal = null)
     {
         this.port = port;
         this.direct = direct;
+        this.completionSignal = completionSignal;
         try { new Thread(Run) { IsBackground = true, Name = "UsbSharp usbfs" }.Start(); }
         catch { port.Dispose(); throw; }
     }
@@ -361,15 +363,19 @@ internal sealed class UsbfsUrbQueue
         {
             if (error is UsbException { PipeId: null } usb)
                 error = UsbException.LinuxError(usb.Operation, usb.NativeErrorCode, endpoint, usb.BytesTransferred, usb.Error);
+            var signal = owner.completionSignal;
             Retire().SetException(error);
+            signal?.Notify();
         }
 
         internal void FailFor(StopReason reason, int bytesTransferred = 0, int nativeStatus = 0)
         {
+            var signal = owner.completionSignal;
             if (bytesTransferred == 0 && reason == StopReason.Cancel)
             {
                 var original = token;
                 Retire().SetCanceled(original);
+                signal?.Notify();
                 return;
             }
             Exception error = reason switch
@@ -388,6 +394,7 @@ internal sealed class UsbfsUrbQueue
                 Retire().SetFromTask(builder.Task);
             }
             else Retire().SetException(error);
+            signal?.Notify();
         }
 
         private void CopyControl(int count)
@@ -405,7 +412,9 @@ internal sealed class UsbfsUrbQueue
             else if (status == 0)
             {
                 CopyControl(count);
+                var signal = owner.completionSignal;
                 Retire().SetResult(count);
+                signal?.Notify();
             }
             else if ((status is -2 or -104) && Discarded != StopReason.None)
             {

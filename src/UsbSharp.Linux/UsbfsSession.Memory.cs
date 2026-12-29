@@ -125,6 +125,12 @@ internal sealed partial class UsbfsSession
             completion.SetFromTask(transfer);
         }
         catch (Exception error) { completion.TrySetException(error); }
-        finally { lock (gate) custom!.Remove(completion.Task); }
+        finally
+        {
+            // The queue's own Task can complete before custom memory is unpinned.
+            // Wake again only after the caller's actual Task is terminal.
+            completionSignal?.Notify();
+            lock (gate) custom!.Remove(completion.Task);
+        }
     }
 }

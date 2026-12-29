@@ -16,6 +16,9 @@ public sealed partial class UsbDevice : IDisposable, IAsyncDisposable
     internal static UsbDevice OpenWindows(string path) => new(WinUsb.UsbDevice.Open(path));
     internal static UsbDevice OpenLinux(UsbfsDeviceInfo match) => new(UsbfsSession.Open(match), match.Node);
 
+    internal UsbfsCompletionSignal EnableCompletionSignal() =>
+        (linux ?? throw new PlatformNotSupportedException()).EnableCompletionSignal();
+
     /// <summary>本次打开的路径，重新连接后可能变化。</summary>
     public string DevicePath { get; }
 

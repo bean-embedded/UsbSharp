@@ -23,47 +23,82 @@ byte[] request = [0xa5, 6, 0, 0, 0, 0, 0x5a];
 WriteUInt16LittleEndian(request.AsSpan(4), Crc(request.AsSpan(1, 3)));
 byte[]? reference = null;
 
-for (int pass = 0; pass < 2; pass++)
-{
-    int count = int.Parse(args[pass + 3]);
-    Check(count > 0 && count <= samples.Length);
-    using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-    var token = limit.Token;
-    if (can) await Stream(count, token, pass == 0 ? ~cookie : cookie);
-    else await Query(count, token);
+#if FIXED_STUDY
+var consumer = new Consumer(device);
+await consumer.Run(Measure);
+#else
+await Measure();
+#endif
 
-    // A separate set of silent reads, out of the throughput window.
-    using var stop = new CancellationTokenSource();
-    var pending = buffers.Take(can ? 4 : 1).Select(b => device.ReadAsync(input, b, stop.Token)).ToArray();
-    await Task.Delay(10, token);
-    Check(pending.All(t => !t.IsCompleted));
-    long start = Now();
-    stop.Cancel();
-    await ((Task)Task.WhenAll(pending)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-    long drainNs = Now() - start;
-    Check(pending.All(t => t.IsCanceled));
-    foreach (var task in pending)
+async Task Measure()
+{
+    for (int pass = 0; pass < 2; pass++)
     {
-        try { await task; }
-        catch (OperationCanceledException ex) { Check(ex.CancellationToken == stop.Token); }
+        int count = int.Parse(args[pass + 3]);
+        Check(count > 0 && count <= samples.Length);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var token = limit.Token;
+        if (can) await Stream(count, token, pass == 0 ? ~cookie : cookie);
+        else await Query(count, token);
+
+        // A separate set of silent reads, out of the throughput window.
+        using var stop = new CancellationTokenSource();
+        var pending = buffers.Take(can ? 4 : 1).Select(b => device.ReadAsync(input, b, stop.Token)).ToArray();
+        await Delay(10, token);
+        Check(pending.All(t => !t.IsCompleted));
+        long start = Now();
+        stop.Cancel();
+#if FIXED_STUDY
+        if (consumer.Fixed) consumer.Drain(pending);
+        else
+#endif
+            await ((Task)Task.WhenAll(pending)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        long drainNs = Now() - start;
+        Check(pending.All(t => t.IsCanceled));
+        foreach (var task in pending)
+        {
+            try { await task; }
+            catch (OperationCanceledException ex) { Check(ex.CancellationToken == stop.Token); }
+        }
+        long idleNs = 0, idleWallNs = 0;
+        if (pass == 1)
+        {
+            using var idle = new CancellationTokenSource();
+            var silent = device.ReadAsync(input, buffers[0], idle.Token);
+            await Delay(800, token);
+            long cpu = Cpu(), wall = Now();
+            await Delay(500, token);
+            idleWallNs = Now() - wall;
+            idleNs = Cpu() - cpu;
+            Check(!silent.IsCompleted);
+            idle.Cancel();
+            try
+            {
+#if FIXED_STUDY
+                if (consumer.Fixed) consumer.Result(silent);
+                else
+#endif
+                    await silent;
+                throw new IOException("Silent IN completed");
+            }
+            catch (OperationCanceledException ex) when (ex.CancellationToken == idle.Token) { }
+        }
+        Console.WriteLine(JsonSerializer.Serialize(new { drainNs, pending = pending.Length, canceled = pending.Length,
+            late = 0, idleNs, idleWallNs }));
     }
-    long idleNs = 0, idleWallNs = 0;
-    if (pass == 1)
+}
+
+Task Delay(int ms, CancellationToken token)
+{
+#if FIXED_STUDY
+    if (consumer.Fixed)
     {
-        using var idle = new CancellationTokenSource();
-        var silent = device.ReadAsync(input, buffers[0], idle.Token);
-        await Task.Delay(800, token);
-        long cpu = Cpu(), wall = Now();
-        await Task.Delay(500, token);
-        idleWallNs = Now() - wall;
-        idleNs = Cpu() - cpu;
-        Check(!silent.IsCompleted);
-        idle.Cancel();
-        try { await silent; throw new IOException("Silent IN completed"); }
-        catch (OperationCanceledException ex) when (ex.CancellationToken == idle.Token) { }
+        Thread.Sleep(ms);
+        token.ThrowIfCancellationRequested();
+        return Task.CompletedTask;
     }
-    Console.WriteLine(JsonSerializer.Serialize(new { drainNs, pending = pending.Length, canceled = pending.Length,
-        late = 0, idleNs, idleWallNs }));
+#endif
+    return Task.Delay(ms, token);
 }
 
 async Task Query(int count, CancellationToken token)
@@ -75,16 +110,28 @@ async Task Query(int count, CancellationToken token)
     long memory = GC.GetTotalAllocatedBytes(true), cpu = Cpu(), wall = Now();
     for (int i = 0; i < count; i++)
     {
+#if FIXED_STUDY
+        consumer.CheckThread();
+#endif
 #if THREAD_PROFILE
         ThreadProfile.MarkCaller();
 #endif
         long start = Now();
         var read = device.ReadAsync(input, data, token);
-        Check(await device.WriteAsync(output, request, token) == 7);
+        var write = device.WriteAsync(output, request, token);
+#if FIXED_STUDY
+        Check((consumer.Fixed ? consumer.Result(write) : await write) == 7);
+#else
+        Check(await write == 7);
+#endif
 #if THREAD_PROFILE
         ThreadProfile.MarkCaller();
 #endif
+#if FIXED_STUDY
+        int n = consumer.Fixed ? consumer.Result(read) : await read;
+#else
         int n = await read;
+#endif
         samples[i] = Now() - start;
         if (reference is null)
         {
@@ -124,6 +171,9 @@ async Task Stream(int count, CancellationToken token, uint tag)
     long memory = GC.GetTotalAllocatedBytes(true), cpu = Cpu(), wall = Now();
     while (seen < count || batch != 0)
     {
+#if FIXED_STUDY
+        consumer.CheckThread();
+#endif
 #if THREAD_PROFILE
         ThreadProfile.MarkCaller();
 #endif
@@ -178,8 +228,14 @@ async Task Stream(int count, CancellationToken token, uint tag)
         }
         if ((seen < count || batch > 0) && !reads[head].IsCompleted && !report.IsCompleted && write?.IsCompleted != true)
         {
-            if (write is null) await Task.WhenAny(reads[head], report);
-            else await Task.WhenAny(reads[head], report, write);
+#if FIXED_STUDY
+            if (consumer.Fixed) consumer.WaitForAny(reads[head], report, write);
+            else
+#endif
+            {
+                if (write is null) await Task.WhenAny(reads[head], report);
+                else await Task.WhenAny(reads[head], report, write);
+            }
         }
     }
     long elapsed = Now() - wall, used = Cpu() - cpu, alloc = GC.GetTotalAllocatedBytes(true) - memory;
@@ -190,10 +246,25 @@ async Task Stream(int count, CancellationToken token, uint tag)
     stop.Cancel();
     for (int i = 0; i < 3; i++)
     {
-        try { Check(await reads[(head+i)%4] == 0); }
+        var remaining = reads[(head+i)%4];
+        try
+        {
+#if FIXED_STUDY
+            Check((consumer.Fixed ? consumer.Result(remaining) : await remaining) == 0);
+#else
+            Check(await remaining == 0);
+#endif
+        }
         catch (OperationCanceledException ex) when (ex.CancellationToken == stop.Token) { }
     }
-    try { await report; }
+    try
+    {
+#if FIXED_STUDY
+        if (consumer.Fixed) consumer.Result(report);
+        else
+#endif
+            await report;
+    }
     catch (OperationCanceledException ex) when (ex.CancellationToken == stop.Token) { }
     Report(count, rx, tx, reports, bytes, n, elapsed, used, alloc);
 }
@@ -203,6 +274,9 @@ void Report(int count, int rx, int tx, int status, int bytes, int n, long wallNs
     Check(n > 0);
     Array.Sort(samples, 0, n);
     Console.WriteLine(JsonSerializer.Serialize(new { count, rx, tx, status, bytes, samples = n,
+#if FIXED_STUDY
+        mode = consumer.Mode, tid = consumer.Tid,
+#endif
 #if THREAD_PROFILE
         profile = ThreadProfile.Result,
 #endif

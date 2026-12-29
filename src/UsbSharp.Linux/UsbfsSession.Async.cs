@@ -149,8 +149,20 @@ internal sealed partial class UsbfsSession
         }
     }
 
+    private UsbfsCompletionSignal? completionSignal;
+
+    internal UsbfsCompletionSignal EnableCompletionSignal()
+    {
+        lock (gate)
+        {
+            EnsureSetup();
+            return completionSignal ??= new();
+        }
+    }
+
     private UsbfsUrbQueue Queue() => asyncQueue ??= new(new UsbfsUrbPort(fd),
-        AppContext.TryGetSwitch("UsbSharp.Linux.ExperimentalDirectSubmit", out bool direct) && direct);
+        AppContext.TryGetSwitch("UsbSharp.Linux.ExperimentalDirectSubmit", out bool direct) && direct,
+        completionSignal);
 
     internal Task<int> TransferAsync(byte number, UsbEndpointDescriptor endpoint, byte[] buffer, int timeoutMs = -1,
         CancellationToken token = default)
