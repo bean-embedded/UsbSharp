@@ -51,36 +51,31 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def collect(args):
+def collect(args, counts, order, journal, callers):
     require(os.geteuid() != 0, 'run unprivileged')
     can = args.mode == 'can'
     require(not can or args.isolated_can0_to_can1, 'CAN0 and CAN1 must be wired only to each other')
     bus, addr = locate()
-    counts = COUNTS[args.mode] if not args.pilot else ((700, 3500) if can else (1024, 4096))
-    order = ORDER[args.group-1]
-    journal = dict(mode=args.mode, group=args.group, order=order, pilot=args.pilot, results=[],
-                   hashes={p.name: sha(p) for p in (Path('usbfs'), Path('libusb'), BIN/'UsbSharp.dll',
-                           BIN/'LinuxPerf.dll', BIN/'LinuxPerf.runtimeconfig.json')})
-    require(journal['hashes']['UsbSharp.dll'] == '3cc7de43a39df13b995042e69c922c4046d3b41edccba812dc7902f15b8a7e1f',
-            'expected tested preview package')
-    board = Board(bus, addr) if can else None
-    def block():
+    journal.update(mode=args.mode, group=args.group, order=order, results=[])
+    def block(board):
         for backend in order:
             start = board.snapshot() if board else None
             if start:
                 require(start['enabled'] == [1, 1], 'test link inactive')
-            row = invoke(BIN, backend, args.mode, bus, addr, counts, start['session'] if start else 0)
+            folder, method = callers[backend]
+            row = invoke(folder, method, args.mode, bus, addr, counts, start['session'] if start else 0)
             row.update(mode=args.mode, backend=backend, before=start, after=board.snapshot() if board else None)
             print(backend, row['hot'], flush=True)
             check(row, counts)
             journal['results'].append(row)
     with args.out.open('x') as output:
+        board = Board(bus, addr) if can else None
         try:
             if board:
                 with board.link(journal):
-                    block()
+                    block(board)
             else:
-                block()
+                block(None)
         finally:
             if board:
                 board.close()
@@ -88,15 +83,28 @@ def collect(args):
             output.write('\n')
 
 
-if __name__ == '__main__':
+def parse_args(pilot=False):
     parser = argparse.ArgumentParser()
     parser.add_argument('mode', choices=COUNTS)
     parser.add_argument('group', type=int, choices=range(1, 7))
     parser.add_argument('out', type=Path)
-    parser.add_argument('--pilot', action='store_true')
+    if pilot:
+        parser.add_argument('--pilot', action='store_true')
+        parser.add_argument('--baseline-sha256', default='3cc7de43a39df13b995042e69c922c4046d3b41edccba812dc7902f15b8a7e1f')
     parser.add_argument('--isolated-can0-to-can1', action='store_true')
     def interrupted(*_):
         raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGHUP, interrupted)
-    collect(parser.parse_args())
+    return parser.parse_args()
+
+
+if __name__ == '__main__':
+    args = parse_args(pilot=True)
+    counts = COUNTS[args.mode] if not args.pilot else ((700, 3500) if args.mode == 'can' else (1024, 4096))
+    hashes = {p.name: sha(p) for p in (Path('usbfs'), Path('libusb'), BIN/'UsbSharp.dll',
+                                       BIN/'LinuxPerf.dll', BIN/'LinuxPerf.runtimeconfig.json')}
+    require(hashes['UsbSharp.dll'] == args.baseline_sha256.lower(),
+            'expected tested preview package')
+    collect(args, counts, ORDER[args.group-1], dict(pilot=args.pilot, hashes=hashes),
+            {label: (BIN, label) for label in 'ABC'})

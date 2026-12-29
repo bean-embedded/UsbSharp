@@ -7,7 +7,17 @@ internal sealed partial class UsbfsSession
 {
     private UsbfsUrbQueue? asyncQueue;
     private sealed record EndpointSnapshot(ReadOnlyMemory<byte> Configuration, byte Number, byte Setting,
-        IReadOnlyList<UsbEndpointDescriptor> Endpoints);
+        IReadOnlyList<UsbEndpointDescriptor> Endpoints)
+    {
+        // A record with equal fields may belong to an earlier claim. Keep the
+        // identity check without a capturing predicate on every submission.
+        internal bool ContainsEndpoint(UsbEndpointDescriptor endpoint)
+        {
+            for (int i = 0; i < Endpoints.Count; i++)
+                if (ReferenceEquals(Endpoints[i], endpoint)) return true;
+            return false;
+        }
+    }
     private readonly Dictionary<byte, EndpointSnapshot> activeEndpoints = [];
     private readonly Dictionary<byte, ReadOnlyMemory<byte>> configurations = [];
     private byte? changing;
@@ -149,7 +159,7 @@ internal sealed partial class UsbfsSession
     {
         CheckAdmission(number);
         if (!claimed.Contains(number) || !activeEndpoints.TryGetValue(number, out var snapshot) ||
-            !snapshot.Endpoints.Any(x => ReferenceEquals(x, endpoint)))
+            !snapshot.ContainsEndpoint(endpoint))
             throw new ArgumentException("Use an active endpoint from the claimed interface in this session.", nameof(endpoint));
         return (endpoint.Attributes & 3) switch
         {

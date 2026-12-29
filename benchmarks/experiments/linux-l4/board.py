@@ -42,6 +42,9 @@ class Board:
         d = c.c_void_p(self.usb.libusb_get_device(self.dev))
         require((self.usb.libusb_get_bus_number(d), self.usb.libusb_get_device_address(d)) == (bus, node), 'device moved')
         require(not self.usb.libusb_claim_interface(self.dev, 1), 'command interface busy')
+        # Refuse a busy data interface before changing either CAN channel.
+        require(not self.usb.libusb_claim_interface(self.dev, 2), 'data interface busy')
+        require(not self.usb.libusb_release_interface(self.dev, 2), 'data release')
 
     def close(self):
         self.usb.libusb_close(self.dev)
