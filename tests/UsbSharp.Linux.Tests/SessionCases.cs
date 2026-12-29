@@ -49,6 +49,9 @@ internal static class SessionCases
         shortRead = false;
         var first = session.LoadEndpoints(2);
         var second = session.LoadEndpoints(2);
+        // The last endpoint in this snapshot is valid, but an equal record
+        // constructed outside the snapshot must never be accepted.
+        Throws<ArgumentException>(() => session.TransferAsync(2, second[^1] with { }, []));
         using var stop = new CancellationTokenSource();
         stop.Cancel();
         // A pre-canceled transfer validates the endpoint without touching /dev/null.

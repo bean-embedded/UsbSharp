@@ -38,6 +38,8 @@ L1 的 ABI、用户权限和接口声明见 [L1 验收记录](Linux-usbfs-L1验�
 
 ## 4. L4 如何参考原生 C libusb
 
+L4.1 已完成原生 Ubuntu x64 三路基线，L4.2 已完成首个端点校验分配实验。[测试记录与复测方法](../benchmarks/experiments/linux-l4/README.md) 包含 D 型板短报文和 CAN0 至 CAN1 物理回环。对照程序使用测试机已有的 libusb 1.0.25，下面的 1.0.30 是设计参考版本。
+
 参考版本固定为 [libusb v1.0.30 的 Linux usbfs 后端](https://github.com/libusb/libusb/blob/v1.0.30/libusb/os/linux_usbfs.c) 和[异步事件处理](https://github.com/libusb/libusb/blob/v1.0.30/libusb/io.c)。Linux UAPI 决定 ioctl 和 ABI，UsbSharp 的公开契约决定何时完成 Task、归还缓冲区。参考上游行为和测试场景，以 C# 独立实现，不移植源码。库、NuGet 和普通 CI 不加载或分发 libusb；只有可选的独立 C 对照程序链接 libusb。
 
 | 参考点 | L4 的验证方法 |

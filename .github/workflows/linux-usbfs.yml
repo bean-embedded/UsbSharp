@@ -10,3 +10,10 @@ jobs:
           dotnet-version: '11.0.x'
       - run: bash scripts/verify-linux-usbfs.sh
       - run: bash scripts/verify-portable-package.sh
+      - name: Verify Linux L4 measurements offline
+        working-directory: benchmarks/experiments/linux-l4
+        run: |
+          cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsyntax-only native.c
+          dotnet build -c Release -warnaserror -p:RestoreSources="$GITHUB_WORKSPACE/artifacts/packages"
+          python3 -B report.py
+          python3 -BO test_report.py

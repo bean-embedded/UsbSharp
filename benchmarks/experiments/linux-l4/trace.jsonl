@@ -1,0 +1,3 @@
+{"backend": "A", "queries": 2048, "silentReads": 3, "binary": "ae1130f08836ed8877999a61cbf6b74957da649970874c815c5cc3f8461930da", "submit": 4099, "discard": 3, "reap": 8193, "futex": 0, "poll": 4095, "eventWrite": 0, "eventRead": 0}
+{"backend": "B", "queries": 2048, "silentReads": 3, "binary": "af6d5c055119b3157739805f933d106a6f49ce84b644a7446431a29d5d1e982e", "submit": 4099, "discard": 3, "reap": 8149, "futex": 2, "poll": 4052, "eventWrite": 3, "eventRead": 1}
+{"backend": "Y", "queries": 2048, "silentReads": 3, "binary": "31f988ae6863699259a8e39864e64a0ce7210f09d20516518e377e4284a7a699", "submit": 4099, "discard": 3, "reap": 9386, "futex": 16531, "poll": 5287, "eventWrite": 4103, "eventRead": 2067}
