@@ -3,7 +3,6 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 root=$(git rev-parse --show-toplevel)
-out=$PWD
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 for rev in 6ac4f91 3e0d3ff; do
