@@ -101,6 +101,7 @@ internal static class UrbCases
         await CloseDuringDirectSubmit();
         await FixedSignalCases();
         await ReceiptCases();
+        await ReceiptDisconnect();
         port = new Port();
         queue = new UsbfsUrbQueue(port);
         try
@@ -190,6 +191,25 @@ internal static class UrbCases
             var cancel = Throws<OperationCanceledException>(() => second.GetResult());
             Check(cancel.CancellationToken == stop.Token && cancel.Data["BytesTransferred"] is 2, "cancel progress");
 
+            using var zeroStop = new CancellationTokenSource();
+            var zero = Submit(zeroStop.Token);
+            id = port.Submissions.Take(Guard);
+            zeroStop.Cancel();
+            Check(port.Discards.Take(Guard) == id && !zero.IsCompleted, "zero-progress discard");
+            port.Complete(id, -2, 0);
+            Wait(zero);
+            Check(Throws<OperationCanceledException>(() => zero.GetResult()).CancellationToken == zeroStop.Token,
+                "zero-progress receipt lost its cancellation identity");
+            Throws<InvalidOperationException>(() => zero.GetResult());
+            using var lateStop = new CancellationTokenSource();
+            var wins = Submit(lateStop.Token);
+            id = port.Submissions.Take(Guard);
+            lateStop.Cancel();
+            Check(port.Discards.Take(Guard) == id, "missing racing discard");
+            port.Complete(id, 0, 4);
+            Wait(wins);
+            Check(wins.GetResult() == 4, "successful completion must beat cancellation");
+
             byte[] guarded = [0xcc, 0xcc, 0xcc, 0xcc];
             var slice = queue.SubmitReceipt(slot, 3, 0x81, guarded.AsMemory(1, 2), -1, default, 1);
             id = port.Submissions.Take(Guard);
@@ -229,6 +249,42 @@ internal static class UrbCases
         }
         finally { await queue.Stop().WaitAsync(Guard); }
         Console.WriteLine("PASS receipts: pending and held reuse, stale copies, progress, cancel, deadline, switch, close");
+    }
+
+    private static async Task ReceiptDisconnect()
+    {
+        var port = new Port();
+        var signal = new UsbfsCompletionSignal();
+        var queue = new UsbfsUrbQueue(port, direct: true, completionSignal: signal);
+        try
+        {
+            var slot = new UsbfsResultSlot();
+            var receipt = queue.SubmitReceipt(slot, 3, 0x81, new byte[32], -1, default, 1);
+            port.ReadBeforeClose = port.Submissions.Take(Guard);
+            port.Disconnect();
+            Check(signal.Wait(5000) && receipt.IsCompleted && port.ReadBeforeClose == 0,
+                "disconnect notified before final close");
+            try { receipt.GetResult(); throw new Exception("missing disconnect"); }
+            catch (UsbException e) when (e.Error == UsbError.DeviceDisconnected && e.PipeId == 0x81) { }
+            Check(port.CloseCount == 1, "disconnect closed device twice");
+        }
+        finally { await queue.Stop().WaitAsync(Guard); }
+
+        // Copied receipts can race to consume one result. Only one copy wins.
+        var shared = new UsbfsResultSlot();
+        for (int i = 0; i < 128; i++)
+        {
+            var issued = shared.Reserve();
+            issued.Publish(i);
+            int TryTake()
+            {
+                try { return issued.GetResult(); }
+                catch (InvalidOperationException) { return -1; }
+            }
+            int[] values = await Task.WhenAll(Task.Run(TryTake), Task.Run(TryTake)).WaitAsync(Guard);
+            Check(values.Min() == -1 && values.Max() == i, "duplicate or lost receipt result");
+        }
+        Console.WriteLine("PASS receipt disconnect and single consumption across copies");
     }
 
     private static async Task FixedSignalCases()

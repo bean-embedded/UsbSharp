@@ -31,3 +31,5 @@ jobs:
           dotnet build ../linux-l4-cancel/Drain.csproj -c Release -warnaserror -p:LinuxConsumerStudy=true
           python3 -B fixed_report.py
           python3 -BO test_fixed.py
+          python3 -B receipt_report.py
+          python3 -BO test_receipt.py

@@ -49,6 +49,12 @@ internal static class SessionCases
         shortRead = false;
         var first = session.LoadEndpoints(2);
         var second = session.LoadEndpoints(2);
+        using var custom = new ProbeBuffer(16);
+        var slot = new UsbfsResultSlot();
+        Throws<NotSupportedException>(() => session.TransferReceipt(slot, 2, first[0], custom.Slice, default));
+        custom.Check(0);
+        Throws<InvalidOperationException>(() => session.TransferReceipt(slot, 2, first[0], new byte[16], default));
+        Throws<ArgumentException>(() => session.TransferReceipt(slot, 2, first[0] with { }, new byte[16], default));
         // The last endpoint in this snapshot is valid, but an equal record
         // constructed outside the snapshot must never be accepted.
         Throws<ArgumentException>(() => session.TransferAsync(2, second[^1] with { }, []));
