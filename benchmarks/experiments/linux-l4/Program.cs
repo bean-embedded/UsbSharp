@@ -210,9 +210,9 @@ async Task Stream(int count, CancellationToken token, uint tag)
                 ReadUInt16LittleEndian(packet.AsSpan(4)) == length && ReadUInt32LittleEndian(packet.AsSpan(6)) == cookie));
             report = statusSlot.Read(status!, packet, stop.Token);
         }
-        if (write is { IsCompleted: true })
+        if (write is { IsCompleted: true } completed)
         {
-            Check(await write.Task == 72 * batch);
+            Check(completed.Take() == 72 * batch);
             bytes += 72 * batch; tx++; batch = 0; write = null;
         }
         if (batch == 0 && issued < count && issued - seen <= 7)
