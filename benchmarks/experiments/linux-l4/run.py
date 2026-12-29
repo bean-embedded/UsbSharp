@@ -83,10 +83,10 @@ def collect(args, counts, order, journal, callers):
             output.write('\n')
 
 
-def parse_args(pilot=False):
+def parse_args(pilot=False, groups=6):
     parser = argparse.ArgumentParser()
     parser.add_argument('mode', choices=COUNTS)
-    parser.add_argument('group', type=int, choices=range(1, 7))
+    parser.add_argument('group', type=int, choices=range(1, groups + 1))
     parser.add_argument('out', type=Path)
     if pilot:
         parser.add_argument('--pilot', action='store_true')
