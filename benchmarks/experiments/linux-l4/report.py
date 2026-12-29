@@ -20,17 +20,19 @@ def metrics(row):
             None if h['alloc'] is None else h['alloc'] / transfers]
 
 
-def verify(lines, plan):
+def verify(lines, plan, expected=None):
     groups, binaries = {}, None
     for g in lines:
         key = (g['mode'], g['group'])
         require(key not in groups and not g.get('pilot'), 'duplicate group or pilot')
-        require(1 <= key[1] <= 6 and plan.ORDER[key[1]-1] == g['order'] ==
+        require(1 <= key[1] <= len(plan.ORDER) and plan.ORDER[key[1]-1] == g['order'] ==
                 ''.join(r['backend'] for r in g['results']), 'order')
         if binaries is None:
             binaries = g['hashes']
         require(g['hashes'] == binaries, 'binaries changed')
-        if plan is run:
+        if expected is not None:
+            require(binaries == expected, 'unexpected binaries')
+        elif plan is run:
             require(binaries['UsbSharp.dll'] == LIB, 'baseline asset')
         else:
             require(binaries['X'] != binaries['Y'], 'same paired library')
@@ -38,7 +40,7 @@ def verify(lines, plan):
         for row in g['results']:
             require(row['mode'] == key[0], 'mode')
             for w in ('warm', 'hot'):
-                require((row[w]['alloc'] is None) == (row['backend'] in 'AB'), 'allocation units')
+                require((row[w]['alloc'] is None) == (plan is run and row['backend'] in 'AB'), 'allocation units')
             run.check(row, counts)
             for w in ('warm', 'hot'):
                 m = row[w]
@@ -54,7 +56,7 @@ def verify(lines, plan):
             require(run.deltas(g['initial'], g['final'], 'tx') == [n,n,0,0,0,0] and
                     run.deltas(g['initial'], g['final'], 'rx') == [0,0,0,0,n,0], 'block counters')
         groups[key] = {r['backend']: r for r in g['results']}
-    require(set(groups) == {(m,i) for m in plan.COUNTS for i in range(1,7)}, 'missing groups')
+    require(set(groups) == {(m,i) for m in plan.COUNTS for i in range(1,len(plan.ORDER)+1)}, 'missing groups')
     return groups, binaries
 
 

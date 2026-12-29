@@ -147,6 +147,7 @@ internal static class UrbCases
             for (int i = ids.Length - 1; i >= 0; i--) port.Complete(ids[i], 0, i % 5);
             var lengths = await Task.WhenAll(requests).WaitAsync(Guard);
             Check(lengths.Select((n, i) => n == i % 5).All(ok => ok), "out-of-order attribution");
+            Check(CachedAddresses(queue).Count == 64, "retained storage must be bounded after a burst");
             var next = queue.Submit(3, 0x82, new byte[2], 2, -1, default);
             var reused = port.Submissions.Take(Guard);
             Check(ids.Contains(reused), "new wave did not reuse an idle URB");
@@ -154,7 +155,24 @@ internal static class UrbCases
             Check(await next.WaitAsync(Guard) == 1, "empty queue not rearmed");
         }
         finally { resume.Set(); await queue.Stop().WaitAsync(Guard); }
+        Check(CachedAddresses(queue).Count == 0, "close retained idle storage");
         Console.WriteLine("PASS one wake spans 130 admissions, out-of-order reap and rearm");
+    }
+
+    // Only inspect the cache after every request has reached its terminal Task.
+    // Keep inspection and counters off the production hot path.
+    private static HashSet<nint> CachedAddresses(UsbfsUrbQueue queue)
+    {
+        const System.Reflection.BindingFlags flags =
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        var cache = (System.Collections.IEnumerable)typeof(UsbfsUrbQueue).GetField("spare", flags)!.GetValue(queue)!;
+        var ids = new HashSet<nint>();
+        foreach (object item in cache)
+        {
+            var id = (nint)item.GetType().GetField("Address", flags)!.GetValue(item)!;
+            Check(id != 0 && ids.Add(id), "missing or aliased cached URB");
+        }
+        return ids;
     }
 
     private static async Task QueueReuse()
