@@ -103,6 +103,7 @@ internal static class UrbCases
         await ReceiptCases();
         await ReceiptDisconnect();
         InlineCases();
+        InlineBackpressure();
         port = new Port();
         queue = new UsbfsUrbQueue(port);
         try
@@ -129,6 +130,48 @@ internal static class UrbCases
         }
         finally { await queue.Stop().WaitAsync(Guard); }
         Console.WriteLine("PASS URB injected: discard/reap, success racing cancel, submit error, deadline, short/partial/zero completions, close and disconnect");
+    }
+
+    private static void InlineBackpressure()
+    {
+        // A stalled application cannot pump USB. An external close must not
+        // reclaim the submitted buffers until the owner gets control back.
+        var port = new Port();
+        var queue = new UsbfsUrbQueue(port, inline: true);
+        using var submitted = new ManualResetEventSlim();
+        using var stopPosted = new ManualResetEventSlim();
+        var close = Task.Run(async () =>
+        {
+            Check(submitted.Wait(Guard), "missing backpressure submissions");
+            var stopped = queue.Stop();
+            try
+            {
+                Check(!stopped.IsCompleted && port.CloseCount == 0 && port.Discards.Count == 0,
+                    "external thread retired an owner's buffers");
+            }
+            finally { stopPosted.Set(); }
+            await stopped.WaitAsync(Guard);
+        });
+        port.OnDiscard = id => port.Complete(id, -104, 0);
+        queue.RunInline(q =>
+        {
+            var reads = Enumerable.Range(0, 4).Select(_ =>
+                q.SubmitReceipt(new(), 3, 0x81, new byte[4], -1, default, 1)).ToArray();
+            var first = port.Submissions.Take(Guard);
+            port.Complete(first, 0, 2);
+            submitted.Set();
+            Check(stopPosted.Wait(Guard) && reads.All(r => !r.IsCompleted), "premature completion");
+            q.Pump(1000);
+            Check(reads[0].GetResult() == 2, "lost queued completion while closing");
+            foreach (var pending in reads.Skip(1))
+            {
+                try { pending.GetResult(); throw new Exception("missing close error"); }
+                catch (ObjectDisposedException) { }
+            }
+        });
+        close.WaitAsync(Guard).GetAwaiter().GetResult();
+        Check(port.CloseCount == 1 && port.Discards.Count == 3, "incorrect slow consumer drain");
+        Console.WriteLine("PASS inline backpressure: external stop waits for owner, preserves completed read");
     }
 
     private static void InlineCases()

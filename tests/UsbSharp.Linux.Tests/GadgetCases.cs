@@ -24,9 +24,58 @@ internal static class GadgetCases
         await FixedCustomRead(snapshot);
         await RuntimeSwitches(snapshot);
         await ReceiptSwitch(snapshot);
+        InlineSwitch(snapshot);
         Check(UsbDescriptors(snapshot.Node) == initialFds, "runtime switches left descriptors open");
         Console.WriteLine("PASS USB and eventfd counts returned to baseline");
         Console.WriteLine("PASS gadget-l2");
+    }
+
+    private static void InlineSwitch(UsbfsDeviceInfo snapshot)
+    {
+        using var session = UsbfsSession.Open(snapshot);
+        session.Claim(0);
+        session.Claim(1);
+        var old = session.LoadEndpoints(0, out var setting).Single(e => (e.Address & 0x80) != 0);
+        var observer = session.LoadEndpoints(1).Single();
+        byte target = setting == 0 ? (byte)7 : (byte)0;
+        session.RunInline(q =>
+        {
+            void Until(Func<bool> condition)
+            {
+                long end = Environment.TickCount64 + 5000;
+                while (!condition())
+                {
+                    Check(Environment.TickCount64 < end, "inline gadget deadline");
+                    q.Pump(50);
+                }
+            }
+            Throws<InvalidOperationException>(session.Dispose);
+            Throws<InvalidOperationException>(() => session.DisposeAsync());
+            Throws<InvalidOperationException>(() => session.SetAlternateAsync(0, target));
+            var slot = new UsbfsResultSlot();
+            var held = session.TransferReceipt(slot, 0, old, new byte[old.MaxPacketSize], default);
+            var result = new byte[8];
+            var independent = session.TransferReceipt(new(), 1, observer, result, default);
+            var change = Task.Run(() => session.SetAlternateAsync(0, target));
+            Until(() => change.IsCompleted);
+            change.GetAwaiter().GetResult();
+            Check(held.IsCompleted && !independent.IsCompleted, "wrong interface drained");
+            try { held.GetResult(); throw new Exception("missing interface change"); }
+            catch (UsbException error) when (error.Error == UsbError.InterfaceChanged) { }
+            Throws<ArgumentException>(() => session.TransferReceipt(slot, 0, old, result, default));
+            var release = session.ControlAsync(0x40, 0x5c, 42, target, [], 2000);
+            Until(() => release.IsCompleted && independent.IsCompleted);
+            Check(release.GetAwaiter().GetResult() == 0 && independent.GetResult() == 2 &&
+                result[0] == target && result[1] == 42, "independent receipt after change");
+            var current = session.LoadEndpoints(0).Single(e => (e.Address & 0x80) != 0);
+            var last = session.TransferReceipt(slot, 0, current, new byte[current.MaxPacketSize], default);
+            var close = Task.Run(async () => await session.DisposeAsync());
+            Until(() => last.IsCompleted);
+            Throws<ObjectDisposedException>(() => last.GetResult());
+            close.WaitAsync(Guard).GetAwaiter().GetResult();
+        });
+        Check(session.IsDisposed, "inline scope leaked fd");
+        Console.WriteLine("PASS inline gadget: reentrant disposal rejected, external switch, independent endpoint, close");
     }
 
     private static async Task ReceiptSwitch(UsbfsDeviceInfo snapshot)
