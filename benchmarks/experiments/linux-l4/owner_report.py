@@ -73,6 +73,7 @@ def display(data):
             print('S-'+other,'CPU, rate %, P99, drain (negative groups)',
                   *[f'{median(c):+.5f} ({sum(v<0 for v in c)})' for c in zip(*diffs)])
             print('CPU delta range',round(min(d[0] for d in diffs),4),round(max(d[0] for d in diffs),4),
+                  'paired CPU %',round(median(100*(x[0]/y[0]-1) for x,y in zip(values['S'],values[other])),5),
                   'paired CPU efficiency ratio',round(median(y[0]/x[0] for x,y in zip(values['S'],values[other])),5))
 
 
@@ -91,6 +92,8 @@ def thread_counts(row):
     others = [t for t in threads if t not in owner+caller+jit]
     diff = h['cpuNs']-sum(t['ns'] for t in threads)
     if exited:
+        require(0 <= diff <= h['cpuNs']*.2 and not any(t['tid'] in exited for t in threads),
+                'inconsistent residual after exit')
         print('unassigned after JIT exit',exited,round(diff/n/1e3,3),'us/USB')
     else:
         require(abs(diff)<h['cpuNs']*.02, 'thread clock mismatch')
