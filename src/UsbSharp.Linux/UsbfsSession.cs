@@ -136,6 +136,8 @@ internal sealed partial class UsbfsSession : IDisposable, IAsyncDisposable
     {
         lock (gate)
         {
+            if (asyncQueue?.IsInlineOwner == true && !fd.IsClosed)
+                throw new InvalidOperationException("Exit the inline consumer before disposal on its owner thread.");
             if (closeTask is not null) return new(closeTask);
             disposing = true;
             if (asyncQueue is { } queue)

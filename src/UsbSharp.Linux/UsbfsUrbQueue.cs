@@ -15,6 +15,8 @@ internal sealed class UsbfsUrbQueue
     private readonly Dictionary<nint, Request> pending = new();
     private readonly bool direct;
     private readonly UsbfsCompletionSignal? completionSignal;
+    private readonly Thread? inlineOwner;
+    internal bool IsInlineOwner => inlineOwner == Thread.CurrentThread;
     // Bound only idle storage. The number of admitted requests is not capped.
     private readonly Stack<Request> spare = new(Budget);
     // Normally cancel/close retires via reap. If the owner cannot collect after a
@@ -34,11 +36,17 @@ internal sealed class UsbfsUrbQueue
     private bool closed;
     private Exception? fault;
 
-    internal UsbfsUrbQueue(IUsbfsUrbPort port, bool direct = false, UsbfsCompletionSignal? completionSignal = null)
+    internal UsbfsUrbQueue(IUsbfsUrbPort port, bool direct = false, UsbfsCompletionSignal? completionSignal = null,
+        bool inline = false)
     {
         this.port = port;
-        this.direct = direct;
+        this.direct = direct || inline;
         this.completionSignal = completionSignal;
+        if (inline)
+        {
+            inlineOwner = Thread.CurrentThread;
+            return;
+        }
         try { new Thread(Run) { IsBackground = true, Name = "UsbSharp usbfs" }.Start(); }
         catch { port.Dispose(); throw; }
     }
@@ -71,7 +79,7 @@ internal sealed class UsbfsUrbQueue
         if (timeoutMs < -1) throw new ArgumentOutOfRangeException(nameof(timeoutMs));
         lock (gate)
         {
-            if (completionSignal is null || !direct)
+            if ((completionSignal is null && inlineOwner is null) || !direct)
                 throw new InvalidOperationException("Receipts require direct submission and a single consumer.");
             CheckChange(interfaceNumber);
             var receipt = slot.Reserve();
@@ -88,13 +96,15 @@ internal sealed class UsbfsUrbQueue
                 }
             }
             catch (Exception ex) { receipt.Publish(0, ex); }
-            completionSignal.Notify();
+            completionSignal?.Notify();
             return receipt;
         }
     }
 
     private void CheckChange(byte? number)
     {
+        if (inlineOwner is not null && !IsInlineOwner)
+            throw new InvalidOperationException("Only the inline USB owner may submit.");
         if (change is { } active && number == active.Number)
             throw new InvalidOperationException("Interface setting change in progress.");
     }
@@ -130,6 +140,7 @@ internal sealed class UsbfsUrbQueue
     {
         lock (gate)
         {
+            if (IsInlineOwner) throw new InvalidOperationException("Request a setting change from outside the owner.");
             if (stopping) return Task.FromException(fault ?? new ObjectDisposedException(nameof(UsbfsUrbQueue)));
             if (change is not null) throw new InvalidOperationException("Another setting change is pending.");
             var operation = new Change(number, apply);
@@ -153,6 +164,62 @@ internal sealed class UsbfsUrbQueue
             }
             return stopped.Task;
         }
+    }
+
+    // The experiment runs synchronous application code on the current dedicated
+    // thread. Final cleanup cannot depend on the caller returning to Pump.
+    private bool running, pumping;
+    private long nextDeadline = long.MaxValue;
+
+    internal void RunInline(Action<UsbfsUrbQueue> consume)
+    {
+        if (!IsInlineOwner || running || closed) throw new InvalidOperationException("Invalid owner or recursive run.");
+        running = true;
+        try { consume(this); }
+        finally
+        {
+            running = false;
+            if (!closed)
+            {
+                try { _ = Stop(); }
+                finally { Run(); }
+            }
+        }
+    }
+
+    // One bounded pass. Submission on this same thread cannot race with REAP.
+    // Other threads only signal cancellation, stop or a setting barrier.
+    internal void Pump(int milliseconds)
+    {
+        if (!IsInlineOwner || !running || pumping) throw new InvalidOperationException("Invalid owner or recursive pump.");
+        if (milliseconds < 0) throw new ArgumentOutOfRangeException(nameof(milliseconds));
+        if (closed) throw fault ?? new ObjectDisposedException(nameof(UsbfsUrbQueue));
+        pumping = true;
+        try
+        {
+            int timeout = (int)Math.Clamp(nextDeadline - Environment.TickCount64, 0, milliseconds);
+            if (port.Wait(timeout))
+            {
+                lock (gate) stopping = true;
+                while (ReapReady()) { }
+                throw UsbException.LinuxError("usbfs disconnect", 0, reason: UsbError.DeviceDisconnected);
+            }
+            bool more = ReapReady();
+            bool backlog = SubmitQueued(out bool closing, out var barrier);
+            if (closing)
+            {
+                Run();
+                return;
+            }
+            int wait = DiscardStopped(false, barrier);
+            if (barrier is not null) wait = AdvanceChange(barrier, wait);
+            nextDeadline = more || backlog ? 0 : wait < 0 ? long.MaxValue : Environment.TickCount64 + wait;
+        }
+        catch (Exception error) when (!closed)
+        {
+            CloseOwner(error);
+        }
+        finally { pumping = false; }
     }
 
     private void Run()
@@ -203,22 +270,23 @@ internal sealed class UsbfsUrbQueue
             }
         }
         catch (Exception ex) { failure = ex; }
-        finally
-        {
-            lock (gate) { stopping = true; closed = true; fault = failure; }
-            // All ioctls have returned on this owner and no other code borrows this fd
-            // once it enters async mode. Final close drops outstanding kernel requests.
-            port.CloseDevice();
-            var error = failure ?? new ObjectDisposedException(nameof(UsbfsUrbQueue));
-            foreach (var item in pending.Values) item.Fail(error);
-            pending.Clear();
-            while (queued.TryDequeue(out var item)) item.Fail(error);
-            while (spare.TryPop(out var cached)) cached.ReleaseStorage();
-            change?.Completion.SetException(error);
-            change = null;
-            port.Dispose();
-            stopped.SetResult();
-        }
+        finally { CloseOwner(failure); }
+    }
+
+    private void CloseOwner(Exception? failure)
+    {
+        lock (gate) { stopping = true; closed = true; fault = failure; }
+        // Last close is the fallback ownership boundary for unreapable requests.
+        port.CloseDevice();
+        var error = failure ?? new ObjectDisposedException(nameof(UsbfsUrbQueue));
+        foreach (var item in pending.Values) item.Fail(error);
+        pending.Clear();
+        while (queued.TryDequeue(out var item)) item.Fail(error);
+        while (spare.TryPop(out var cached)) cached.ReleaseStorage();
+        change?.Completion.SetException(error);
+        change = null;
+        port.Dispose();
+        stopped.SetResult();
     }
 
     private bool SubmitQueued(out bool closing, out Change? barrier)
@@ -302,7 +370,7 @@ internal sealed class UsbfsUrbQueue
             nint address = port.Reap();
             if (address == 0) return false;
             Request item;
-            if (direct)
+            if (direct && inlineOwner is null)
             {
                 // REAP can return before the submitting ioctl returns. Hold off
                 // retirement and reuse until the submitter leaves gate.

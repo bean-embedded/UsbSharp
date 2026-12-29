@@ -97,7 +97,7 @@ Task Delay(int ms, CancellationToken token)
 #if FIXED_STUDY
     if (consumer.Fixed)
     {
-        Thread.Sleep(ms);
+        consumer.Delay(ms);
         token.ThrowIfCancellationRequested();
         return Task.CompletedTask;
     }

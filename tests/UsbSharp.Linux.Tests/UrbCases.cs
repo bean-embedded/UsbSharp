@@ -102,6 +102,7 @@ internal static class UrbCases
         await FixedSignalCases();
         await ReceiptCases();
         await ReceiptDisconnect();
+        InlineCases();
         port = new Port();
         queue = new UsbfsUrbQueue(port);
         try
@@ -128,6 +129,115 @@ internal static class UrbCases
         }
         finally { await queue.Stop().WaitAsync(Guard); }
         Console.WriteLine("PASS URB injected: discard/reap, success racing cancel, submit error, deadline, short/partial/zero completions, close and disconnect");
+    }
+
+    private static void InlineCases()
+    {
+        static void Throws<T>(Action action) where T : Exception
+        {
+            try { action(); }
+            catch (T) { return; }
+            throw new Exception($"Expected {typeof(T).Name}");
+        }
+        int owner = Environment.CurrentManagedThreadId;
+        var port = new Port();
+        var queue = new UsbfsUrbQueue(port, inline: true);
+        int submits = 0, reaps = 0;
+        port.BeforeSubmit = () => { Check(Environment.CurrentManagedThreadId == owner, "wrong submit thread"); submits++; };
+        port.OnReap = () => { Check(Environment.CurrentManagedThreadId == owner, "wrong reap thread"); reaps++; };
+        queue.RunInline(q =>
+        {
+            UsbfsReceipt Read(byte ep, CancellationToken token = default, int timeout = -1) =>
+                q.SubmitReceipt(new(), 3, ep, new byte[8], timeout, token, 1);
+            Throws<InvalidOperationException>(() => q.RunInline(_ => { }));
+            Throws<InvalidOperationException>(() => q.ChangeInterface(1, () => { }));
+            var busy = Enumerable.Range(0, 70).Select(_ => Read(0x81)).ToArray();
+            var ids = busy.Select(_ => port.Submissions.Take(Guard)).ToArray();
+            var status = Read(0x83);
+            var statusId = port.Submissions.Take(Guard);
+            using var cts = new CancellationTokenSource();
+            var quiet = Read(0x82, cts.Token);
+            nint cancelId = port.Submissions.Take(Guard);
+            foreach (var id in ids) port.Complete(id, 0, 3);
+            port.Complete(statusId, 0, 2);
+            cts.Cancel();
+            q.Pump(1000);
+            Check(reaps == 64 && port.Discards.Take(Guard) == cancelId && !quiet.IsCompleted, "budget starved cancel");
+            q.Pump(1000); // no further completion notification
+            Check(status.GetResult() == 2 && busy.All(r => r.GetResult() == 3), "backlog starved status");
+            port.Complete(cancelId, -104, 0);
+            q.Pump(1000);
+            Throws<OperationCanceledException>(() => quiet.GetResult());
+            var timed = Read(0x81, timeout: 50);
+            var timedId = port.Submissions.Take(Guard);
+            q.Pump(1000);
+            if (port.Discards.Count == 0) q.Pump(1000);
+            Check(port.Discards.Take(Guard) == timedId && !timed.IsCompleted, "deadline must precede reap");
+            port.Complete(timedId, -2, 0);
+            q.Pump(1000);
+            Throws<TimeoutException>(() => timed.GetResult());
+
+            using var stop = new CancellationTokenSource();
+            using var polling = new ManualResetEventSlim();
+            var victim = Read(0x81, stop.Token);
+            var address = port.Submissions.Take(Guard);
+            port.BeforeWait = polling.Set;
+            var remote = new Thread(() =>
+            {
+                if (!polling.Wait(Guard)) return;
+                stop.Cancel();
+            });
+            remote.Start();
+            q.Pump(2000);
+            Check(remote.Join(Guard) && port.Discards.Take(Guard) == address, "external cancel did not wake poll");
+            port.Complete(address, -104, 0);
+            q.Pump(1000);
+            Throws<OperationCanceledException>(() => victim.GetResult());
+            var closing = Read(0x81);
+            var closingId = port.Submissions.Take(Guard);
+            polling.Reset();
+            var close = Task.Run(async () =>
+            {
+                Check(polling.Wait(Guard), "owner outside poll");
+                Throws<InvalidOperationException>(() => Read(0x81));
+                Throws<InvalidOperationException>(() => q.Pump(0));
+                var finished = q.Stop();
+                Check(port.Discards.Take(Guard) == closingId && !closing.IsCompleted, "close before reap");
+                port.Complete(closingId, -104, 0);
+                await finished;
+            });
+            q.Pump(2000);
+            close.WaitAsync(Guard).GetAwaiter().GetResult();
+            Throws<ObjectDisposedException>(() => closing.GetResult());
+        });
+        Check(port.CloseCount == 1 && submits == reaps && reaps == 75, "inline thread and completion accounting");
+        Throws<InvalidOperationException>(() => queue.Pump(0));
+
+        var failedPort = new Port();
+        var failed = new UsbfsUrbQueue(failedPort, inline: true);
+        UsbfsReceipt interrupted = default;
+        failedPort.OnDiscard = id => failedPort.Complete(id, -104, 0);
+        Throws<ApplicationException>(() => failed.RunInline(q =>
+        {
+            interrupted = q.SubmitReceipt(new(), 3, 0x81, new byte[2], -1, default, 0);
+            throw new ApplicationException("application stopped");
+        }));
+        Check(failedPort.CloseCount == 1, "consumer exception failed to close");
+        Throws<ObjectDisposedException>(() => interrupted.GetResult());
+
+        var lostPort = new Port();
+        var lost = new UsbfsUrbQueue(lostPort, inline: true);
+        lost.RunInline(q =>
+        {
+            var read = q.SubmitReceipt(new(), 3, 0x81, new byte[2], -1, default, 0);
+            lostPort.ReadBeforeClose = lostPort.Submissions.Take(Guard);
+            lostPort.Disconnect();
+            q.Pump(1000);
+            Check(lostPort.ReadBeforeClose == 0, "disconnect lifetime");
+            try { read.GetResult(); throw new Exception("missing disconnect"); }
+            catch (UsbException error) when (error.Error == UsbError.DeviceDisconnected) { }
+        });
+        Console.WriteLine("PASS inline: one owner, budget and status fairness, deadline, remote cancel/close, fault, disconnect");
     }
 
     private static async Task ReceiptCases()
@@ -736,6 +846,7 @@ internal static class UrbCases
         internal int CloseCount;
         internal Action? BeforeSubmit;
         internal Action<nint>? OnSubmit;
+        internal Action<nint>? OnDiscard;
         internal Action? OnReap;
         public void Submit(nint address)
         {
@@ -748,6 +859,7 @@ internal static class UrbCases
         {
             bool race = RaceDiscard;
             Discards.Add(address);
+            OnDiscard?.Invoke(address);
             if (race) throw UsbException.LinuxError("fake discard", 22);
         }
         public nint Reap()

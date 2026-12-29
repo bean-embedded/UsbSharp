@@ -45,7 +45,7 @@ async Task Measure()
         if (length != 1 || configuration[0] != 1)
             throw new IOException("GET_CONFIGURATION failed");
 #if FIXED_STUDY
-        if (consumer.Fixed) Thread.Sleep(10);
+        if (consumer.Fixed) consumer.Delay(10);
         else
 #endif
             await Task.Delay(10, guard.Token);

@@ -24,7 +24,7 @@ internal readonly struct PipeOperation
 internal sealed class PipeSlot(UsbDevice device)
 {
 #if FIXED_STUDY
-    private readonly UsbfsResultSlot? slot = AppContext.GetData("LinuxPerf.Consumer") as string == "R"
+    private readonly UsbfsResultSlot? slot = AppContext.GetData("LinuxPerf.Consumer") is "R" or "S"
         ? new UsbfsResultSlot() : null;
 #endif
 
