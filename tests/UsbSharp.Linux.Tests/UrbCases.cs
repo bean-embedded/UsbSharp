@@ -99,6 +99,7 @@ internal static class UrbCases
         await BurstWake();
         await DirectCases();
         await CloseDuringDirectSubmit();
+        await FixedSignalCases();
         port = new Port();
         queue = new UsbfsUrbQueue(port);
         try
@@ -125,6 +126,59 @@ internal static class UrbCases
         }
         finally { await queue.Stop().WaitAsync(Guard); }
         Console.WriteLine("PASS URB injected: discard/reap, success racing cancel, submit error, deadline, short/partial/zero completions, close and disconnect");
+    }
+
+    private static async Task FixedSignalCases()
+    {
+        var port = new Port();
+        var ready = new UsbfsCompletionSignal();
+        var queue = new UsbfsUrbQueue(port, direct: true, completionSignal: ready);
+        int wait = (int)Guard.TotalMilliseconds;
+        try
+        {
+            // A single notification must survive the gap between task inspection and wait.
+            var early = queue.Submit(3, 0x81, new byte[4], 4, -1, default);
+            Check(!early.IsCompleted, "silent read completed");
+            port.Complete(port.Submissions.Take(Guard), 0, 3);
+            Check(await early.WaitAsync(Guard) == 3 && ready.Wait(wait) && !ready.Wait(0), "lost prior signal");
+            var burst = Enumerable.Range(0, 8).Select(_ =>
+                queue.Submit(3, 0x81, new byte[8], 8, -1, default)).ToArray();
+            var ids = burst.Select(_ => port.Submissions.Take(Guard)).ToArray();
+            for (int i = 7; i >= 0; i--) port.Complete(ids[i], 0, i);
+            // A later setting barrier guarantees all eight Notify calls have returned.
+            await Task.WhenAll(burst).WaitAsync(Guard);
+            await queue.ChangeInterface(2, () => { }).WaitAsync(Guard);
+            Check(ready.Wait(0) && !ready.Wait(0) && burst.Select((t,i) => t.Result == i).All(x => x),
+                "burst signal was not retained or results changed");
+            using var cancel = new CancellationTokenSource();
+            var pending = queue.Submit(3, 0x81, new byte[4], 4, -1, cancel.Token);
+            var address = port.Submissions.Take(Guard);
+            cancel.Cancel();
+            Check(port.Discards.Take(Guard) == address && !pending.IsCompleted && !ready.Wait(0), "early wake on discard");
+            port.Complete(address, -104, 0);
+            Check(ready.Wait(wait) && pending.IsCanceled, "cancel notification before terminal task");
+            try { await pending; throw new Exception("expected cancellation"); }
+            catch (OperationCanceledException ex) when (ex.CancellationToken == cancel.Token) { }
+            port.FailSubmit = true;
+            var rejected = queue.Submit(3, 1, new byte[4], 4, -1, default);
+            Check(ready.Wait(wait) && rejected.IsFaulted, "submission error did not wake");
+            await ExpectUsb(rejected, 12);
+            port.FailSubmit = false;
+            var limited = queue.Submit(3, 0x81, new byte[4], 4, 250, default);
+            address = port.Submissions.Take(Guard);
+            Check(port.Discards.Take(Guard) == address && !ready.Wait(0), "early wake on deadline");
+            port.Complete(address, -2, 0);
+            Check(ready.Wait(wait) && limited.IsFaulted, "deadline did not wake");
+            try { await limited; throw new Exception("expected timeout"); }
+            catch (TimeoutException) { }
+            var last = queue.Submit(3, 0x81, new byte[4], 4, -1, default);
+            port.ReadBeforeClose = port.Submissions.Take(Guard);
+            port.Disconnect();
+            Check(ready.Wait(wait) && last.IsFaulted, "disconnect did not wake");
+            await ExpectDisconnect(last);
+        }
+        finally { await queue.Stop().WaitAsync(Guard); }
+        Console.WriteLine("PASS fixed wait: early and merged signals, cancellation, error, timeout and disconnect");
     }
 
     private static async Task CloseDuringDirectSubmit()

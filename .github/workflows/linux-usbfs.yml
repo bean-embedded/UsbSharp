@@ -23,3 +23,11 @@ jobs:
           dotnet build -c Release -warnaserror -p:DefineConstants=THREAD_PROFILE -p:RestoreSources="$GITHUB_WORKSPACE/artifacts/packages"
           python3 -B direct_report.py
           python3 -BO test_direct.py
+      - name: Check fixed consumer builds and archived results
+        working-directory: benchmarks/experiments/linux-l4
+        run: |
+          dotnet build -c Release -warnaserror -p:LinuxConsumerStudy=true
+          dotnet build -c Release -warnaserror -p:LinuxConsumerStudy=true -p:ThreadProfile=true
+          dotnet build ../linux-l4-cancel/Drain.csproj -c Release -warnaserror -p:LinuxConsumerStudy=true
+          python3 -B fixed_report.py
+          python3 -BO test_fixed.py

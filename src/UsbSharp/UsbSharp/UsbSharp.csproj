@@ -17,6 +17,7 @@
     <Compile Include="../../UsbSharp.Linux/*.cs" Link="Linux/%(Filename)%(Extension)" />
     <Compile Remove="Discovery/UsbDeviceWatcher.cs;Discovery/UsbDeviceConnection.cs;Interop/CfgMgrNotification.cs;UsbDeviceInfo.Location.cs;MultiEndpointSession.cs;UsbDevice.ReadExperiment.cs" />
     <InternalsVisibleTo Include="UsbSharp.Linux.Tests" />
+    <InternalsVisibleTo Include="LinuxPerf" Condition="'$(LinuxConsumerStudy)' == 'true'" />
   </ItemGroup>
 
   <ItemGroup>
