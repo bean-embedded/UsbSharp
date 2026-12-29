@@ -4,4 +4,7 @@
     <Nullable>enable</Nullable><AllowUnsafeBlocks>true</AllowUnsafeBlocks><ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../../src/UsbSharp/UsbSharp/UsbSharp.csproj" /><Compile Include="../../samples/UsbSharp.Console/Usb2CanFdProtocol.cs" Link="Usb2CanFdProtocol.cs" /></ItemGroup>
+  <ItemGroup>
+    <Compile Include="../UsbSharp.Portable.Contract/MemoryCases.cs" Link="MemoryCases.cs" />
+  </ItemGroup>
 </Project>

@@ -21,10 +21,44 @@ internal static class GadgetCases
             await RunSetting(snapshot, target);
             Check(UsbDescriptors(snapshot.Node) == initialFds, "device or eventfd still open after closing session");
         }
+        await FixedCustomRead(snapshot);
         await RuntimeSwitches(snapshot);
         Check(UsbDescriptors(snapshot.Node) == initialFds, "runtime switches left descriptors open");
         Console.WriteLine("PASS USB and eventfd counts returned to baseline");
         Console.WriteLine("PASS gadget-l2");
+    }
+
+    private static async Task FixedCustomRead(UsbfsDeviceInfo snapshot)
+    {
+        await using var session = UsbfsSession.Open(snapshot);
+        session.Claim(0);
+        var input = session.LoadEndpoints(0).Single(x => (x.Address & 0x80) != 0);
+        var signal = session.EnableCompletionSignal();
+        using var stop = new CancellationTokenSource();
+        using var unpin = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var memory = new ProbeBuffer(input.MaxPacketSize);
+        memory.OnUnpin = () =>
+        {
+            unpin.Set();
+            Check(release.Wait(Guard), "unpin release");
+        };
+        var waiting = session.TransferMemoryAsync(0, input, memory.Slice, -1, stop.Token);
+        try
+        {
+            Check(await session.ControlAsync(0x81, 10, 0, 0, new byte[1], 2000).WaitAsync(Guard) == 1,
+                "fixed submission barrier");
+            Check(signal.Wait(5000) && !waiting.IsCompleted, "control wake");
+            stop.Cancel();
+            Check(unpin.Wait(Guard) && signal.Wait(5000) && !waiting.IsCompleted && !memory.Idle,
+                "inner completion does not release caller memory");
+        }
+        finally { release.Set(); }
+        Check(signal.Wait(5000) && waiting.IsCanceled, "outer task must signal after unpin");
+        try { await waiting; throw new Exception("expected custom cancellation"); }
+        catch (OperationCanceledException ex) when (ex.CancellationToken == stop.Token) { }
+        memory.Check(1);
+        Console.WriteLine("PASS fixed consumer custom memory: notify again after Unpin");
     }
 
     private static (int Usb, int Events) UsbDescriptors(string node)

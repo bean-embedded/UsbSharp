@@ -7,7 +7,16 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="UsbSharp" Version="[0.2.0-preview.1]" />
+    <PackageReference Include="UsbSharp" Version="[0.2.0-preview.1]" Condition="'$(LinuxConsumerStudy)' != 'true'" />
     <RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.UnfairSemaphoreSpinLimit" Value="0" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(LinuxConsumerStudy)' == 'true'">
+    <!-- Same internal study friend as the throughput host. Build into a separate directory. -->
+    <AssemblyName>LinuxPerf</AssemblyName>
+    <DefineConstants>$(DefineConstants);FIXED_STUDY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(LinuxConsumerStudy)' == 'true'">
+    <ProjectReference Include="../../../src/UsbSharp/UsbSharp/UsbSharp.csproj" />
+    <Compile Include="../linux-l4/Consumer.cs" Link="Consumer.cs" />
   </ItemGroup>
 </Project>

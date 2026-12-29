@@ -16,27 +16,52 @@ var tasks = new Task<int>[depth];
 byte[] configuration = new byte[1];
 using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));
 long[] elapsed = new long[128];
-for (int round = -16; round < elapsed.Length; round++)
-{
-    using var cancellation = new CancellationTokenSource();
-    for (int i = 0; i < depth; i++) tasks[i] = device.ReadAsync(pipe, data[i], cancellation.Token);
-    // Ordered after every IN submission. No CAN configuration or frame traffic.
-    if (await device.ControlReadAsync(UsbRequestType.Standard, UsbRequestRecipient.Device, 8,
-            0, 0, configuration, guard.Token) != 1 || configuration[0] != 1)
-        throw new IOException("GET_CONFIGURATION failed");
-    await Task.Delay(10, guard.Token);
-    if (tasks.Any(t => t.IsCompleted)) throw new IOException("IN was not silent");
-    long start = Stopwatch.GetTimestamp();
-    cancellation.Cancel();
-    await ((Task)Task.WhenAll(tasks)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-    long ns = Stopwatch.GetTimestamp() - start;
-    foreach (var task in tasks)
-    {
-        if (!task.IsCanceled) throw new IOException("Expected canceled task");
-        try { await task; }
-        catch (OperationCanceledException ex) when (ex.CancellationToken == cancellation.Token) { }
-    }
-    if (round >= 0) elapsed[round] = ns;
-}
+#if FIXED_STUDY
+var consumer = new Consumer(device);
+await consumer.Run(Measure);
+Console.WriteLine(JsonSerializer.Serialize(new { depth, warmup = 16, ns = elapsed, mode = consumer.Mode, tid = consumer.Tid }));
+#else
+await Measure();
 Console.WriteLine(JsonSerializer.Serialize(new { depth, warmup = 16, ns = elapsed }));
+#endif
 return 0;
+
+async Task Measure()
+{
+    for (int round = -16; round < elapsed.Length; round++)
+    {
+        using var cancellation = new CancellationTokenSource();
+        for (int i = 0; i < depth; i++) tasks[i] = device.ReadAsync(pipe, data[i], cancellation.Token);
+        // Ordered after every IN submission. No CAN configuration or frame traffic.
+        var barrier = device.ControlReadAsync(UsbRequestType.Standard, UsbRequestRecipient.Device, 8,
+                0, 0, configuration, guard.Token);
+#if FIXED_STUDY
+        int length = consumer.Fixed ? consumer.Result(barrier) : await barrier;
+#else
+        int length = await barrier;
+#endif
+        if (length != 1 || configuration[0] != 1)
+            throw new IOException("GET_CONFIGURATION failed");
+#if FIXED_STUDY
+        if (consumer.Fixed) Thread.Sleep(10);
+        else
+#endif
+            await Task.Delay(10, guard.Token);
+        if (tasks.Any(t => t.IsCompleted)) throw new IOException("IN was not silent");
+        long start = Stopwatch.GetTimestamp();
+        cancellation.Cancel();
+#if FIXED_STUDY
+        if (consumer.Fixed) consumer.Drain(tasks);
+        else
+#endif
+            await ((Task)Task.WhenAll(tasks)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        long ns = Stopwatch.GetTimestamp() - start;
+        foreach (var task in tasks)
+        {
+            if (!task.IsCanceled) throw new IOException("Expected canceled task");
+            try { await task; }
+            catch (OperationCanceledException ex) when (ex.CancellationToken == cancellation.Token) { }
+        }
+        if (round >= 0) elapsed[round] = ns;
+    }
+}
